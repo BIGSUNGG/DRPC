@@ -3,10 +3,29 @@ project: DS_RPC
 type: meta
 status: stable
 tags: [meta, changelog]
-updated: 2026-09-22
+updated: 2026-09-30
 ---
 
 # Changelog
+
+## 2026-09-30 — skills/drpc: 수동 허브 구성 절차 보강
+
+- **사용서 Advanced에 "Manual hub composition" 소절 신설** — 생성기 wiring 대신 `RpcClient`/`RpcHost` 로 직접 구성하는 절차 추가. 허브 생성자 계약(`protected THub(Func<HubBase, ISession> sessionFactory)` — 세션 팩토리 호출자 supplied, `HubSessionFactory.CreateRudpSession` 표준 구현), 클라이언트 수동 접속 예제(connect-timeout 800ms 오버로드), 서버 수동 리스닝 예제(`RpcHost.ListenAsync<THub>` maxConnections + onConnected), 옵션 일괄 변형(`ConnectWithOptionsAsync`/`ListenWithOptionsAsync`) 포함. Slowloris 큐 정책 예제와 상호 참조 정리. API 시그니처는 Source/ 전수 대조로 검증.
+- review-until-clean 검토 경과: 라운드 1 **ISSUES**(권장 2 — 드롭다운 근거 오류(연결 예산·수락 상한은 생성 options 오버로드로도 가능), 생성자 가시성 오류(베이스는 protected·생성기가 구체 허브에 public 전달 생성자 emit)) → 둘 다 수용·수정. 라운드 2 **CLEAN** — 판정문: “CLEAN”, 소스 전수 대조(EmitConstructor·ToTransportOptions·생성 overload 계열) 포함.
+
+## 2026-09-30 — 하네스: Source/ 기능 변경 시 소비자용 에이전트 스킬 동기화 강제
+
+- **AGENTS.md 원칙 1에 "Skills 갱신" 규칙 신설** — `Source/` 기능 추가·수정·제거 시 같은 세션에서 `skills/drpc/SKILL.md`(라이브러리 소비자용 에이전트 사용서)에 API·동작·오류 모델·생성기 진단·예제 변경을 반영. 반영 불필요 시 이유 보고 의무 — 기존 Document/·README 규칙과 동일 패턴. doc-sync 스킬 갱신 대상 표의 기능 추가/수정/제거 행에도 동일 추가.
+- **doc-guard 훅 감시 확장(`.pi/extensions/doc-guard.ts`)** — `classify()`가 `skills/`·`Source/` 경로를 별도 플래그로 분류해 "코드 변경 + Document/ 미갱신"은 모든 코드 변경에서, "Source/ 변경 + skills/ 미갱신"은 Source/ 변경에서만 기존 방식(대화형 세션 전용·재촉 최대 2회)으로 경고·재촉 — Sandbox·Test 전용 변경은 스킬 재촉을 유발하지 않음. 재촉 메시지는 미갱신 갭별로 조립하는 `syncGap` 헬퍼로 추출해 핸들러 복잡도 정리. 경로 접두사 기반이라 신규 스킬 추가 시에도 무설정 대응.
+- **문서화** — `Document/00-AI/HARNESS.md` doc-guard 행·문서 동기화 절차 갱신, ADR-0005 신설(배경·대안 3종 검토·결정). 상세: [[../05-Decisions/0005-skill-sync-on-feature-change|ADR-0005]].
+- review-until-clean 검토 경과: 라운드 1 **ISSUES**(반드시 1 — ADR/Changelog의 “트리거는 Source/ 만” 서술과 훅 구현 불일치(Sandbox·Test 변경도 재촉), 권장 1 — doc-sync 표 범위 한정자 누락) → 방향 (b) 코드 수정으로 해소: `classify()`에 `Source/` 전용 `drpcSource` 플래그 추가, skills 갭은 Source/ 변경에서만 발동, 문서 3종 정정. 라운드 2 **ISSUES**(권장 1 — HARNESS.md 훅 요약·누락 방어 서술에 Source/ 한정자 누락) → 2곳 정정. 라운드 3 **CLEAN** — 판정문: “CLEAN”, 갭 로직 10케이스 node 시뮬레이션 전부 설계와 일치 확인 포함.
+
+## 2026-09-30 — 에이전트용 사용서 스킬 신설 (skills/drpc/SKILL.md)
+
+- **라이브러리 소비자(다른 프로젝트에서 DRPC NuGet 패키지를 쓰는 개발자) 관점의 에이전트용 사용서를 `skills/drpc/SKILL.md` 로 신설.** pi·Claude Code·Codex가 읽는 SKILL.md 표준 형식(YAML 프론트매터 name/description), 영어 본문, 단일 파일. 필수 3섹션(Overview·Exception & Error·Advanced) + 설치·계약 선언·전송 모드·DTO/다형 메시지·제네릭 프로시저·허브 접속·알려진 한계 섹션 포함. Advanced는 채택된 3주제(전송·호출 튜닝 — 타임아웃 예산·취소·동시성 상한·DTLS·큐 정책 / 오류 위생·복구 — SendErrorDetails·AuthorizeRequestAsync·재연결 신호·버저닝 규율 / 생성기·계약 고급 — MethodId 해시 안정성·생성물·검증 게이트·스켈레톤 안전망)를 다룬다.
+- 콘텐츠는 현재 구현 기준(F1–F9·F11–F14)이며, README의 stale 표기(DRPCGEN004 경고)와 달리 소스 기준(DRPCGEN004 폐기 — MethodId 이름 해시 자동 할당, Known-Issues·DiagnosticDescriptors.cs 확인)으로 기술. TemplateSource(F10)는 미구현 1줄 표기. 잘못된 사용→결과 대응표(19행)·생성기 진단표·오류 코드 표 포함.
+- 검증: skills/ 내 단일 파일·프론트매터·필수 섹션 grep 확인, 스킬이 가르치는 API 식별자 15종 전수 Source/ 존재 grep 확인, 5패키지 명시·생성기 analyzer wiring·`{Method}_Implementation` 패턴 확인. README에 스킬 안내 1줄 반영.
+- review-until-clean 검토 경과: 라운드 1 **ISSUES** 2건(모두 권장 — 제네릭 프로시저 64조합 상한 누락·LogChat 예제 `...` 복붙 불가) → 둘 다 수용·수정. 정확성은 전수 대조 통과(DRPCGEN 진단표·오류 코드 표·파라미터 타입·TLS 계약·허브 노브 — 소스 기준, README의 DRPCGEN004 stale 표기와 달리 스킬이 더 정확). 라운드 2 **CLEAN** — 판정문: "CLEAN".
 
 ## 2026-09-22 — v3.6.0 (release)
 

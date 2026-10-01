@@ -27,9 +27,9 @@ description: DS_RPC Document/ 문서 갱신 절차. 기능을 추가·수정·�
 
 | 변경 종류 | 갱신 대상 |
 | --- | --- |
-| 기능 추가 | `Document/02-Architecture/` 또는 `Document/03-Reference/` 관련 문서 신규 작성 + `README.md` 반영 + `Document/_meta/Changelog.md` |
-| 기능 수정 | 해당 문서 본문 갱신 + `README.md` 반영 + `Document/_meta/Changelog.md` |
-| 기능 제거 | 해당 문서 삭제 또는 상단에 "제거됨" 명시 + `Document/_meta/Changelog.md` |
+| 기능 추가 | `Document/02-Architecture/` 또는 `Document/03-Reference/` 관련 문서 신규 작성 + `README.md` 반영 + `skills/drpc/SKILL.md` 반영(`Source/` 기능 변경 시) + `Document/_meta/Changelog.md` |
+| 기능 수정 | 해당 문서 본문 갱신 + `README.md` 반영 + `skills/drpc/SKILL.md` 반영(`Source/` 기능 변경 시) + `Document/_meta/Changelog.md` |
+| 기능 제거 | 해당 문서 삭제 또는 상단에 "제거됨" 명시 + `skills/drpc/SKILL.md` 반영(`Source/` 기능 변경 시 — 제거 기능 정리) + `Document/_meta/Changelog.md` |
 | 구조·모듈·의존성 변경 | `Document/02-Architecture/` + `Document/_meta/Changelog.md` |
 | 규약·관례 변경 | `Document/00-AI/CONVENTIONS.md` + ADR + `Document/_meta/Changelog.md` |
 | 중요한 결정(기술 선택, 트레이드오프) | `Document/05-Decisions/NNNN-*.md` ADR 신규 + `Document/_meta/Changelog.md` |

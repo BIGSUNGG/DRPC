@@ -1,0 +1,393 @@
+---
+name: drpc
+description: Usage manual for DRPC (DS_RPC) — a declarative RPC library for .NET/Unity over reliable UDP. Use when writing or debugging C# code that consumes the DRPC NuGet packages (DRPC.Attribute, DRPC.Shared, DRPC.Client, DRPC.Server, DRPC.CodeGenerator) — declaring RPC contracts, implementing client/server hubs, connecting and listening, choosing delivery modes, handling RPC exceptions and faults, tuning timeouts/concurrency/encryption (DTLS), or fixing DRPCGEN* source-generator diagnostics.
+---
+
+# DRPC — Agent Usage Manual
+
+This is the operator's manual for **consuming** DRPC as a library (from another project). It is not a contributor guide. Everything here reflects the current implementation.
+
+## Overview
+
+DRPC is a distributed RPC framework for .NET that runs over reliable UDP (RUDP). You declare your API as C# interfaces, annotate methods with `[RemoteProcedure]`, and a Roslyn source generator emits typed async call stubs, inbound dispatch, connection wiring, and payload encoding. You never write transport or serialization code.
+
+- **Transport** (RUDP, DTLS 1.2) is delegated to `DS_Communication` (NuGet: `Communication.Network.RUDP.*`, `Communication.Shared`).
+- **Serialization** is delegated to `DS_MessageProtocol` (NuGet: `MessageProtocol`).
+- **DRPC** owns contract declaration, source generation, and the runtime hubs.
+
+| Package | What it gives you |
+| --- | --- |
+| `DRPC.Attribute` | `[RemoteProcedure]`, `[GenericProcedure]`, `RpcDeliveryMode` (no dependencies) |
+| `DRPC.Shared` | `HubBase` runtime, wire messages, error model, `RpcEndpointOptions` |
+| `DRPC.Client` / `DRPC.Server` | Side-specific hub bases; generated `ConnectAsync` / `ListenAsync` wiring |
+| `DRPC.CodeGenerator` | Roslyn source generator — development dependency, analyzer-only reference |
+
+**Platform:** runtime packages target `netstandard2.1` — usable from modern .NET and Unity 2021.2+. NOT consumable from .NET Framework (tops out at netstandard2.0). Since 3.5.0 the generator references Roslyn 4.3 and runs inside Unity 6's bundled compiler directly.
+
+**Mental model (memorize these four):**
+
+1. Contracts are interfaces: `IServerProcedureDeclarations` = server implements / client calls; `IClientProcedureDeclarations` = the reverse. Both sides share the same contract assembly.
+2. Contract methods use **plain return types** (`int Add(int a, int b);`) — never `Task`. The generator creates `Task`-returning stubs.
+3. Calling side gets `{Method}Async(...)` stubs; implementing side fills `private partial Task<T> {Method}_Implementation(...)` in a `partial` hub class.
+4. The wire payload format has **no cross-version compatibility guarantee** — build both ends with the same package versions.
+
+## Installation & Project Setup
+
+Three projects: a shared **Contracts** project (both sides reference it), a client app, and a server app.
+
+```powershell
+# Contracts project (shared by both sides)
+dotnet add package DRPC.Attribute
+dotnet add package DRPC.Shared
+dotnet add package MessageProtocol
+
+# Client / server app projects
+dotnet add package DRPC.Client      # client app
+dotnet add package DRPC.Server      # server app
+dotnet add ./Client reference ./Contracts/Contracts.csproj
+dotnet add ./Server reference ./Contracts/Contracts.csproj
+```
+
+Each app that declares or implements a hub must also reference the generator as an **analyzer**:
+
+```xml
+<PackageReference Include="DRPC.CodeGenerator" Version="<latest-stable>"
+                  OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+```
+
+Use matching stable versions of all DRPC packages (check NuGet for the current release line). Keep `MessageProtocol` referenced only by the contract project — its serializer generators do not need to propagate to the apps.
+
+A complete runnable example (contracts + server + client covering every feature below) lives in the DRPC repository's [`Sandbox/`](https://github.com/BIGSUNGG/DS_RPC) directory.
+
+## Declaring Contracts
+
+```csharp
+using DRPC;
+using DRPC.Shared.Interface;
+
+public interface IGameServerProcedures : IServerProcedureDeclarations
+{
+    [RemoteProcedure(methodId: 0)]                          // default: ReliableOrdered
+    int Add(int value1, int value2);
+
+    [RemoteProcedure(RpcDeliveryMode.Sequenced, 2)]         // delivery-mode override
+    void SetPosition(int playerId, float x, float y);
+
+    [RemoteProcedure(RpcDeliveryMode.ReliableUnordered, 3, OneWay = true)]
+    void LogChat(string text);                              // fire-and-forget
+}
+```
+
+`[RemoteProcedure]` signature: `(RpcDeliveryMode mode = ReliableOrdered, int methodId = -1)` plus named args `OneWay`, `TimeoutMs`, `Validation`.
+
+**Method IDs:** omit `methodId` and the generator assigns a stable FNV-1a hash of (interface FQN + method name + parameter signature) — the same name always maps to the same wire ID, independent of declaration order. Hash collisions inside one contract are a compile error (`DRPCGEN005`).
+
+> **Trap #1:** the first positional argument is the *mode*, not the ID. `[RemoteProcedure(0)]` means `Unreliable`, NOT method ID 0. To set only the ID, write `[RemoteProcedure(methodId: 3)]`.
+
+**Contract rules (violations are compile errors, see Generator Diagnostics):**
+
+- Plain return types only — no `Task`/`Task<T>` returns (`DRPCGEN003`).
+- No `ref`/`out` parameters, no overloading (same method name twice) — `DRPCGEN003`.
+- No generic methods without `[GenericProcedure]` — `DRPCGEN003`.
+- `OneWay = true` requires a `void` return — `DRPCGEN006`.
+- Responses and errors are sent back using the delivery mode registered for the request's method ID.
+
+**Supported parameter/return types:** primitives, `string` (null allowed), `enum`, `T?` (primitive/enum), `byte[]`, one-dimensional arrays, `List<T>`, and MessageProtocol message types. **Not supported:** `ref`/`out`, `Dictionary`, `IEnumerable<T>` (other than `List<T>`), `Span`-like types. `byte[]`, arrays, and `List<T>` arguments must be **non-null** (null throws NRE).
+
+## Delivery Modes
+
+Per-method `RpcDeliveryMode` — the only delivery enum you ever touch; semantics are provided by the RUDP stack.
+
+| Mode | Guarantee | Use for |
+| --- | --- | --- |
+| `Unreliable` | No guarantee; fastest send | Throwaway telemetry |
+| `ReliableUnordered` | Delivered, any order | Events where order doesn't matter |
+| `Sequenced` | Loss/reordering tolerated; newer supersedes older | Continuous state streams (position) |
+| `ReliableOrdered` | **Default.** Every call, in order | Commands, transactions |
+| `ReliableSequenced` | Reliable + newest-wins ordering | State streams that must not lose updates |
+
+## DTOs and Polymorphic Messages
+
+DTO parameters and return values are MessageProtocol message types. Decorate them in the contract project with the unified `[Message]` attribute:
+
+```csharp
+using MessageProtocol;
+
+[Message(MessageKind.NonId)]   // plain DTO: no wire ID, no category argument allowed
+public partial class Player
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+}
+// then: [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] PlayerJoined Join(Player player);
+```
+
+**Group polymorphism:** declare a parent (`MessageKind.Parent` with explicit wire ID + category) and children (`MessageKind.Child`, no ID — omitted ID defaults to a hash of the type's full name). Send derived instances through a parent-typed parameter; the concrete type survives the wire:
+
+```csharp
+[Message(MessageKind.Parent, 11, MessageCategory.Category2)]
+public partial class ChatLine { public string Text { get; set; } = string.Empty; }
+
+[Message(MessageKind.Child)]
+public partial class ShoutChatLine : ChatLine { }
+
+// Declared: void ChatMessage(ChatLine line);  — a sent ShoutChatLine arrives as ShoutChatLine.
+```
+
+## Generic Procedures
+
+Generic contract methods require per-slot allowed type sets via `[GenericProcedure]` (`AllowMultiple`, one attribute per slot):
+
+```csharp
+[RemoteProcedure(methodId: 5)]
+[GenericProcedure(typeof(int), typeof(string))]
+T GetConfig<T>();                        // call: await hub.GetConfigAsync<int>()
+
+[RemoteProcedure(methodId: 6)]
+[GenericProcedure(typeof(int), typeof(string))]
+string Describe<T>(T value);             // call: await hub.DescribeAsync(42) — T inferred
+
+[RemoteProcedure(methodId: 7)]
+[GenericProcedure(0, typeof(int), typeof(string))]    // slot 0
+[GenericProcedure(1, typeof(float), typeof(double))]  // slot 1
+[GenericProcedure(2, typeof(Player), typeof(ChatLine))] // slot 2
+T1 Blend<T1, T2, T3>(T2 left, T3 right); // supported combos = Cartesian product
+```
+
+- A type parameter used only as a `[GenericMessage]` parameter (e.g. `void Unwrap<T>(GiftBox<T> box)`) inherits its allowed set from that message's `[GenericMessage]` composition declarations instead — no `[GenericProcedure]` needed. There `T` must be an ID-headered message type (`Standalone`/`Parent`/`Child`), not `NonId` or a primitive.
+- Undeclared type arguments fail at compile time (`DRPCGEN008` at call sites, `DRPCGEN007`/`DRPCGEN009` for bad declarations) with a runtime throw as backstop.
+- More than 64 declared combinations per method (slots × allowed types) is rejected (`DRPCGEN009`).
+- Generic constraints (`where T : ...`) are **not supported**.
+- **Wire-compat warning:** the emitted combination index depends on `[GenericProcedure]` declaration order. Reordering the list silently changes the wire format for existing peers — version it deliberately.
+
+## Hubs, Connect, and Listen
+
+**Server hub** — `partial` class inheriting `ServerHub<server contract, client contract>`:
+
+```csharp
+using DRPC.Server.Network;
+
+public partial class GameServerHub : ServerHub<IGameServerProcedures, IGameClientProcedures>
+{
+    private partial Task<int> Add_Implementation(int value1, int value2)
+        => Task.FromResult(value1 + value2);
+
+    private partial Task LogChat_Implementation(string text)
+    {
+        Console.WriteLine($"chat: {text}");
+        return Task.CompletedTask;
+    }
+}
+```
+
+**Client hub** — same pattern, inheriting `ClientHub<server contract, client contract>`. If the server ever reverse-calls the client, the client hub is mandatory (the generated connect type won't compile without it):
+
+```csharp
+using DRPC.Client.Network;
+
+public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClientProcedures>
+{
+    private partial Task<float> EchoSum_Implementation(List<float> values)
+        => Task.FromResult(values.Sum());
+}
+```
+
+**Listen / connect:**
+
+```csharp
+// Server — the onConnected callback runs per accepted peer hub.
+await using var handle = await GameServerHub.ListenAsync(9050, "secret-key", async hub =>
+{
+    float sum = await hub.EchoSumAsync(new List<float> { 1.5f, 2.25f });  // server -> client call
+});
+Console.ReadLine();   // keep the server alive
+
+// Client — then await generated stubs.
+using var hub = await GameClientHub.ConnectAsync("127.0.0.1", 9050, "secret-key");
+int result = await hub.AddAsync(2, 3);                        // 5
+await hub.SetPositionAsync(7, 1.25f, -3.5f);                  // Sequenced
+await hub.LogChatAsync("hello");                              // one-way, no wait
+```
+
+Generated connection surfaces per hub (overload families):
+
+- `ConnectAsync(host, port [, connectionKey | RpcEndpointOptions] [, CancellationToken])`
+- `ListenAsync(port [, connectionKey | RpcEndpointOptions] [, onConnected] [, CancellationToken])`
+- Outgoing stubs are **async-only** (`{Method}Async`); round-trip stubs take an optional trailing `CancellationToken`. One-way stubs take no token (nothing to wait for).
+- `RpcListenHandle`: `IAsyncDisposable`, `ListenTask` (always completes on stop/cancel), `ActiveConnectionCount`.
+
+For code that composes hubs manually instead of using generated wiring: `RpcClient.ConnectAsync<THub>(...)` (has a connect-timeout-ms overload) and `RpcHost.ListenAsync<THub>(...)` (has a `maxConnections` overload), with `HubSessionFactory.CreateRudpSession(channel, hub)` as the session factory.
+
+## Exception & Error
+
+Remote and local failures surface as exceptions on the calling side:
+
+| `RpcErrorCode` | Value | Observed as | Cause |
+| --- | --- | --- | --- |
+| `Unhandled` | 1 | `RpcFaultException` | Peer's implementation body threw |
+| `UnknownMethod` | 2 | `RpcFaultException` | Method ID not registered on peer (version drift between ends) |
+| `Timeout` | 3 | `TimeoutException` (caller-local, never sent on the wire) | Response budget expired |
+| `Disconnected` | 4 | `InvalidOperationException` (caller-local, never sent on the wire) | Session dropped |
+| `Overloaded` | 5 | `RpcFaultException` | Peer's `MaxConcurrentIncoming` exceeded |
+| `PermissionDenied` | 6 | `RpcFaultException` | Peer's `AuthorizeRequestAsync` denied the call |
+| `ValidationFailed` | 7 | `RpcFaultException` | Peer's `_Validate` gate rejected the call |
+
+```csharp
+try
+{
+    await hub.TransferGoldAsync(7, 7, -50);
+}
+catch (RpcFaultException fault) when (fault.ErrorCode == RpcErrorCode.ValidationFailed)
+{
+    Console.WriteLine($"rejected: {fault.Message}");   // CallId, ErrorCode, original message available
+}
+```
+
+`RpcFaultException` lives in `DRPC.Shared` (namespace `DRPC.Shared`); `RpcErrorCode` in `DRPC.Shared.Message`. (`RpcValidationFailedException` is a server-internal signal you normally never see — dispatch converts it to the `ValidationFailed` wire response.)
+
+**Wrong usage → what actually happens:**
+
+| Mistake | Result |
+| --- | --- |
+| `[RemoteProcedure(0)]` intending method ID 0 | Silently means `Unreliable` mode. Use `methodId:` named arg. |
+| `Task`/`Task<T>` return in a contract | Compile error `DRPCGEN003` |
+| Overloaded method names in one contract | Compile error `DRPCGEN003` |
+| `ref`/`out`, `Dictionary<,>`, `Span`, undeclared generic | Compile error `DRPCGEN003` |
+| `null` for `byte[]`/array/`List<T>` argument | NRE |
+| Duplicate methodId (explicit or hash collision) | Compile error `DRPCGEN005` |
+| `OneWay = true` with non-void return | Compile error `DRPCGEN006` |
+| `TimeoutMs = 0` or negative | Compile error `DRPCGEN010` |
+| `TimeoutMs` on a `OneWay` method | Warning `DRPCGEN011` (no wait exists) |
+| Hub class not `partial` | Compile error `DRPCGEN001` |
+| Hub not inheriting `ClientHub<,>`/`ServerHub<,>` | Compile error `DRPCGEN002` |
+| `Validation = true` but no `_Validate` implemented | Compile error (fail-closed — partial declaration disappears) |
+| Calling a method whose ID is missing on the peer (one end rebuilt without the other) | `RpcFaultException` (`UnknownMethod`) at runtime |
+| One end encrypted, other plaintext | RUDP connect succeeds but **no RPC ever completes** — wire incompatibility, not a fallback |
+| `EnableCrc32c` set on only one end | Wire incompatibility; packets discarded |
+| Setting `MaxConcurrentIncoming` while calls are in flight | Cap not enforced (semaphore already created) — set only while idle/right after connect |
+| Expecting one-way failures to come back | They don't — one-way has no response channel; send failures and handler exceptions vanish (server-side `Trace` only) |
+| Relying on `Timeout`/`Disconnected` wire codes | Never sent — they exist as enum values only; observe `TimeoutException`/`InvalidOperationException` locally |
+
+**Generator diagnostics (DRPCGEN\*):**
+
+| ID | Severity | Meaning |
+| --- | --- | --- |
+| `DRPCGEN001` | error | Hub class is not `partial` |
+| `DRPCGEN002` | error | Hub doesn't inherit `ClientHub<,>`/`ServerHub<,>` with contract type args |
+| `DRPCGEN003` | error | Unsupported member: unsupported types, `ref`/`out`, undeclared generic, `Task` return, overloads (checked on the contract declaration itself, hub or not) |
+| `DRPCGEN005` | error | Duplicate method ID within one contract (explicit or hash collision) |
+| `DRPCGEN006` | error | `OneWay = true` but return type isn't `void` |
+| `DRPCGEN007`–`009` | error | Invalid generic-procedure declaration / undeclared call-site type argument / malformed declaration |
+| `DRPCGEN010` | error | `TimeoutMs` not positive and not -1 |
+| `DRPCGEN011` | warning | `TimeoutMs` combined with `OneWay` (meaningless) |
+
+## Advanced
+
+### Transport & call tuning
+
+**Timeout budgets.** `hub.RpcTimeout` is the hub-wide response wait (default 30 s; `TimeSpan.Zero`/negative or `Timeout.InfiniteTimeSpan` = unlimited; expiry = `TimeoutException`). Don't stretch the hub default to accommodate one slow call — that weakens protection for everything else. Give the slow call its own budget instead:
+
+```csharp
+[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 42, TimeoutMs = 400)]      // this call only: 400 ms
+int FastProbe();
+
+[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 43, TimeoutMs = 120_000)] // slow batch: 2 min
+Snapshot BuildSnapshot();
+```
+
+Unset (`-1`) inherits the hub default. Note the expiry scanner ticks at 1 Hz — sub-second `RpcTimeout` values can fire up to ~1 s late.
+
+**Cancellation.** Every round-trip stub accepts a trailing `CancellationToken`. Cancelling ends the wait immediately and frees the call slot; late responses are ignored and the session stays reusable. The request is **not recalled** — the remote implementation still runs to completion.
+
+```csharp
+using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+int result = await hub.AddAsync(2, 3, cts.Token);   // trailing token on any round-trip stub
+```
+
+**Concurrency & backlog limits (all default 0 = unlimited — set explicit caps for production):**
+
+| Knob | Layer | When exceeded |
+| --- | --- | --- |
+| `hub.MaxConcurrentIncoming = 32` | Inbound execution | Non-one-way calls get `Overloaded`; one-way dropped. Set only while idle. |
+| `hub.MaxPendingCalls = 256` | Outbound in-flight | New calls fail fast with `InvalidOperationException` (no queuing) |
+| `RpcEndpointOptions.MaxConnections` / `RpcHost.ListenAsync(port, maxConnections, ...)` | Accepted connections | Excess connects rejected immediately (exhaustion-attack defense) |
+
+**Connection budget.** `RpcEndpointOptions.ConnectTimeoutMs` (default 0 = transport default ≈ 5 s) bounds silent-host connect failures; or use the `RpcClient.ConnectAsync<THub>(host, port, key, connectTimeoutMs, factory)` overload.
+
+**DTLS 1.2 encryption (opt-in, delegated to the transport).** Setting any TLS field on either endpoint turns on encryption; **both ends must enable it**. The DTLS handshake completes after the connection key is accepted; failure/timeout fails the connection. Handshake tuning knobs are intentionally not exposed.
+
+```csharp
+// Server: provide a certificate.
+var serverOptions = new RpcEndpointOptions { ConnectionKey = "secret-key", ServerCertificate = certificate };
+
+// Client: verify by pinning (recommended) —
+var clientOptions = new RpcEndpointOptions { ConnectionKey = "secret-key" };
+clientOptions.TlsCertificateValidation = der =>
+    RudpTlsOptions.GetSha256Fingerprint(der) == expectedSha256Fingerprint;
+using var hub = await GameClientHub.ConnectAsync("127.0.0.1", 9050, clientOptions);
+```
+
+- A client with neither `TlsTargetHost` nor `TlsCertificateValidation` **rejects** the server certificate by default (fail-closed).
+- `TlsTargetHost` (SAN/CN match) additionally requires `TlsAllowNameOnlyCertificateMatch = true` (opt-in; when enabled, expired certificates are still rejected). Prefer pinning in production. Never install an accept-all validation callback.
+- `RpcEndpointOptions.EnableCrc32c` is a separate integrity flag (checksum per packet; violations discarded). Keyless CRC — detects tampering, prevents nothing. Both ends must match.
+
+**Slowloris / frame-bomb defense** (manual path — see Manual hub composition below):
+
+```csharp
+var queue = new MessageQueueOptions
+{
+    FrameTimeout = TimeSpan.FromSeconds(10),  // default 30 s: frame must complete after first byte
+    MaxFrameLength = 1 << 20,                 // default 4 MB
+};
+using var client = await RpcClient.ConnectAsync(host, port, key,
+    channel => new GameClientHub(h => HubSessionFactory.CreateRudpSession(channel, h, queue)));
+```
+
+### Manual hub composition
+
+The generated `ConnectAsync`/`ListenAsync` wiring covers the common path. Drop to `RpcClient`/`RpcHost` when you need something it doesn't express — a scalar connect budget or accept cap without building an `RpcEndpointOptions`, a custom session queue policy (`MessageQueueOptions`), or constructing hubs through your own DI/factory.
+
+**Contract:** hub bases declare `protected THub(Func<HubBase, ISession> sessionFactory)`, and the generator emits a `public` forwarding constructor on your hub — that public constructor is what lets `RpcClient`/`RpcHost` (and your examples) build the hub from outside. If you hand-declare the constructor instead, it must accept the session factory and be publicly accessible. `HubSessionFactory.CreateRudpSession(channel, hub)` (optionally with `MessageQueueOptions`) is the standard session implementation, and both helpers take a `Func<IMessageChannel, THub>` hubFactory that receives the connected channel:
+
+```csharp
+// Client: manual connect with an 800 ms budget (fast-fail on silent hosts).
+using var client = await RpcClient.ConnectAsync("game.example.com", 9050, "secret-key", 800,
+    channel => new GameClientHub(h => HubSessionFactory.CreateRudpSession(channel, h)));
+```
+
+```csharp
+// Server: manual listen with a 100-connection accept cap + per-peer callback.
+await using var handle = await RpcHost.ListenAsync<GameServerHub>(9050, 100, "secret-key",
+    channel => new GameServerHub(h => HubSessionFactory.CreateRudpSession(channel, h)),
+    async hub => { /* per-peer setup; reverse calls via the client-contract stubs */ });
+```
+
+- `RpcHost.ListenAsync<THub>(port, connectionKey, hubFactory, onConnected, ct)` is the no-cap overload; `onConnected` may be `null`.
+- Options-batch variants bundle everything: `RpcClient.ConnectWithOptionsAsync<THub>(host, port, RpcEndpointOptions, hubFactory, ct)` and `RpcHost.ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — key, connect timeout, `MaxConnections`, CRC32c, and DTLS in one object.
+
+### Error hygiene & recovery
+
+- **Stop leaking internals:** `hub.SendErrorDetails = false` sends a fixed generic message for `Unhandled` faults instead of exception text (recommended for internet-exposed endpoints). Server-side `Trace` logs always keep full detail regardless.
+- **Per-method authorization:** override `AuthorizeRequestAsync(int methodId)` on the server hub. Runs *before* the method-table lookup (doesn't reveal whether a method exists). Denials: `PermissionDenied` for round-trip calls; one-way calls are silently dropped.
+- **Observability:** all engine diagnostics (unhandled exceptions, dispatch firewall records) go to `System.Diagnostics.Trace` — attach a `TraceListener` on headless production hosts or the logs vanish.
+- **Disconnect handling:** `hub.Disconnected` fires once per hub lifetime (pending calls are already failed by then). Read `hub.LastDisconnectReason` inside the handler — `DisconnectReason.FlowControl` means the receiver's unprocessed-data cap tripped: the accurate "server too slow" signal. `hub.IsDisconnected` lets late subscribers check whether the event already fired (a hub disconnected before you subscribe never raises it again).
+- **Saturation signal:** `RpcListenHandle.ActiveConnectionCount` approximates live peers for capacity metrics.
+- **Versioning discipline:** there is no cross-version wire compatibility. Deploy both ends together; a peer running old code surfaces as runtime `UnknownMethod` faults, not compile errors. Reordering `[GenericProcedure]` lists also changes the wire format silently.
+
+### Generator & contract deep cuts
+
+- **Method-ID stability:** hash-based auto IDs survive reordering and renaming-free refactors, but **renaming a method or changing its parameter list changes the wire ID**. For contracts peers share across deployments, pin explicit `methodId` values.
+- **What the generator emits per hub:** static `ConnectAsync`/`ListenAsync` overload families, `Task`-returning `{Method}Async` stubs (async only — no sync stubs), generic stubs with type-parameter inference, and `private partial {Method}_Implementation` (+ `{Name}_Validate` when `Validation = true`) declarations for you to fill. Generic implementations keep the open type parameters (`_Implementation<T...>`); dispatch calls closed combinations.
+- **Validation gate details:** `_Validate` receives the same parameters as the method and must return `Task<bool>`. Only `true` invokes `_Implementation`; `false` produces a `ValidationFailed` (7) response without executing it. One-way calls skip silently (no response channel). Missing `_Validate` under `Validation = true` is a compile error — the gate can never silently pass.
+- **Skeleton safety net:** when validation of a member fails, the generator still emits the `_Implementation`/`_Validate` declarations so you get one precise error instead of a wall of CS0759 follow-ups.
+- **Strict payload rule:** parameter/return types must be primitives, supported collections, or carry `[Message]`/`[GenericMessage]` — a type implementing the serializer interface without the attribute is rejected too.
+- **DRPC protocol messages** (`ProcedureCallRequest/Response/Error`) reserve `MessageCategory.Category1` — don't reuse it for app DTOs.
+
+## Known Limitations
+
+- **TemplateSource (F10) is NOT implemented** — there is no scaffold template (`dotnet new`-style project templates do not exist yet).
+- Expiry scanning is 1 Hz: sub-second timeout budgets can fire up to ~1 s late.
+- One-way call failures are silent by design (no response channel).
+- Wire payload format is one-way encoded — no cross-version compatibility promise.
+- Generic type constraints (`where T :`) unsupported; overload sets unsupported.
+- `MaxPendingCalls` enforcement is approximate (admission race can transiently exceed the cap by one).

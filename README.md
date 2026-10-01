@@ -409,5 +409,6 @@ The server console shows the calls arriving (including the server→client rever
 
 ## Documentation and Legacy
 
+- An agent-consumable usage manual for coding agents (pi / Claude Code / Codex skill format) that write code against the DRPC packages lives at [`skills/drpc/SKILL.md`](skills/drpc/SKILL.md) — overview, full feature usage, error model, and advanced tuning.
 - Deeper documentation lives in the [`Document/`](Document/) Obsidian vault — start at [`Document/01-Overview/Home.md`](Document/01-Overview/Home.md); the full public API surface is [`Document/03-Reference/Public-API.md`](Document/03-Reference/Public-API.md), and production hardening guidance is [`Document/04-Guides/Production-Hardening.md`](Document/04-Guides/Production-Hardening.md).
 - The pre-2.0 1.x codebase and its docs are archived under [`Legacy/`](Legacy/).

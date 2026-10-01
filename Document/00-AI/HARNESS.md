@@ -19,7 +19,7 @@
 | 구조 리뷰 기준 | `.pi/skills/review-structure/` | reviewer 참조 — 레이어링·의존성·SOLID·과잉 추상화(YAGNI) 체크리스트 |
 | 보안 리뷰 기준 | `.pi/skills/review-security/` | reviewer 참조 — 서버 권위·신뢰 경계·RPC/직렬화·리소스 소진 체크리스트 |
 | 속도 리뷰 기준 | `.pi/skills/review-performance/` | reviewer 참조 — hot path GC 압력·할당·잠금·복잡도 체크리스트 |
-| 문서 감시 훅 | `.pi/extensions/doc-guard.ts` | agent_settled 시 git 상태 검사. 코드 변경 있는데 `Document/` 미갱신이면 경고 표시 + follow-up 재촉(최대 2회). 대화형(tui) 세션에서만 작동 |
+| 문서 감시 훅 | `.pi/extensions/doc-guard.ts` | agent_settled 시 git 상태 검사. 코드 변경 있는데 `Document/` 미갱신이거나, `Source/` 변경인데 `skills/drpc/SKILL.md`(소비자용 에이전트 사용서) 미갱신이면 경고 표시 + follow-up 재촉(최대 2회). 대화형(tui) 세션에서만 작동 |
 | 리뷰어 에이전트 | `.pi/agents/reviewer.md` | 읽기 전용 검토. 첫 줄 `CLEAN` 또는 `ISSUES` 판정. 빌트인 reviewer를 프로젝트 스코프로 재정의 |
 
 ## 동작 방식
@@ -27,8 +27,8 @@
 ### 문서 동기화
 
 1. 세션/작업 시작: `Document/00-AI/CONTEXT.md` → `Document/00-AI/GLOSSARY.md` → 작업 영역 문서 순서로 읽음 (doc-sync 스킬)
-2. 변경 발생: doc-sync 스킬의 표에 따라 아키텍처/레퍼런스 문서·[[../_meta/Changelog|Changelog]]·ADR 갱신
-3. 누락 방어: doc-guard 훅이 agent 종료 시점에 git 상태를 검사 — 코드 변경 + 문서 미변경이면 상태 표시줄 경고 + 자동 재촉
+2. 변경 발생: doc-sync 스킬의 표에 따라 아키텍처/레퍼런스 문서·[[../_meta/Changelog|Changelog]]·ADR 갱신. `Source/` 기능 변경이면 같은 세션에서 `skills/drpc/SKILL.md`(소비자용 에이전트 사용서)도 반영 ([[../05-Decisions/0005-skill-sync-on-feature-change|ADR-0005]])
+3. 누락 방어: doc-guard 훅이 agent 종료 시점에 git 상태를 검사 — 코드 변경 + 문서 미변경이거나, Source/ 변경 + 사용서(`skills/drpc/SKILL.md`) 미변경이면 상태 표시줄 경고 + 자동 재촉
 
 ### 리뷰 루프 (review-until-clean)
 
