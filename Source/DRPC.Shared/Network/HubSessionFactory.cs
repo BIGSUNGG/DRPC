@@ -45,6 +45,9 @@ public static class HubSessionFactory
     /// new connection attempts are rejected immediately while accepts continue;
     /// Communication 2.0.1 <c>RudpTransportOptions.MaxConnections</c> — server side only);
     /// 0 (default) means unlimited, negative values are rejected.
+    /// A positive <paramref name="disconnectTimeoutMs"/> sets the disconnect-detection window
+    /// (Communication <c>RudpTransportOptions.DisconnectTimeout</c>); 0 (default) keeps the transport
+    /// stack default (5000 ms), negative values are rejected.
     /// When <paramref name="tls"/> is set, the channel is delivered only after a DTLS 1.2 handshake
     /// completes (Communication 2.5.0 <c>RudpTransportOptions.Tls</c> — server: <c>ServerCertificate</c>,
     /// client: <c>TargetHost</c>/<c>RemoteCertificateValidation</c> required). null (default) means plaintext.
@@ -54,11 +57,17 @@ public static class HubSessionFactory
         int connectTimeoutMs = 0,
         int maxConnections = 0,
         bool enableCrc32c = false,
-        RudpTlsOptions? tls = null)
+        RudpTlsOptions? tls = null,
+        int disconnectTimeoutMs = 0)
     {
         if (connectTimeoutMs < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(connectTimeoutMs));
+        }
+
+        if (disconnectTimeoutMs < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(disconnectTimeoutMs));
         }
 
         if (maxConnections < 0)
@@ -80,6 +89,11 @@ public static class HubSessionFactory
         if (maxConnections > 0)
         {
             options.MaxConnections = maxConnections;
+        }
+
+        if (disconnectTimeoutMs > 0)
+        {
+            options.DisconnectTimeout = disconnectTimeoutMs;
         }
 
         if (enableCrc32c)

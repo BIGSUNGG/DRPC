@@ -313,6 +313,7 @@ int result = await hub.AddAsync(2, 3, cts.Token);   // trailing token on any rou
 | `RpcEndpointOptions.MaxConnections` / `RpcHost.ListenAsync(port, maxConnections, ...)` | Accepted connections | Excess connects rejected immediately (exhaustion-attack defense) |
 
 **Connection budget.** `RpcEndpointOptions.ConnectTimeoutMs` (default 0 = transport default ≈ 5 s) bounds silent-host connect failures; or use the `RpcClient.ConnectAsync<THub>(host, port, key, connectTimeoutMs, factory)` overload.
+**Dead-peer detection.** `RpcEndpointOptions.DisconnectTimeoutMs` (default 0 = transport default 5000 ms) bounds how long a silent peer is kept before disconnect; raise for lossy/mobile links.
 
 **DTLS 1.2 encryption (opt-in, delegated to the transport).** Setting any TLS field on either endpoint turns on encryption; **both ends must enable it**. The DTLS handshake completes after the connection key is accepted; failure/timeout fails the connection. Handshake tuning knobs are intentionally not exposed.
 

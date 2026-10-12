@@ -27,6 +27,15 @@ public sealed class RpcEndpointOptions
     public int MaxConnections { get; set; }
 
     /// <summary>
+    /// Disconnect-detection timeout (ms) — with no packets from the peer for this long, the peer is
+    /// considered disconnected (Communication <c>RudpTransportOptions.DisconnectTimeout</c>; UDP has no
+    /// end-of-stream, so this is the only half-open detection signal — separate from app-level heartbeats).
+    /// 0 (default) keeps the transport stack default (5000 ms). Raise for lossy/mobile links
+    /// (10000-15000 ms), lower for faster dead-peer detection. Negative values are rejected.
+    /// </summary>
+    public int DisconnectTimeoutMs { get; set; }
+
+    /// <summary>
     /// Enables packet integrity checking (CRC32c) — every send appends a checksum (4 bytes) and the receiver
     /// discards violating packets before protocol processing
     /// (Communication <c>RudpTransportOptions.Crc32cEnabled</c>). <b>Both ends must use the same setting</b>
@@ -75,7 +84,7 @@ public sealed class RpcEndpointOptions
     /// </summary>
     public RudpTransportOptions ToTransportOptions()
         => HubSessionFactory.CreateTransportOptions(
-            ConnectionKey, ConnectTimeoutMs, MaxConnections, EnableCrc32c, TlsOptions);
+            ConnectionKey, ConnectTimeoutMs, MaxConnections, EnableCrc32c, TlsOptions, DisconnectTimeoutMs);
 
     /// <summary>Assembles an <see cref="RudpTlsOptions"/> from the set TLS fields. <c>null</c> (plaintext) when nothing is set.</summary>
     private RudpTlsOptions? TlsOptions

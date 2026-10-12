@@ -3,10 +3,13 @@ project: DS_RPC
 type: meta
 status: stable
 tags: [meta, changelog]
-updated: 2026-09-30
+updated: 2026-10-12
 ---
 
 # Changelog
+
+## 2026-10-12 — v3.6.1 (local, UniNet ADR-0033 연동)
+- **`RpcEndpointOptions.DisconnectTimeoutMs` 전달 추가** — 유지(하프오픈) 타임아웃을 엔드포인트 옵션에서 설정 가능하게 연결(양수 = 적용, 0 = 전송 기본 5000ms, 음수 거부). `HubSessionFactory.CreateTransportOptions`에 `disconnectTimeoutMs` 선택 파라미터 추가(기존 호출처 전부 호환). 드라이버: UniNet 실사용 값 항목 — 기존에는 전송 옵션에 해당 필드가 있었으나 DRPC 공개 경로로 전달 불가였음. 로컬 피드 패킹(nuget.org 미게시 — 형제 2.7.1/3.2.1 nupkg 확보와 함께 로컬 피드에 배치).
 
 ## 2026-09-30 — skills/drpc: 수동 허브 구성 절차 보강
 

@@ -322,7 +322,7 @@ Rules that matter:
 
 ## Connection Options
 
-`RpcEndpointOptions` bundles endpoint settings (all default to unset): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `MaxConnections` (server-side concurrent-accept cap, 0 = unlimited), `EnableCrc32c`, and the TLS fields above. Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
+`RpcEndpointOptions` bundles endpoint settings (all default to unset): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, 0 = unlimited), `EnableCrc32c`, and the TLS fields above. Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
 
 For code that composes hubs manually instead of using generated wiring, `RpcClient.ConnectAsync<THub>` (with a connect-timeout overload) and `RpcHost.ListenAsync<THub>` (with a `maxConnections` overload) are the underlying helpers.
 
