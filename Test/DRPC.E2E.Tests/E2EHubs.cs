@@ -76,6 +76,20 @@ public interface IServerProcedures : IServerProcedureDeclarations
     [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 14, Validation = true)]
     [GenericProcedure(typeof(int), typeof(string))]
     T GuardedDefault<T>();
+
+    /// <summary>Collection parameters used to verify the length-prefix guard (hostile prefix vs. valid payload).</summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 15)]
+    int SumList(List<int> values);
+
+    /// <summary>Array counterpart of <see cref="SumList"/>.</summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 16)]
+    int SumArray(int[] values);
+
+    /// <summary>Collection of a NonId message that has no members. 메시지 원소도 직렬화 헤더로 최소 1바이트를
+    /// 소비하므로 컬렉션 읽기 가드의 바이트 상한이 그대로 적용되고, 이 계약은 그 가드가 정상 프레임을 거부하지
+    /// 않음을 고정한다.</summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 17)]
+    int CountPings(List<EmptyPing> pings);
 }
 
 public interface IClientProcedures : IClientProcedureDeclarations
@@ -102,6 +116,14 @@ public partial class OrderSummary
 {
     public string Receipt { get; set; } = string.Empty;
     public decimal Total { get; set; }
+}
+
+/// <summary>NonId message without members: no member is serialized, so its wire image is only the 1-byte NonId
+/// header. 메시지 원소도 헤더 1바이트를 쓰므로 컬렉션 읽기 가드의 바이트 상한이 적용되고, 가드가 정상 프레임을
+/// 거부하지 않음을 고정하는 데 쓴다.</summary>
+[Message(MessageKind.NonId)]
+public partial class EmptyPing
+{
 }
 
 [Message(MessageKind.Parent, 20)]
@@ -202,6 +224,12 @@ public partial class E2EServerHub : ServerHub<IServerProcedures, IClientProcedur
     private partial Task<bool> GuardedDefault_Validate<T>() => Task.FromResult(typeof(T) == typeof(int));
 
     private partial Task<T> GuardedDefault_Implementation<T>() => Task.FromResult<T>(default!);
+
+    private partial Task<int> SumList_Implementation(List<int> values) => Task.FromResult(values.Sum());
+
+    private partial Task<int> SumArray_Implementation(int[] values) => Task.FromResult(values.Sum());
+
+    private partial Task<int> CountPings_Implementation(List<EmptyPing> pings) => Task.FromResult(pings.Count);
 }
 
 /// <summary>

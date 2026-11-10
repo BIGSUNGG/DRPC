@@ -200,6 +200,8 @@ internal static class RpcPayload
 
             string elementType = array.ElementType.ToDisplayString(Qualified);
             sb.AppendLine($"{indent}int __length{depth} = {Rd}.ReadInt32();");
+            EmitCollectionLengthGuard(sb, indent, depth, MinimumElementWireSize(array.ElementType, references),
+                array.ElementType.IsReferenceType);
             sb.AppendLine($"{indent}{target} = new {elementType}[__length{depth}];");
             sb.AppendLine($"{indent}for (int __i{depth} = 0; __i{depth} < __length{depth}; __i{depth}++)");
             sb.AppendLine($"{indent}{{");
@@ -221,6 +223,8 @@ internal static class RpcPayload
         if (type is INamedTypeSymbol list && TryListOfT(list, out ITypeSymbol? element))
         {
             sb.AppendLine($"{indent}int __length{depth} = {Rd}.ReadInt32();");
+            EmitCollectionLengthGuard(sb, indent, depth, MinimumElementWireSize(element!, references),
+                element!.IsReferenceType);
             sb.AppendLine($"{indent}{target} = new {type.ToDisplayString(Qualified)}(__length{depth});");
             sb.AppendLine($"{indent}for (int __i{depth} = 0; __i{depth} < __length{depth}; __i{depth}++)");
             sb.AppendLine($"{indent}{{");
@@ -237,6 +241,117 @@ internal static class RpcPayload
         }
 
         throw new System.NotSupportedException($"EmitRead: unsupported type {type.ToDisplayString()}");
+    }
+
+    /// <summary>
+    /// Rejects a collection length prefix that cannot fit in the payload, before the container is allocated.
+    /// Without the check a 4-byte prefix alone (e.g. 0x40000000) would force a gigabyte-scale allocation
+    /// (remote DoS).
+    ///
+    /// Three limits are emitted, in this order:
+    /// <list type="number">
+    /// <item>A negative count is always rejected.</item>
+    /// <item>For a reference element type only, an absolute count cap (2^20). Such an element costs at least an
+    /// 8-byte reference plus an object header on the heap while occupying few wire bytes, so the byte bound below
+    /// would still admit an oversized allocation from a small frame. Value elements are deliberately not capped:
+    /// a legal maximum frame can carry more than 2^20 of them.</item>
+    /// <item>For every element type, the remaining-byte bound
+    /// (<c>(long)count × minimumElementBytes ≤ Remaining</c>), which is sound because each supported element
+    /// occupies at least one wire byte.</item>
+    /// </list>
+    /// </summary>
+    static void EmitCollectionLengthGuard(StringBuilder sb, string indent, int depth, int minimumElementBytes,
+        bool isReferenceElement)
+    {
+        string length = $"__length{depth}";
+
+        sb.AppendLine($"{indent}if ({length} < 0)");
+        sb.AppendLine($"{indent}{{");
+        sb.AppendLine($"{indent}    throw new global::System.IO.InvalidDataException(\"Collection length prefix (\" + {length} + \") is negative.\");");
+        sb.AppendLine($"{indent}}}");
+
+        if (isReferenceElement)
+        {
+            sb.AppendLine($"{indent}// A reference element amplifies heap cost per payload byte (at least an 8-byte reference plus");
+            sb.AppendLine($"{indent}// an object header), so the element count itself is capped. Value elements are not capped.");
+            sb.AppendLine($"{indent}if ({length} > 1048576)");
+            sb.AppendLine($"{indent}{{");
+            sb.AppendLine($"{indent}    throw new global::System.IO.InvalidDataException(\"Collection length prefix (\" + {length} + \") exceeds the reference-element count limit (1048576).\");");
+            sb.AppendLine($"{indent}}}");
+        }
+
+        string minBytes = minimumElementBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        sb.AppendLine($"{indent}// Every element occupies at least {minBytes} byte(s), so a prefix above the remaining byte count cannot be valid.");
+        sb.AppendLine($"{indent}if ((long){length} * {minBytes} > {Rd}.Remaining)");
+        sb.AppendLine($"{indent}{{");
+        sb.AppendLine($"{indent}    throw new global::System.IO.InvalidDataException(\"Collection length prefix (\" + {length} + \") exceeds the remaining payload (\" + {Rd}.Remaining + \").\");");
+        sb.AppendLine($"{indent}}}");
+    }
+
+    /// <summary>
+    /// The fewest wire bytes one element of <paramref name="type"/> can occupy (at least 1).
+    /// An element never consumes less than this, so a length prefix above (Remaining / result) cannot be valid.
+    /// </summary>
+    static int MinimumElementWireSize(ITypeSymbol type, AttributeReferences references)
+    {
+        // DRPC never writes a message payload itself — it delegates to the MessageProtocol generated serializer,
+        // and that code writes the header byte first (NonId: the type header 0x10, ID kinds: the id), so a message
+        // element occupies at least 1 byte no matter how few members it has. Checked first because no other shape
+        // below can be a message.
+        if (type.IsMessage(references))
+        {
+            return 1;
+        }
+
+        switch (type.SpecialType)
+        {
+            case SpecialType.System_Boolean:
+            case SpecialType.System_SByte:
+            case SpecialType.System_Byte:
+                return 1;
+            case SpecialType.System_Char:
+            case SpecialType.System_Int16:
+            case SpecialType.System_UInt16:
+                return 2;
+            case SpecialType.System_Int32:
+            case SpecialType.System_UInt32:
+            case SpecialType.System_Single:
+                return 4;
+            case SpecialType.System_Int64:
+            case SpecialType.System_UInt64:
+            case SpecialType.System_Double:
+                return 8;
+            case SpecialType.System_Decimal:
+                return 16;
+            case SpecialType.System_String:
+                return 4;
+        }
+
+        ITypeSymbol? underlying = underlyingType(type);
+        if (underlying != null)
+        {
+            return MinimumElementWireSize(underlying, references);
+        }
+
+        if (type is INamedTypeSymbol nullable && nullable.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+        {
+            return 1;
+        }
+
+        if (type is IArrayTypeSymbol { Rank: 1 })
+        {
+            return 4;
+        }
+
+        if (type is INamedTypeSymbol named && TryListOfT(named, out _))
+        {
+            return 4;
+        }
+
+        // Every payload shape IsSupported accepts today occupies at least one wire byte on the wire, so 1 is a safe
+        // floor for a shape this method does not model. A future shape whose wire image can be empty must carry its
+        // own cap separately (until then 1 is the safe lower bound).
+        return 1;
     }
 
     /// <summary>

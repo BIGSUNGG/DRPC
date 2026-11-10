@@ -3,10 +3,21 @@ project: DS_RPC
 type: meta
 status: stable
 tags: [meta, changelog]
-updated: 2026-10-12
+updated: 2026-11-10
 ---
 
 # Changelog
+
+## 2026-11-10 — 컬렉션 길이 프리픽스 가드 (원격 DoS 수정)
+
+- **수신 컬렉션 사전 할당 전 길이 검증 추가** — `RpcPayload.EmitRead` 의 배열(`T[]` — `byte[]` 제외)과 `List<T>` 분기가 와이어에서 읽은 개수를 검증 없이 `new T[__lengthN]`/`new List<T>(__lengthN)` 에 넘겨, 4바이트 길이 프리픽스(예: `0x40000000`)만 담은 프레임으로 서버에 GB급 할당을 유발할 수 있었다(원격 DoS·OOM). 이제 `ReadInt32()` 직후·할당 직전에 다음 순서로 검증한다:
+  - **① 음수 개수는 항상 거부** — `__lengthN < 0` 이면 `InvalidDataException`(`"Collection length prefix (…) is negative."`).
+  - **② 참조 형식 원소 컬렉션만 개수 상한 2^20(`1048576`)** — 메시지 객체·`string`·중첩 배열/`List<T>` 처럼 원소가 참조 형식이면 payload 1바이트당 힙 비용이 최소 8바이트 참조 + 객체 헤더로 증폭되므로 개수 자체를 제한한다(`"exceeds the reference-element count limit (1048576)"`).
+  - **③ 모든 컬렉션에 바이트 상한** — 타입별 최소 와이어 크기 × 개수 ≤ 잔여 바이트 (`(long)__lengthN × minBytes ≤ __rd.Remaining`). 최소 크기는 `RpcPayload.MinimumElementWireSize` 가 정한다: 수치형(`bool`·`sbyte`·`byte`=1, `char`·`short`·`ushort`=2, `int`·`uint`·`float`=4, `long`·`ulong`·`double`=8, `decimal`=16), `string`=4(길이 프리픽스), enum=기반 정수형, `Nullable<T>`=1(존재 플래그), 1차원 배열·`List<T>`=4(길이 프리픽스), `[Message]`=1. 모델링하지 않은 형상의 fallback 은 **1** 이며, 오늘 `IsSupported` 가 허용하는 모든 payload 형상이 와이어에서 최소 1바이트를 소비하기 때문이다(이 값을 0으로 낮추는 형상이 생기면 그 형상이 자체 상한을 따로 가져야 한다).
+  - **④ `byte[]` 는 이 가드 대상이 아니다** — 기존 `EnsureRemaining` 프레임 경계 경로 그대로 무변경.
+  - **값 형식 컬렉션에는 개수 상한이 없다** — `List<bool>` 1,048,577개(≈1MB)·`List<byte>` 200만개(≈2MB)처럼 전송 기본 4MB 프레임에서 충분히 정상인 payload 를 거부하지 않는다. 개수 상한이 실제로 필요한 경우는 원소 힙 비용이 payload 바이트에 비례하지 않는 참조 형식뿐이고, 값 형식은 ③ 의 바이트 상한만 받는다(계약이 금지하는 "정상 프레임 거부" 회귀 방지). `MinimumElementWireSize <= 0` 조기 반환 분기는 삭제 — `minBytes` 가 항상 ≥1 이라 도달 불가·불필요.
+- **와이어 포맷·공개 API 무변화** — 인코딩 규칙·시그니처는 그대로이고 수신 측 검증만 추가됐다. 악성 페이로드는 `InvalidDataException` 으로 거부되어 디스패치의 일반 오류 처리 경로를 타고 `Unhandled`(1) 오류 응답이 되며, one-way 호출은 응답 채널이 없어 폐기된다(서버는 생존해 다음 호출을 계속 처리).
+- **테스트 추가** — 생성기 `RpcHubGeneratorTests.Collection_read_guards_length_prefix_before_allocating`(값 형식 `List<int>`·`int[]`: 음수 가드 → 바이트 상한 → 할당 순서 단언 + `1048576` 미방출 = 값 형식 무상한 고정), `Collection_read_bounds_each_element_type_by_its_minimum_wire_size`(12케이스: `bool`=1·`byte`=1·`char`=2·`short`=2·`int`=4·`long`=8·`decimal`=16·`string`=4·`int?`=1·enum=4·`List<int>`=4·메시지=1 로 방출 배율을 케이스별 고정 + 음수 → (참조면 개수) → 바이트 → 할당 순서, 참조 원소(`string`·`List<int>`·메시지)만 `1048576` 방출·값 원소(`bool`·`byte`·`char`·`short`·`int`·`long`·`decimal`·`int?`·enum)는 미방출). E2E `RudpLoopbackTests.Collection_length_prefix_beyond_payload_yields_unhandled_fault_and_server_survives`(methodId 15/16 에 `int.MaxValue` 프리픽스만, methodId 17 에 개수 상한 미만인 개수 `10` 만 전송 → 모두 `Unhandled`, 직후 정상 호출 성공으로 서버 생존 확인 — 17 은 개수 상한이 아니라 바이트 상한이 잡는 케이스)·`Collection_negative_length_prefix_yields_unhandled_fault_and_server_survives`(methodId 15 에 `-1` → `Unhandled`, 메시지에 `negative` 포함, 직후 정상 호출로 서버 생존 확인 — 값 형식이라 개수 상한이 없는 경로에서 ① 이 잡는다는 고정)·`Collection_parameters_roundtrip_within_the_length_guard`(`1,2,3`→6·`4,5`→9 정상 왕복)·`Collection_of_message_elements_roundtrips`(메시지 원소 컬렉션 정상 왕복: `List<EmptyPing>` 3개 → 3, 빈 리스트 → 0 — 가드 오탐 없음). E2E 계약에 `SumList`/`SumArray`(methodId 15/16)·`CountPings`(methodId 17) 추가.
 
 ## 2026-10-12 — v3.6.1 (local, UniNet ADR-0033 연동)
 - **`RpcEndpointOptions.DisconnectTimeoutMs` 전달 추가** — 유지(하프오픈) 타임아웃을 엔드포인트 옵션에서 설정 가능하게 연결(양수 = 적용, 0 = 전송 기본 5000ms, 음수 거부). `HubSessionFactory.CreateTransportOptions`에 `disconnectTimeoutMs` 선택 파라미터 추가(기존 호출처 전부 호환). 드라이버: UniNet 실사용 값 항목 — 기존에는 전송 옵션에 해당 필드가 있었으나 DRPC 공개 경로로 전달 불가였음. 로컬 피드 패킹(nuget.org 미게시 — 형제 2.7.1/3.2.1 nupkg 확보와 함께 로컬 피드에 배치).

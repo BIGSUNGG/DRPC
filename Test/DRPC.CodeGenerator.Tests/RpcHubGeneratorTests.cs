@@ -237,6 +237,110 @@ public class RpcHubGeneratorTests
     }
 
     [Fact]
+    public void Collection_read_guards_length_prefix_before_allocating()
+    {
+        // A hostile peer can send only a 4-byte length prefix, so the read side must validate the
+        // count against the remaining payload before it allocates the container. `int` elements are a
+        // value type, so the negative check and the remaining-byte bound (4 bytes per element) apply —
+        // and no absolute count cap is emitted for them.
+        var result = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 7)] int Sum(List<int> values, int[] numbers);"));
+
+        string listNegativeGuard = "if (__length1 < 0)";
+        string arrayNegativeGuard = "if (__length2 < 0)";
+        string listByteGuard = "if ((long)__length1 * 4 > __rd.Remaining)";
+        string arrayByteGuard = "if ((long)__length2 * 4 > __rd.Remaining)";
+        Assert.Contains(listNegativeGuard, result.GeneratedSource);
+        Assert.Contains(arrayNegativeGuard, result.GeneratedSource);
+        Assert.Contains(listByteGuard, result.GeneratedSource);
+        Assert.Contains(arrayByteGuard, result.GeneratedSource);
+        Assert.Contains("throw new global::System.IO.InvalidDataException(\"Collection length prefix (\" + __length1 + \") is negative.\");", result.GeneratedSource);
+        Assert.Contains("throw new global::System.IO.InvalidDataException(\"Collection length prefix (\" + __length2 + \") is negative.\");", result.GeneratedSource);
+        Assert.Contains("throw new global::System.IO.InvalidDataException(\"Collection length prefix (\" + __length1 + \") exceeds the remaining payload (\" + __rd.Remaining + \").\");", result.GeneratedSource);
+        Assert.Contains("throw new global::System.IO.InvalidDataException(\"Collection length prefix (\" + __length2 + \") exceeds the remaining payload (\" + __rd.Remaining + \").\");", result.GeneratedSource);
+
+        // Value elements must not be capped by an absolute count: a legal maximum frame may carry more than 2^20 of them.
+        Assert.DoesNotContain("1048576", result.GeneratedSource);
+
+        string listAllocation = "values = new global::System.Collections.Generic.List<global::System.Int32>(__length1);";
+        string arrayAllocation = "numbers = new global::System.Int32[__length2];";
+        Assert.Contains(listAllocation, result.GeneratedSource);
+        Assert.Contains(arrayAllocation, result.GeneratedSource);
+        Assert.True(result.GeneratedSource.IndexOf(listNegativeGuard, StringComparison.Ordinal) < result.GeneratedSource.IndexOf(listByteGuard, StringComparison.Ordinal));
+        Assert.True(result.GeneratedSource.IndexOf(listByteGuard, StringComparison.Ordinal) < result.GeneratedSource.IndexOf(listAllocation, StringComparison.Ordinal));
+        Assert.True(result.GeneratedSource.IndexOf(arrayNegativeGuard, StringComparison.Ordinal) < result.GeneratedSource.IndexOf(arrayByteGuard, StringComparison.Ordinal));
+        Assert.True(result.GeneratedSource.IndexOf(arrayByteGuard, StringComparison.Ordinal) < result.GeneratedSource.IndexOf(arrayAllocation, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("bool", 1, false)]
+    [InlineData("byte", 1, false)]
+    [InlineData("char", 2, false)]
+    [InlineData("short", 2, false)]
+    [InlineData("int", 4, false)]
+    [InlineData("long", 8, false)]
+    [InlineData("decimal", 16, false)]
+    [InlineData("string", 4, true)]
+    [InlineData("int?", 1, false)]
+    [InlineData("TestColor", 4, false)]
+    [InlineData("List<int>", 4, true)]
+    [InlineData("EmptyPing", 1, true)]
+    public void Collection_read_bounds_each_element_type_by_its_minimum_wire_size(string elementType, int minimumBytes,
+        bool referenceElement)
+    {
+        // The byte bound is only sound if the per-element minimum is right, so the emitted multiplier is pinned
+        // per element shape. Enums bound by their underlying integer, Nullable<T> by its presence flag, and a
+        // container by its own length prefix. A message element is at least 1 byte: DRPC delegates message
+        // serialization to the MessageProtocol generated serializer, which always writes the header byte first
+        // (NonId = 0x10, ID kinds = the id), so a member-less NonId message still occupies one byte per element.
+        string source = GeneratorHarness.ClientHub(
+                $"[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 7)] int Count(List<{elementType}> values);")
+            + """
+              public enum TestColor
+              {
+                  Red,
+              }
+
+              [MessageProtocol.Message(MessageProtocol.MessageKind.NonId)]
+              public partial class EmptyPing
+              {
+              }
+              """;
+
+        var result = GeneratorHarness.Run(source);
+
+        string negativeGuard = "if (__length1 < 0)";
+        string byteGuard = $"if ((long)__length1 * {minimumBytes} > __rd.Remaining)";
+        string countCap = "if (__length1 > 1048576)";
+        string allocation = "(__length1);";
+
+        Assert.Contains(negativeGuard, result.GeneratedSource);
+        Assert.Contains(byteGuard, result.GeneratedSource);
+        Assert.Contains(allocation, result.GeneratedSource);
+
+        int negativeAt = result.GeneratedSource.IndexOf(negativeGuard, StringComparison.Ordinal);
+        int bytesAt = result.GeneratedSource.IndexOf(byteGuard, StringComparison.Ordinal);
+        Assert.True(negativeAt < bytesAt);
+        Assert.True(bytesAt < result.GeneratedSource.IndexOf(allocation, StringComparison.Ordinal));
+
+        // A count cap is only justified for reference elements, whose heap cost per element (8-byte reference plus
+        // an object header) is decoupled from payload bytes. Value elements must stay uncapped: a legal maximum
+        // frame can carry more than 2^20 of them (e.g. a List<bool> of ~1 MB), and rejecting those would be a
+        // contract regression.
+        if (referenceElement)
+        {
+            Assert.Contains(countCap, result.GeneratedSource);
+            int capAt = result.GeneratedSource.IndexOf(countCap, StringComparison.Ordinal);
+            Assert.True(negativeAt < capAt);
+            Assert.True(capAt < bytesAt);
+        }
+        else
+        {
+            Assert.DoesNotContain("1048576", result.GeneratedSource);
+        }
+    }
+
+    [Fact]
     public void Nullable_payload_emits_presence_flag()
     {
         var result = GeneratorHarness.Run(GeneratorHarness.ClientHub(

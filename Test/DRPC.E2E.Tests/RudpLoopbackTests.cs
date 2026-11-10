@@ -430,6 +430,90 @@ public class RudpLoopbackTests
     }
 
     [Fact]
+    public async Task Collection_length_prefix_beyond_payload_yields_unhandled_fault_and_server_survives()
+    {
+        int port = NextPort();
+        await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+
+        // methodId 15 = SumList(List<int>), 16 = SumArray(int[]). Both read a 4-byte length prefix before
+        // allocating, so a prefix-only frame (int.MaxValue) must be rejected instead of triggering a huge allocation.
+        foreach (int methodId in new[] { 15, 16 })
+        {
+            using var rogue = await RpcClient.ConnectAsync("127.0.0.1", port, Key,
+                channel => new RogueClientHub(hub => HubSessionFactory.CreateRudpSession(channel, hub)));
+
+            RpcFaultException fault = await Assert.ThrowsAsync<RpcFaultException>(
+                () => Within(rogue.ProbeAsync(methodId, BitConverter.GetBytes(int.MaxValue))));
+            Assert.Equal(RpcErrorCode.Unhandled, fault.ErrorCode);
+            Assert.Contains("Collection length prefix", fault.Message);
+        }
+
+        // methodId 17 = CountPings(List<EmptyPing>). The count 10 is far below the absolute cap, so only the
+        // byte bound can reject it: ten message elements need at least ten header bytes while the payload
+        // carries none. This pins the message path at runtime, not just in the emitted source.
+        using (var rogue = await RpcClient.ConnectAsync("127.0.0.1", port, Key,
+            channel => new RogueClientHub(hub => HubSessionFactory.CreateRudpSession(channel, hub))))
+        {
+            RpcFaultException fault = await Assert.ThrowsAsync<RpcFaultException>(
+                () => Within(rogue.ProbeAsync(17, BitConverter.GetBytes(10))));
+            Assert.Equal(RpcErrorCode.Unhandled, fault.ErrorCode);
+            Assert.Contains("Collection length prefix", fault.Message);
+        }
+
+        // The server survived every hostile frame: it still accepts and serves a normal call.
+        E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
+        Assert.Equal(3, await Within(client.AddAsync(1, 2)));
+        client.Dispose();
+    }
+
+    [Fact]
+    public async Task Collection_negative_length_prefix_yields_unhandled_fault_and_server_survives()
+    {
+        int port = NextPort();
+        await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+
+        // methodId 15 = SumList(List<int>). `int` is a value type, so no count cap is emitted for it — the
+        // negative check must reject the prefix on its own, before the byte bound or the allocation runs.
+        using (var rogue = await RpcClient.ConnectAsync("127.0.0.1", port, Key,
+            channel => new RogueClientHub(hub => HubSessionFactory.CreateRudpSession(channel, hub))))
+        {
+            RpcFaultException fault = await Assert.ThrowsAsync<RpcFaultException>(
+                () => Within(rogue.ProbeAsync(15, BitConverter.GetBytes(-1))));
+            Assert.Equal(RpcErrorCode.Unhandled, fault.ErrorCode);
+            Assert.Contains("negative", fault.Message);
+        }
+
+        // The server survived the hostile frame: it still accepts and serves a normal call.
+        E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
+        Assert.Equal(3, await Within(client.AddAsync(1, 2)));
+        client.Dispose();
+    }
+
+    [Fact]
+    public async Task Collection_parameters_roundtrip_within_the_length_guard()
+    {
+        var (_, client, handle) = await PairAsync();
+        await using var _ = handle;
+
+        // The guard must not reject legal frames.
+        Assert.Equal(6, await Within(client.SumListAsync(new List<int> { 1, 2, 3 })));
+        Assert.Equal(9, await Within(client.SumArrayAsync(new[] { 4, 5 })));
+        client.Dispose();
+    }
+
+    [Fact]
+    public async Task Collection_of_message_elements_roundtrips()
+    {
+        var (_, client, handle) = await PairAsync();
+        await using var _ = handle;
+
+        // A collection of message elements round-trips normally (the length guard does not misfire).
+        Assert.Equal(3, await Within(client.CountPingsAsync(new List<EmptyPing> { new(), new(), new() })));
+        Assert.Equal(0, await Within(client.CountPingsAsync(new List<EmptyPing>())));
+        client.Dispose();
+    }
+
+    [Fact]
     public async Task Validation_pass_runs_implementation()
     {
         var (_, client, handle) = await PairAsync();
