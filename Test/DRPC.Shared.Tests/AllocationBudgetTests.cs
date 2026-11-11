@@ -31,18 +31,18 @@ public class AllocationBudgetTests
 
     const long PendingCappedRoundtripBudgetBytes = 528;
 
-    // Suspending receive path (implementation awaits Task.Yield, so the dispatch suspends and the response is sent from
-    // the continuation). Measured basis in this harness on 2026-11-11: 686-708 B per call over six runs (three before and
-    // three after the wrapper/dispatch merge), so the budget sits ~27% above the worst run. It is larger than the 319 B
-    // BenchmarkDotNet reports for the same path because the continuation lands on the measured thread here, charging the
-    // response message, its send options and the fake session's recording to this counter too. That part is constant,
-    // which is what makes the budget usable as a ceiling.
-    // What this catches: a doubled dispatch, an extra payload copy or a per-request options allocation (300 B and up).
-    // What it does NOT catch: the wrapper/dispatch merge that motivated this path. That merge removes one state machine
-    // and its continuation record — 119 B in BenchmarkDotNet, ~64 B of boxes by static size — which is BELOW this
-    // harness's resolution: measured 686-699 B before and 695-708 B after, the ranges overlap and even invert. That axis
-    // is pinned by the committed benchmark instead; Document/03-Reference/Performance.md carries both figures.
-    const long SuspendingDispatchBudgetBytes = 900;
+    // Suspending receive path, isolated: the implementation awaits Task.Yield so the dispatch really suspends, and the
+    // request is one-way (CallId 0) so no response is built or sent. What is left in the window is the suspension itself —
+    // the boxed dispatch state machine, the yield continuation and its bookkeeping.
+    //
+    // Measured basis (2026-11-11, retained logs artifacts/production-audit/suspending-dispatch-before.log and -after.log):
+    // 675-712 B/call with the firewall and dispatch in one async method, 812-826 B with the pre-merge two-method shape.
+    // That 118 B is exactly what this gate keeps out: one state machine box (64 B by static size) plus the continuation
+    // record its await registered on the core's task. The budget sits between the two shapes — 68 B above the worst
+    // merged run (712 B), 32 B below the cheapest two-method run (812 B) — so re-extracting the core fails here.
+    // BenchmarkDotNet reports the same delta on a two-way request as 438 -> 319 B; Document/03-Reference/Performance.md
+    // carries both figures.
+    const long SuspendingDispatchBudgetBytes = 780;
 
     const int WarmupCalls = 100;
     const int MeasuredCalls = 100;
@@ -226,65 +226,51 @@ public class AllocationBudgetTests
     }
 
     /// <summary>
-    /// Receive path where the implementation genuinely suspends: the dispatch boxes its state machine and the response
-    /// is sent from a thread-pool continuation. The measured thread therefore has to wait for that continuation, which
-    /// is what the spin does — it allocates nothing, so the budget still measures hub allocation only.
+    /// The suspending receive path, isolated from the response. The implementation awaits <see cref="Task.Yield"/>, so the
+    /// dispatch suspends; the request is <em>one-way</em> (<c>CallId 0</c>), so no response message is built or sent and
+    /// nothing off this thread can land in the measurement.
+    /// <para>
+    /// Both things the receive path can regress by are inside this budget: the shape of the dispatch — one async method
+    /// since the firewall and the core were merged, 675-712 B, against 812-826 B for the two-method shape that added a
+    /// second boxed state machine — and any per-request allocation added to the suspension itself. The numbers and their
+    /// raw logs are in the budget comment above.
+    /// </para>
     /// </summary>
     [Fact]
     public void IncomingDispatchOfSuspendingImplementation_StaysWithinAllocationBudget()
     {
         var session = new FakeSession();
         using var hub = new TestHub(session);
+        int resumed = 0;
         hub.Register(1, async _ =>
         {
             await Task.Yield();
+            Volatile.Write(ref resumed, 1);
             return ResponsePayload;
         });
 
-        int answered = 0;
-        session.OnSend = message =>
+        var request = new ProcedureCallRequestMessage(0u, 1, Payload);
+
+        long perCall = MeasurePerCall("incoming one-way dispatch with a suspending implementation", SuspendingDispatchBudgetBytes, () =>
         {
-            if (message is ProcedureCallResponseMessage)
-            {
-                Volatile.Write(ref answered, 1);
-            }
-
-            return true;
-        };
-
-        var request = new ProcedureCallRequestMessage(7u, 1, Payload);
-
-        long perCall = MeasurePerCall("incoming dispatch with a suspending implementation", SuspendingDispatchBudgetBytes, () =>
-        {
-            Volatile.Write(ref answered, 0);
+            Volatile.Write(ref resumed, 0);
             hub.OnReceiveRPCRequestMessage(request);
 
             long started = Environment.TickCount64;
             SpinWait spin = default;
-            while (Volatile.Read(ref answered) == 0)
+            while (Volatile.Read(ref resumed) == 0)
             {
                 spin.SpinOnce();
                 Assert.True(Environment.TickCount64 - started < 10_000,
-                    "The suspended dispatch never answered — the receive path is stuck, not merely allocating.");
+                    "The suspended dispatch never resumed — the receive path is stuck, not merely allocating.");
             }
         });
 
-        Assert.Equal(7u, FirstResponseCallId(session));
+        // The dispatch really suspended and really stopped: the implementation resumed, and one-way sent nothing.
+        Assert.Equal(1, Volatile.Read(ref resumed));
+        Assert.Empty(session.Sent);
         Assert.True(perCall <= SuspendingDispatchBudgetBytes,
             $"Suspending dispatch allocated {perCall} B/call, over the {SuspendingDispatchBudgetBytes} B budget — a per-request box or continuation regression on the receive path.");
-    }
-
-    static uint FirstResponseCallId(FakeSession session)
-    {
-        foreach (object message in session.Sent)
-        {
-            if (message is ProcedureCallResponseMessage response)
-            {
-                return response.CallId;
-            }
-        }
-
-        return 0;
     }
 
     /// <summary>
