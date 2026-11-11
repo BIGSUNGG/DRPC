@@ -56,6 +56,25 @@ player.log:24    DIM_PROBE_RESULT: DIM_IMPLEMENTED=True BARE_DIM_FORWARDED=True 
 빌드 산출물에 `GameAssembly.dll` 과 `il2cppOutput/*.cpp` 가 있는 것이 Mono 가 아닌 **IL2CPP 빌드**의 증거이고,
 `player.log` 는 그 빌드로 만든 플레이어를 실제로 실행한 결과다(Unity 로그 헤더가 남긴 `DimProbe:Run()` 스택 포함).
 
+### 코드 수준 증거 — IL2CPP 가 DIM 본문을 실제로 생성했다
+
+`il2cppOutput/DRPC.Shared.cpp:11793` 에 DIM 본문이 C++ 함수로 나와 있다(발취):
+
+```cpp
+void IHubBase_NotifyDisconnected_mDCF61665F74E75E88074D3D8F716DA9CAD1FA655(
+        RuntimeObject* __this, Exception_t* ___0_reason, int32_t ___1_disconnectReason, const RuntimeMethod* method)
+{
+    …
+    Exception_t* L_0 = ___0_reason;
+    InterfaceActionInvoker1< Exception_t* >::Invoke(4, IHubBase_t…_il2cpp_TypeInfo_var, __this, L_0);
+    return;
+}
+```
+
+`InterfaceActionInvoker1::Invoke(4, …, __this, L_0)` 가 **1인자 `NotifyDisconnected` 슬롯으로의 포워딩**이다 — 소스의
+`=> NotifyDisconnected(reason);` 과 같은 의미다. 즉 IL2CPP 변환기가 DIM 을 추상으로 남기지 않고 본문을 생성했고,
+`il2cppOutput/Assembly-CSharp.cpp` 에는 프로브의 1인자 구현(`BareHub_NotifyDisconnected_…`, 38곳의 `DimProbe` 심볼)이 함께 생성됐다.
+
 ## 판정과 후속 조치
 
 - **추상 선언으로 전환하지 않는다.** 근거: 위 3개 경로가 IL2CPP 실기에서 모두 통과했고, 전환은 외부 `IHubBase` 구현체에
