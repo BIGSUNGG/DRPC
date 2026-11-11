@@ -118,8 +118,10 @@ public class TimeoutWakeupBenchmarks
 
         long firesBefore = Volatile.Read(ref _fires);
         TimeSpan cpuBefore = _process.TotalProcessorTime;
+        long allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
         Thread.Sleep(WindowMilliseconds);   // the measuring thread burns no CPU while the ticks land
         TimeSpan cpu = _process.TotalProcessorTime - cpuBefore;
+        long allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
         long fires = Volatile.Read(ref _fires) - firesBefore;
 
         long expected = (long)Hubs * (WindowMilliseconds / 1000);
@@ -131,10 +133,18 @@ public class TimeoutWakeupBenchmarks
 
         double cpuNanosecondsPerSecond = cpu.TotalMilliseconds * 1_000_000.0 / (WindowMilliseconds / 1000.0);
 
+        // Process-wide managed allocation across the window, divided by the wakeups that actually landed. The timer
+        // callback allocates nothing itself, so this is the timer machinery's share for the whole window — the number
+        // contract item 4 wants next to the CPU figure. GC.GetTotalAllocatedBytes is process-wide because the callbacks
+        // run on thread-pool threads, where a thread-local counter would miss them entirely.
+        double bytesPerFire = fires == 0 ? double.NaN : (double)allocated / fires;
+        double bytesPerHubSecond = (double)allocated / Hubs / (WindowMilliseconds / 1000.0);
+
         // BDN reports wall time, not this value — print each sample so the CPU figure survives in the run output.
         // Written after the CPU delta is read, so the write is outside the measured window.
         Console.WriteLine(
-            $"[timer-cost] hubs={Hubs} staggered={Staggered} fires={fires} windowCpuNsPerSecond={cpuNanosecondsPerSecond:F0} perHubNs={cpuNanosecondsPerSecond / Hubs:F0}");
+            $"[timer-cost] hubs={Hubs} staggered={Staggered} fires={fires} windowCpuNsPerSecond={cpuNanosecondsPerSecond:F0} perHubNs={cpuNanosecondsPerSecond / Hubs:F0} " +
+            $"windowAllocBytes={allocated} bytesPerFire={bytesPerFire:F2} bytesPerHubSecond={bytesPerHubSecond:F2}");
         return cpuNanosecondsPerSecond / Hubs;
     }
 }
