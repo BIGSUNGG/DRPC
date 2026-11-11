@@ -3,7 +3,7 @@ project: DS_RPC
 type: overview
 status: stable
 tags: [scope, spec, feature]
-updated: 2026-11-10
+updated: 2026-11-11
 ---
 
 # Feature Spec — 재구축 구현 기능 명세
@@ -78,16 +78,17 @@ F1–F9·F11 구현 완료 + **제네릭 프로시저(F12)·**패킷 암호화(F
 
 RPC 호출의 실질 런타임 전부.
 
-- **Outgoing**: `RequestRPC`(응답 대기, TCS) / `SendRPC`(one-way, **CallId 고정 0**). `MaxPendingCalls`(0=무제한) 상한 도달 시 새 호출은 fail-fast `InvalidOperationException` — 응답 불능 피어에 대한 대기 테이블 무한 적체(메모리 고갈) 방어.
+- **Outgoing**: `RequestRPC`(응답 대기, TCS) / `SendRPC`(one-way, **CallId 고정 0**). `MaxPendingCalls`(기본 256·0=무제한) 상한 도달 시 새 호출은 fail-fast `InvalidOperationException` — 응답 불능 피어에 대한 대기 테이블 무한 적체(메모리 고갈) 방어.
 - **CallId**: `Interlocked` 단조 증가, **비재사용**. 0은 one-way 예약.
 - **타임아웃·취소**: `RpcTimeout`(기본 30s, `<= Zero`/Infinite면 무제한), Hub 공용 타이머 스캔(per-call CTS 없음). **호출별 타임아웃 정책(v2.10.0)**: `[RemoteProcedure(TimeoutMs = N)]`(양수 ms) 이 그 호출에만 예산을 적용 — 허브 기본은 그대로 두고 느린 배치 호출에만 넉넉한 상한(DRPCGEN010: 0/음수 거부, DRPCGEN011: OneWay+TimeoutMs 경고). 런타임 직접 호출은 `RequestRPC(…, TimeSpan? timeout, …)` 오버로드(null=허브 기본, 해석 동일). 왕복 호출은 선택 `CancellationToken` 수용 — 취소 시 대기 즉시 취소 완료·슬롯 반납, 늦은 응답·오류는 무시, 송신된 요청은 회수 안 함(수신측 구현은 끝까지 실행됨).
-- **Incoming**: 수신 → 비블로킹 처리 → 응답. `MaxConcurrentIncoming`(0=무제한) 세마포어; 초과 시 요청은 `Overloaded` 오류, one-way는 drop. 호출 권한은 `AuthorizeRequestAsync` 훅(기본 전부 허용) — 거부 시 non-one-way 는 `PermissionDenied`, one-way 는 drop, 등록표 조회 전 판정으로 메서드 존재 미노출. **보장하지 않는 것**: 디스패치는 요청마다 독립 Task(fire-and-forget)라 전송이 순서를 지켜도 **실행·완료 순서를 보장하지 않는다**(순차가 필요하면 응용 계층에서 직렬화; `MaxConcurrentIncoming = 1` 은 초과분을 큐잉하지 않고 거부한다). 또 in-flight 목록이 없어 `Disconnect()`·`RpcListenHandle` 정지가 진행 중 구현의 종료를 기다리지 않는다([[../06-Troubleshooting/Known-Issues|Known-Issues]]).
+- **Incoming**: 수신 → 비블로킹 처리 → 응답. `MaxConcurrentIncoming`(기본 32·0=무제한) 세마포어; 초과 시 요청은 `Overloaded` 오류, one-way는 drop. 호출 권한은 `AuthorizeRequestAsync` 훅(기본 전부 허용) — 거부 시 non-one-way 는 `PermissionDenied`, one-way 는 drop, 등록표 조회 전 판정으로 메서드 존재 미노출. **보장하지 않는 것**: 디스패치는 요청마다 독립 Task(fire-and-forget)라 전송이 순서를 지켜도 **실행·완료 순서를 보장하지 않는다**(순차가 필요하면 응용 계층에서 직렬화; `MaxConcurrentIncoming = 1` 은 초과분을 큐잉하지 않고 거부한다). 또 in-flight 수신은 `DrainAsync` 로만 기다린다 — `Disconnect()`·`RpcListenHandle.Dispose()` 는 종전대로 진행 중 구현의 종료를 기다리지 않는다(옵트인 드레인이 아닌 기본 동작 — [[../06-Troubleshooting/Known-Issues|Known-Issues]]).
 - **수명**: `Disconnected` 이벤트, `Disconnect()`, `IDisposable`; 끊김 시 `CancelPendingCalls`로 pending TCS 예외 완료.
 
 ### 수용 기준
 
 - 응답 지연·중복 CallId는 대기 Task 없으면 무시(잘못된 완료가 없어야 함).
-- `MaxConcurrentIncoming`은 **연결 직후·유휴 시에만** 설정하도록 문서화(사용 중 변경은 미지원).
+- `MaxConcurrentIncoming`은 **연결 직후·유휴 시에만** 설정하도록 문서화(사용 중 변경은 미지원). 기본값은 유한 상한 32(0=무제한 — 이전 기본).
+- 그레이스풀 종료: `HubBase.DrainAsync(TimeSpan, CancellationToken)`(신규 요청 거부 + 진행 중 핸들러 완료 대기, true=전부 완료/false=타임아웃) + `RpcListenHandle.DrainAsync`(수락 중단 → 보유 허브 드레인, Dispose 는 호출자 몫).
 - `MaxPendingCalls` 도달 시 즉시 예외로 실패(대기하지 않음); 슬롯 해제(응답·오류·타임아웃·끊김) 후 재시도 가능. 검사·등록 경쟁으로 순간적 초과 허용(근사 강제).
 
 ## F3 — 와이어 메시지·오류 모델 (DRPC.Shared)

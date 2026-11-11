@@ -35,8 +35,23 @@ public class RpcEndpointOptionsTests
 
         Assert.Equal(RudpTransportOptions.DefaultConnectionKey, options.ConnectionKey);
         Assert.Null(options.ConnectTimeout);
-        Assert.Null(options.MaxConnections);
+        Assert.Equal(RpcEndpointOptions.DefaultMaxConnections, options.MaxConnections); // finite by design (1024)
         Assert.False(options.Crc32cEnabled);
+    }
+
+    [Fact]
+    public void Endpoint_options_default_connection_cap_is_finite()
+    {
+        Assert.Equal(1024, new RpcEndpointOptions().MaxConnections);
+    }
+
+    [Fact]
+    public void Endpoint_options_zero_connection_cap_restores_unlimited_accepts()
+    {
+        // 0 is the opt-out from the finite default — the transport then accepts without a cap (null = transport default).
+        var endpoint = new RpcEndpointOptions { MaxConnections = 0 };
+
+        Assert.Null(endpoint.ToTransportOptions().MaxConnections);
     }
 
     [Theory]

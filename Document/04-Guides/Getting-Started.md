@@ -3,7 +3,7 @@ project: DS_RPC
 type: guide
 status: stable
 tags: [guide, quickstart, usage]
-updated: 2026-09-11
+updated: 2026-11-11
 ---
 
 # Getting-Started — RPC 선언하고 호출하기
@@ -114,7 +114,7 @@ await hub.LogChatAsync("hello");
 
 ```csharp
 hub.RpcTimeout = TimeSpan.FromSeconds(5);      // 기본 30초. 무제한은 TimeSpan.Zero
-hub.MaxConcurrentIncoming = 32;                // 기본 0(무제한). 연결 직후·유휴에만 설정
+hub.MaxConcurrentIncoming = 32;                // 기본 32(무제한은 0). 연결 직후·유휴에만 설정
 hub.Disconnected += () => Console.WriteLine("dropped");
 hub.Dispose();                                 // 대기 호출 취소 + 세션 종료
 ```

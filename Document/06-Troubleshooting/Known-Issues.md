@@ -3,7 +3,7 @@ project: DS_RPC
 type: troubleshoot
 status: stable
 tags: [troubleshooting, known-issues, build]
-updated: 2026-11-10
+updated: 2026-11-11
 ---
 
 # Known-Issues — 재구축 2.0.0
@@ -56,10 +56,11 @@ methodId 만 지정하려면 **명명 인자**를 쓴다: `[RemoteProcedure(meth
   순차 실행·상호 배제가 필요하면 응용 계층에서 직접 직렬화한다(허브 내 단일 `SemaphoreSlim`, 소비자 1개 `Channel<T>` 등).
   `MaxConcurrentIncoming = 1` 은 실행을 한 번에 하나로 줄이지만 **초과분을 큐잉하지 않고** non-one-way 는 `Overloaded` 오류로
   거부하고 one-way 는 drop 하므로 큐 대체물이 아니다.
-- **진행 중인 수신 구현의 종료를 기다리지 않는다.** in-flight 목록이 없어 `RpcListenHandle.Dispose()`/`ListenTask` 완료
-  (= `RpcHost.Stop`: 리스너 정지 + 피어 허브 `Dispose()`)는 이미 실행 중인 `_Implementation` 의 완료를 기다리지 않는다.
-  종료 시 정리할 자원(파일·DB 트랜잭션 등)이 있으면 구현 쪽에서 진행 상태를 따로 추적해 직접 기다려야 한다(호출측 취소도
-  수신 구현을 중단시키지 않는다 — Feature-Spec F2).
+- **진행 중인 수신 구현의 종료를 기다리지 않는다 — `Dispose` 기본 동작.** in-flight 목록은 이제 있지만(`HubBase.DrainAsync`),
+  `RpcListenHandle.Dispose()`/`ListenTask` 완료(= `RpcHost.Stop`: 리스너 정지 + 피어 허브 `Dispose()`)는 종전대로 즉시 정지하고
+  이미 실행 중인 `_Implementation` 의 완료를 기다리지 않는다(종전 동작 유지 — 드레인은 옵트인). 종료 시 정리할 자원
+  (파일·DB 트랜잭션 등)이 있으면 `await handle.DrainAsync(timeout)` 로 먼저 기다린 뒤 `Dispose()` 한다
+  ([[../04-Guides/Production-Hardening|Production-Hardening]] §10). 호출측 취소도 수신 구현을 중단시키지 않는다(Feature-Spec F2).
 - **one-way 수신 실패는 조용하다.** one-way 은 대기표가 없어 전송 실패·처리 예외가 호출측에 되돌아오지 않는다
   (처리 예외는 `Trace` 로만 남는다). 전달이 필요하면 one-way 를 쓰지 말 것.
 - **페이로드 와이어 포맷은 버전 간 호환을 보장하지 않는다.** DRPC 고유 flat 인코딩(ADR-0002 결정 4). 양쪽을 같은 버전으로 빌드한다.

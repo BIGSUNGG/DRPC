@@ -3,7 +3,7 @@ project: DS_RPC
 type: guide
 status: stable
 tags: [guide, production, hardening, operations]
-updated: 2026-11-10
+updated: 2026-11-11
 ---
 
 # Production-Hardening — 상용 투입 런북
@@ -34,11 +34,24 @@ var options = new RpcEndpointOptions
 
 | 계층 | 노브 | 기본 | 도달 시 동작 |
 | ------ | ------ | ------ | --------------- |
-| 수락 연결 | `RpcHost.ListenAsync(port, maxConnections, …)` | 0(무제한) | 초과 접속 **즉시 거부**, 수락 계속 |
-| 수신 동시성 | `hub.MaxConcurrentIncoming = 32` | 0(무제한) | `Overloaded` 오류 응답(one-way 는 폐기) |
-| 송신 대기 | `hub.MaxPendingCalls = 256` | 0(무제한) | 새 호출 fail-fast `InvalidOperationException` |
+| 수락 연결 | `RpcHost.ListenAsync(port, maxConnections, …)` / `RpcEndpointOptions.MaxConnections` | **1024** | 초과 접속 **즉시 거부**, 수락 계속 |
+| 수신 동시성 | `hub.MaxConcurrentIncoming` | **32** | `Overloaded` 오류 응답(one-way 는 폐기) |
+| 송신 대기 | `hub.MaxPendingCalls` | **256** | 새 호출 fail-fast `InvalidOperationException` |
 
-세 노브 모두 기본 무제한(하위호환) — 상용 배포 시 **명시적 상한 설정 필수**.
+세 노브 모두 **기본값이 유한 상한**이다(이전에는 셋 다 0 = 무제한이었다). 기본값만으로도 무제한 적체는 막히므로,
+"상한을 안 정했으니 무제한"인 서버는 더 이상 없다. 트래픽 규모가 다르면 표의 숫자를 명시값으로 덮으면 된다.
+**이전 동작(무제한) 복원**: 세 노브에 명시적으로 **0** 을 넣는다 — `RpcEndpointOptions.MaxConnections = 0`, `hub.MaxConcurrentIncoming = 0`, `hub.MaxPendingCalls = 0`. 0 은 여전히 "무제한"이며, 상한 판정 자체를 건너뛴다(세마포어 미생성·카운터 비교 생략).
+
+```csharp
+// 트래픽이 적은 내부 서버라 상한을 키우고 싶다 — 명시값이 기본값을 덮는다.
+var options = new RpcEndpointOptions { ConnectionKey = "server-only-key", MaxConnections = 4096 };
+
+// 상한 추적 대신 이전(무제한) 동작을 그대로 쓰려면 0.
+hub.MaxConcurrentIncoming = 0;
+hub.MaxPendingCalls = 0;
+```
+
+상한을 조정할 때는 `MaxConcurrentIncoming` 이 **연결 직후·유휴 시에만** 안전하다는 제약을 지킨다([[../06-Troubleshooting/Known-Issues|Known-Issues]]).
 
 ## 3. 패킷 무결성 — CRC32c (옵트인)
 
@@ -123,7 +136,6 @@ int result = await client.MatchMakeAsync(request, cts.Token);
 ```
 
 ## 9. 호출별 타임아웃 — 혼합 부하 예산 (v2.10.0)
-
 허브 기본 `RpcTimeout`(30s) 하나로 섞인 부하를 다스리면 — 느린 배치 호출에 맞춰 상한을 올리는 순간
 나머지 전부의 보호가 약해진다. 호출에만 예산을 건다:
 
@@ -139,6 +151,27 @@ async Task<Snapshot> BuildSnapshotAsync();
 - 런타임 직접 호출은 `RequestRPC(…, TimeSpan? timeout, …)` 오버로드(null=허브 기본).
 - `TimeoutMs = 0`·음수는 컴파일 거부(DRPCGEN010), OneWay+TimeoutMs 는 경고(DRPCGEN011 — 대기가 없어 무의미).
 - 만료는 `TimeoutException`, 취소와 동일하게 세션을 오염시키지 않는다(뒤늦은 응답 무시·재사용 가능 — §8 참조).
+
+## 10. 그레이스풀 종료 — 드레인 후 Dispose
+
+`RpcListenHandle.Dispose()` 는 즉시 정지한다(진행 중 핸들러를 기다리지 않는다 — 종전 동작 유지).
+배포·재시작 중 처리 중인 요청을 끝가지 끝내고 응답까지 보내려면 **옵트인 드레인**을 먼저 돌린다:
+
+```csharp
+// 1) 수락 중단 → 2) 보유 허브 드레인(신규 요청 거부, 진행 중 핸들러 완료 대기) → 3) Dispose
+bool drained = await handle.DrainAsync(TimeSpan.FromSeconds(10));
+if (!drained)
+{
+    // 예산 초과: 핸들러는 죽이지 않고 계속 실행된다(취소 아님). 필요하면 더 기다리거나 바로 Dispose.
+}
+
+handle.Dispose();   // 리스너와 피어 허브 반납 (DrainAsync 는 아무것도 Dispose 하지 않는다)
+```
+
+- 드레인 중 도착한 요청은 **거부**된다: non-one-way 는 `Overloaded` 오류 응답, one-way 는 폐기(응답 채널 없음). 피어 연결 자체는 유지된다.
+- 드레인은 **단방향 래치**다 — 한 번 시작한 허브는 남은 수명 동안 새 요청을 받지 않는다(허브 = 연결 1개). 두 번째 호출은 남은 작업만 다시 기다린다.
+- 타임아웃은 핸들러를 취소하지 않는다 — 응답은 정상 전송된다. 반환값 `false` = 예산 안에 다 끝나지 않았다.
+- `RpcListenHandle.DrainAsync` 는 수락만 멈추고(새 채널은 허브 없이 반납) 보유 허브들을 **하나의 예산**으로 동시에 드레인한다. 수락 루프 정지는 DRPC 계층 게이트다 — `RudpListener.Stop()` 이 피어까지 끊어버리기 때문에 전송 계층에는 \"수락만 중지\" 수단이 없다. 따라서 드레인과 동시에 수락된 접속 1건은 다음 `Dispose` 가 정리한다(최선 노력).
 
 ## 관련
 

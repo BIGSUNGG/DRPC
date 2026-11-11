@@ -105,13 +105,35 @@ public abstract class HubBase : IHubBase, IDisposable
     /// </summary>
     int _timedPendingCount;
 
-    SemaphoreSlim? _incomingGate;
-    int _maxConcurrentIncoming;
+    /// <summary>The approved default for <see cref="MaxConcurrentIncoming"/> — a finite cap, not unlimited.</summary>
+    const int DefaultMaxConcurrentIncoming = 32;
+
+    /// <summary>
+    /// The incoming gate. It exists from construction because the default cap is finite; it becomes <c>null</c> only
+    /// when a caller opts into 0 (unlimited) — the unlimited path therefore stays supported.
+    /// </summary>
+    SemaphoreSlim? _incomingGate = new(DefaultMaxConcurrentIncoming, DefaultMaxConcurrentIncoming);
+    int _maxConcurrentIncoming = DefaultMaxConcurrentIncoming;
 
     /// <summary>Serializes gate publication (<see cref="MaxConcurrentIncoming"/>, <see cref="Dispose"/>) — never taken by the receive path.</summary>
     readonly object _incomingGateLock = new();
 
-    int _maxPendingCalls;
+    /// <summary>The approved default for <see cref="MaxPendingCalls"/> — a finite cap, not unlimited.</summary>
+    const int DefaultMaxPendingCalls = 256;
+
+    int _maxPendingCalls = DefaultMaxPendingCalls;
+
+    /// <summary>Receive dispatches that have been admitted and not yet finished (drain bookkeeping).</summary>
+    int _inFlightIncoming;
+
+    /// <summary>One-way drain latch (0 = accepting, 1 = draining). Written before the in-flight count is read.</summary>
+    int _draining;
+
+    /// <summary>Completes when a drain has observed the in-flight count at zero; created by the first <see cref="DrainAsync"/>.</summary>
+    TaskCompletionSource<bool>? _drainCompleted;
+
+    /// <summary>Serializes drain publication and the zero-count completion — never taken by the receive hot path.</summary>
+    readonly object _drainGate = new();
 
     /// <summary>
     /// Whether the remote response for <see cref="RpcErrorCode.Unhandled"/> errors carries the exception
@@ -141,8 +163,10 @@ public abstract class HubBase : IHubBase, IDisposable
     long _rpcTimeoutTicks = TimeSpan.FromSeconds(30).Ticks;
 
     /// <summary>
-    /// The cap on concurrent incoming processing. 0 (default) means unlimited. When exceeded, non-one-way
-    /// requests receive a <see cref="RpcErrorCode.Overloaded"/> error and one-way requests are dropped.
+    /// The cap on concurrent incoming processing. Default 32; 0 means unlimited (the previous default — set it
+    /// explicitly to restore unbounded concurrency). When exceeded, non-one-way requests receive a
+    /// <see cref="RpcErrorCode.Overloaded"/> error and one-way requests are dropped. While the hub is draining
+    /// (<see cref="DrainAsync"/>), every new request takes the same rejection path regardless of this cap.
     /// </summary>
     /// <remarks>Set right after connecting or while idle. Re-arming the semaphore against in-flight executions is not supported:
     /// executions already under way keep their old slot and the new cap applies from the next request on. A request that overlaps
@@ -173,7 +197,8 @@ public abstract class HubBase : IHubBase, IDisposable
     }
 
     /// <summary>
-    /// The cap on concurrently pending outgoing RPCs (CallIds awaiting a response). 0 (default) means unlimited.
+    /// The cap on concurrently pending outgoing RPCs (CallIds awaiting a response). Default 256; 0 means unlimited
+    /// (the previous default — set it explicitly to restore unbounded pending calls).
     /// At the cap, a new call fails immediately with <see cref="InvalidOperationException"/> instead of queueing
     /// (fail-fast) — it cuts unbounded growth of the wait table (memory exhaustion) against a peer that never
     /// answers. A momentary overshoot slightly beyond the cap is possible due to the check-then-register race
@@ -488,7 +513,8 @@ public abstract class HubBase : IHubBase, IDisposable
 
     /// <summary>
     /// Fire-and-forget: each request runs as an independent task (no processing queue), so execution order is not
-    /// preserved and in-flight executions are not tracked for shutdown. Does not occupy the transport callback thread.
+    /// preserved. Does not occupy the transport callback thread. In-flight executions are tracked only for
+    /// <see cref="DrainAsync"/> — <see cref="Dispose"/> still does not wait for them.
     /// </summary>
     public void OnReceiveRPCRequestMessage(ProcedureCallRequestMessage message)
     {
@@ -518,13 +544,38 @@ public abstract class HubBase : IHubBase, IDisposable
     async Task ProcessRequestCoreAsync(ProcedureCallRequestMessage message)
     {
         bool oneWay = IsOneWay(message);
+        // One holder snapshot for the whole request: the handler, the response mode and every error answer — including
+        // the drain/capacity rejections below — come from the same publication.
+        MethodTable table = InboundMethodTable;
+
+        // Counted BEFORE the drain latch is read: a drain that observes a zero count can then never complete while
+        // this request is still about to run — the request either sees the latch and answers Overloaded, or the drain
+        // sees a non-zero count and waits for it. A request that runs during normal operation only pays these two
+        // Interlocked operations (no allocation).
+        Interlocked.Increment(ref _inFlightIncoming);
+
+        if (Volatile.Read(ref _draining) != 0)
+        {
+            try
+            {
+                // Draining refuses new work: a one-way request has no response channel, so it is dropped.
+                if (!oneWay)
+                {
+                    await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
+                        "The hub is draining — no new requests are accepted.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                EndInFlightRequest();
+            }
+
+            return;
+        }
 
         // Lock-free reference read: the setter publishes the new gate before disposing the previous one, so the
         // captured reference is either live or disposed (the rare case handled in the wait below).
         SemaphoreSlim? gate = Volatile.Read(ref _incomingGate);
-        // One holder snapshot for the whole request: the handler, the response mode and every error answer — including
-        // the capacity rejection below — come from the same publication.
-        MethodTable table = InboundMethodTable;
 
         bool slotHeld = false;
         bool gateSkipped = false;
@@ -546,10 +597,17 @@ public abstract class HubBase : IHubBase, IDisposable
 
             if (!slotHeld && !gateSkipped)
             {
-                if (!oneWay)
+                try
                 {
-                    await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
-                        "Hub is at MaxConcurrentIncoming capacity.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                    if (!oneWay)
+                    {
+                        await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
+                            "Hub is at MaxConcurrentIncoming capacity.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    EndInFlightRequest();
                 }
 
                 return;
@@ -572,7 +630,7 @@ public abstract class HubBase : IHubBase, IDisposable
             }
 
             // One holder snapshot per request: the action and the response mode always come from the same publication.
-            // (table snapshot is taken before the try)
+            // (the snapshot was taken at the top, before the gate wait)
             if (!table.Actions.TryGetValue(message.MethodId, out Func<byte[], Task<byte[]>>? action) || action is null)
             {
                 if (!oneWay)
@@ -626,6 +684,8 @@ public abstract class HubBase : IHubBase, IDisposable
         }
         finally
         {
+            EndInFlightRequest();
+
             if (slotHeld)
             {
                 try
@@ -757,6 +817,96 @@ public abstract class HubBase : IHubBase, IDisposable
         catch
         {
             // Subscriber exceptions must not kill the runtime.
+        }
+    }
+
+    /// <summary>
+    /// Graceful shutdown: refuses new incoming requests and waits until the handlers already running finish.
+    /// A request that arrives during the drain is answered with <see cref="RpcErrorCode.Overloaded"/>; a one-way
+    /// request is dropped (it has no response channel). Handlers are never cancelled — a response a completing
+    /// handler sends is delivered normally. Returns <c>true</c> when every in-flight request completed, <c>false</c>
+    /// when <paramref name="timeout"/> elapsed first (the handlers keep running; call again to keep waiting).
+    /// </summary>
+    /// <remarks>
+    /// The drain state is a one-way latch: a hub serves one connection, so the first call puts it in drain for the
+    /// rest of its lifetime and later calls only wait for the work still in flight, each with its own timeout. The
+    /// latch is set before the caller's first await, so a request that follows the call is already rejected.
+    /// <see cref="Timeout.InfiniteTimeSpan"/> waits without a limit; <see cref="TimeSpan.Zero"/> polls — it reports
+    /// <c>true</c> only when nothing is in flight. Cancelling the wait leaves the hub draining.
+    /// </remarks>
+    /// <param name="timeout">Maximum wait for the in-flight requests to complete.</param>
+    /// <param name="cancellationToken">Cancels the wait (not the drain itself).</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative and not infinite.</exception>
+    public async Task<bool> DrainAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (timeout < TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+        {
+            throw new ArgumentOutOfRangeException(nameof(timeout));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        Task drained = BeginDrain();
+        if (drained.IsCompleted)
+        {
+            return true;
+        }
+
+        // One alloc-free wait: the timer and the caller's token both just complete this gate, and whichever wins the
+        // race below decides between "drained" and "gave up". Cold path — a single timer per drain call is fine.
+        var stoppedWaiting = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration registration = cancellationToken.CanBeCanceled
+            ? cancellationToken.Register(static state => ((TaskCompletionSource<bool>)state!).TrySetResult(true), stoppedWaiting)
+            : default;
+        using Timer? timer = timeout == Timeout.InfiniteTimeSpan
+            ? null
+            : new Timer(static state => ((TaskCompletionSource<bool>)state!).TrySetResult(true), stoppedWaiting, timeout, Timeout.InfiniteTimeSpan);
+
+        _ = await Task.WhenAny(drained, stoppedWaiting.Task).ConfigureAwait(false);
+        if (drained.IsCompleted)
+        {
+            return true;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return false;
+    }
+
+    /// <summary>Sets the drain latch and returns a task that completes when the in-flight count reaches zero.</summary>
+    Task BeginDrain()
+    {
+        lock (_drainGate)
+        {
+            Volatile.Write(ref _draining, 1);
+            TaskCompletionSource<bool> completion = _drainCompleted
+                ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (Volatile.Read(ref _inFlightIncoming) == 0)
+            {
+                completion.TrySetResult(true);
+            }
+
+            return completion.Task;
+        }
+    }
+
+    /// <summary>
+    /// Counts one finished receive dispatch out and, while draining, releases the drain wait at zero. The last
+    /// request of a drain is the only one that takes <see cref="_drainGate"/> here — the normal path only does the
+    /// decrement and reads the latch.
+    /// </summary>
+    void EndInFlightRequest()
+    {
+        if (Interlocked.Decrement(ref _inFlightIncoming) != 0 || Volatile.Read(ref _draining) == 0)
+        {
+            return;
+        }
+
+        lock (_drainGate)
+        {
+            if (Volatile.Read(ref _inFlightIncoming) == 0)
+            {
+                _drainCompleted?.TrySetResult(true);
+            }
         }
     }
 

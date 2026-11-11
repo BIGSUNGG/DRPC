@@ -14,7 +14,10 @@ public static class RpcHost
 {
     /// <summary>
     /// Starts listening on <paramref name="port"/> and creates one hub per accepted peer.
-    /// Uses the transport stack defaults (unlimited concurrent connections, default connect timeout).
+    /// Accepts up to <see cref="RpcEndpointOptions.DefaultMaxConnections"/> concurrent connections (the transport
+    /// stack defaults otherwise apply). Pass an explicit cap through the
+    /// <see cref="ListenAsync{THub}(int, int, string?, Func{IMessageChannel, THub}, Func{THub, Task}?, CancellationToken)"/> overload
+    /// or 0 through <see cref="RpcEndpointOptions.MaxConnections"/> to restore unlimited accepts.
     /// </summary>
     /// <param name="port">Port to bind.</param>
     /// <param name="connectionKey">Shared connection key, or null for the transport layer's default key
@@ -30,13 +33,14 @@ public static class RpcHost
         Func<THub, Task>? onConnected = null,
         CancellationToken cancellationToken = default)
         where THub : Shared.Network.HubBase
-        => ListenAsync(port, 0, connectionKey, hubFactory, onConnected, cancellationToken);
+        // Routed through the options bundle so the listen-side default (the finite connection cap) has ONE spelling.
+        => ListenWithOptionsAsync(port, new RpcEndpointOptions { ConnectionKey = connectionKey }, hubFactory, onConnected, cancellationToken);
 
     /// <summary>
     /// When <paramref name="maxConnections"/> is positive, caps concurrently accepted
     /// connections (protection against connection-exhaustion attacks — once the cap is hit,
     /// new connection attempts are rejected immediately while accepting continues).
-    /// 0 (default) means unlimited.
+    /// 0 means unlimited (restores the previous behavior).
     /// </summary>
     /// <param name="port">Port to bind.</param>
     /// <param name="maxConnections">Maximum concurrent accepted connections; 0 for unlimited.</param>
@@ -68,7 +72,9 @@ public static class RpcHost
     /// <summary>
     /// Specifies transport options (key, connection cap, CRC32c integrity, etc.) in bulk via
     /// <see cref="RpcEndpointOptions"/>. Both endpoints must use the same CRC32c setting
-    /// (wire incompatibility otherwise).
+    /// (wire incompatibility otherwise). The connection cap defaults to the finite
+    /// <see cref="RpcEndpointOptions.DefaultMaxConnections"/>; set <see cref="RpcEndpointOptions.MaxConnections"/> = 0
+    /// to accept without limit.
     /// </summary>
     /// <param name="port">Port to bind.</param>
     /// <param name="endpointOptions">Transport options to apply.</param>
@@ -107,8 +113,19 @@ public static class RpcHost
         var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var peers = new ConcurrentDictionary<THub, byte>();
 
+        // Graceful-shutdown gate (DrainAsync). The transport exposes no "stop accepting but keep the peers" call —
+        // RudpListener.Stop() disposes the net host and disconnects every peer — so the accept loop keeps running and
+        // new channels are refused here instead (disposed unused, never turned into a hub).
+        int accepting = 1;
+
         listener.Accepted += channel =>
         {
+            if (Volatile.Read(ref accepting) == 0)
+            {
+                channel.Dispose();
+                return;
+            }
+
             THub hub = hubFactory(channel);
             peers.TryAdd(hub, 0);
             hub.Disconnected += () => peers.TryRemove(hub, out _);
@@ -145,6 +162,7 @@ public static class RpcHost
 
         void Stop()
         {
+            Volatile.Write(ref accepting, 0); // a stop is final: no channel accepted while the listener is being torn down
             listener.Stop();
             foreach (THub hub in peers.Keys.ToArray())
             {
@@ -166,7 +184,40 @@ public static class RpcHost
             throw;
         }
 
-        var handle = new RpcListenHandle(Stop, linkedCts, () => peers.Count) { ListenTask = stopped.Task };
+        var handle = new RpcListenHandle(Stop, linkedCts, () => peers.Count)
+        {
+            ListenTask = stopped.Task,
+            StopAccepting = () => Volatile.Write(ref accepting, 0),
+            DrainHubsAsync = DrainPeerHubsAsync,
+        };
+
+        // One shared budget for every peer: the drains start together, so the wall-clock wait is the caller's
+        // timeout, not timeout × peer count. Peers accepted after the snapshot are left to Dispose.
+        async Task<bool> DrainPeerHubsAsync(TimeSpan timeout, CancellationToken drainToken)
+        {
+            THub[] hubs = peers.Keys.ToArray();
+            if (hubs.Length == 0)
+            {
+                return true;
+            }
+
+            var drains = new Task<bool>[hubs.Length];
+            for (int i = 0; i < hubs.Length; i++)
+            {
+                drains[i] = hubs[i].DrainAsync(timeout, drainToken);
+            }
+
+            bool[] drained = await Task.WhenAll(drains).ConfigureAwait(false);
+            foreach (bool completed in drained)
+            {
+                if (!completed)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
 
         // Stop must also be observable through cancellation (so ListenTask never stays incomplete forever).
         linkedCts.Token.Register(static state => ((Action)state!).Invoke(), new Action(Stop), useSynchronizationContext: false);

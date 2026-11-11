@@ -407,6 +407,182 @@ public class HubBaseTests
     }
 
     [Fact]
+    public void Resource_caps_default_to_finite_values()
+    {
+        // Approved hardening: all three caps used to default to 0 (unlimited). 0 stays the explicit opt-out, so these
+        // numbers are the contract — an accidental return to unlimited has to fail here.
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+
+        Assert.Equal(32, hub.MaxConcurrentIncoming);
+        Assert.Equal(256, hub.MaxPendingCalls);
+        Assert.Equal(1024, new RpcEndpointOptions().MaxConnections);
+    }
+
+    [Fact]
+    public async Task MaxConcurrentIncoming_DefaultCapRejectsExcessRequests()
+    {
+        // The finite default keeps the established over-limit meaning: non-one-way gets Overloaded (no queuing),
+        // one-way is dropped. Same rejection as the explicit-cap test, pinned at the default.
+        const int cap = 32;
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+
+        var release = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int started = 0;
+        hub.Register(1, _ =>
+        {
+            Interlocked.Increment(ref started);
+            return release.Task;
+        });
+
+        for (uint callId = 1; callId <= cap; callId++)
+        {
+            hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(callId, 1, Payload));
+        }
+
+        await WaitUntilAsync(() => Volatile.Read(ref started) == cap);
+
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(cap + 1u, 1, Payload));
+        await WaitUntilAsync(() => session.Sent.OfType<ProcedureCallErrorMessage>().Any());
+
+        ProcedureCallErrorMessage error = Assert.Single(session.Sent.OfType<ProcedureCallErrorMessage>());
+        Assert.Equal(cap + 1u, error.CallId);
+        Assert.Equal(RpcErrorCode.Overloaded, error.ErrorCode);
+
+        release.SetResult(Payload);
+        await WaitUntilAsync(() => session.Sent.OfType<ProcedureCallResponseMessage>().Count() == cap);
+    }
+
+    [Fact]
+    public async Task MaxConcurrentIncoming_ZeroStillMeansUnlimited()
+    {
+        // The unlimited path is not dropped by the finite default: 0 disposes the gate, so nothing is ever refused.
+        const int requests = 48; // above the finite default
+        var session = new FakeSession();
+        using var hub = new TestHub(session) { MaxConcurrentIncoming = 0 };
+
+        var release = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int started = 0;
+        hub.Register(1, _ =>
+        {
+            Interlocked.Increment(ref started);
+            return release.Task;
+        });
+
+        for (uint callId = 1; callId <= requests; callId++)
+        {
+            hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(callId, 1, Payload));
+        }
+
+        await WaitUntilAsync(() => Volatile.Read(ref started) == requests);
+        Assert.Empty(session.Sent.OfType<ProcedureCallErrorMessage>());
+
+        release.SetResult(Payload);
+        await WaitUntilAsync(() => session.Sent.OfType<ProcedureCallResponseMessage>().Count() == requests);
+    }
+
+    [Fact]
+    public async Task DrainAsync_WaitsForInFlightHandlerAndDeliversItsResponse()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.Register(1, _ =>
+        {
+            started.TrySetResult();
+            return release.Task;
+        });
+
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(1u, 1, Payload));
+        await started.Task;
+
+        Task<bool> drain = hub.DrainAsync(TimeSpan.FromSeconds(10));
+        Assert.False(drain.IsCompleted); // the handler is still running
+
+        release.SetResult(Payload);
+        Assert.True(await drain);
+
+        // The response was sent before the drain reported completion (the handler finishes, then the count reaches zero).
+        ProcedureCallResponseMessage response = Assert.Single(session.Sent.OfType<ProcedureCallResponseMessage>());
+        Assert.Equal(1u, response.CallId);
+    }
+
+    [Fact]
+    public async Task DrainAsync_TimesOutWithFalseAndLeavesTheHandlerRunning()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.Register(1, _ =>
+        {
+            started.TrySetResult();
+            return release.Task;
+        });
+
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(1u, 1, Payload));
+        await started.Task;
+
+        Assert.False(await hub.DrainAsync(TimeSpan.FromMilliseconds(50)));
+
+        // The timeout does not cancel the handler: it finishes and its response still goes out, and a later drain sees it.
+        release.SetResult(Payload);
+        await WaitUntilAsync(() => session.Sent.OfType<ProcedureCallResponseMessage>().Any());
+        Assert.Equal(1u, Assert.Single(session.Sent.OfType<ProcedureCallResponseMessage>()).CallId);
+        Assert.True(await hub.DrainAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task DrainAsync_RejectsNewRequestsWhileInFlightWorkCompletes()
+    {
+        // Draining refuses new work: a non-one-way request gets an Overloaded error, a one-way request is dropped.
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int invoked = 0;
+        hub.Register(1, _ =>
+        {
+            started.TrySetResult();
+            return release.Task;
+        });
+        hub.Register(2, _ =>
+        {
+            Volatile.Write(ref invoked, 1);
+            return Task.FromResult(Payload);
+        });
+
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(1u, 1, Payload)); // admitted before the drain
+        await started.Task;
+
+        Task<bool> drain = hub.DrainAsync(TimeSpan.FromSeconds(10)); // the latch is set before the first await
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(2u, 2, Payload)); // new roundtrip
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(0u, 2, Payload)); // new one-way
+
+        await WaitUntilAsync(() => session.Sent.OfType<ProcedureCallErrorMessage>().Any());
+        ProcedureCallErrorMessage error = Assert.Single(session.Sent.OfType<ProcedureCallErrorMessage>());
+        Assert.Equal(2u, error.CallId);
+        Assert.Equal(RpcErrorCode.Overloaded, error.ErrorCode);
+        Assert.Contains("draining", error.Message);
+        Assert.Equal(0, Volatile.Read(ref invoked)); // neither rejected request ran its handler
+
+        release.SetResult(Payload);
+        Assert.True(await drain);
+    }
+
+    [Fact]
+    public async Task DrainAsync_RejectsNegativeTimeout()
+    {
+        using var hub = new TestHub(new FakeSession());
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => hub.DrainAsync(TimeSpan.FromSeconds(-1)));
+    }
+
+    [Fact]
     public async Task MaxConcurrentIncoming_ResetWhileReceiving_AnswersEveryRequest()
     {
         // Regression (reset/dispose race): the setter disposed the semaphore while a receive that had already
@@ -600,12 +776,12 @@ public class HubBaseTests
     }
 
     [Fact]
-    public async Task MaxPendingCalls_DefaultIsUnlimited()
+    public async Task MaxPendingCalls_ZeroStillMeansUnlimited()
     {
         var session = new FakeSession();
-        using var hub = new TestHub(session);
+        using var hub = new TestHub(session) { MaxPendingCalls = 0 };
 
-        // The default (0 = unlimited) accepts calls regardless of the wait-table size.
+        // 0 is the opt-out from the finite default — it accepts calls regardless of the wait-table size.
         Task<byte[]>[] calls = Enumerable.Range(0, 8)
             .Select(_ => hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered))
             .ToArray();

@@ -270,7 +270,7 @@ T1 Blend<T1, T2, T3>(T2 left, T3 right); // supported combinations are the Carte
 - Hub-wide response timeout: `hub.RpcTimeout` (default 30 seconds; `TimeSpan.Zero` or less, or `Timeout.InfiniteTimeSpan`, means unlimited). Expiry surfaces as `TimeoutException`.
 - Per-call budget: `[RemoteProcedure(methodId: 9, TimeoutMs = 400)]` overrides the wait budget for that call only (positive milliseconds; `0`/negative is `DRPCGEN010`; combining `TimeoutMs` with `OneWay` warns `DRPCGEN011`).
 - Cancellation: every round-trip stub takes an optional trailing `CancellationToken`. Cancelling ends the wait immediately and frees the call slot; late responses are ignored. The request is not recalled — the remote implementation still runs to completion. One-way stubs take no token because there is no wait.
-- `hub.MaxPendingCalls` (default 0 = unlimited) caps outstanding outgoing calls; reaching the limit fails new calls immediately with `InvalidOperationException` (fail-fast, no queuing).
+- `hub.MaxPendingCalls` (default 256) caps outstanding outgoing calls; reaching the limit fails new calls immediately with `InvalidOperationException` (fail-fast, no queuing). Set it to `0` to restore the previous behavior (unlimited).
 
 ## Validation Gate
 
@@ -323,7 +323,7 @@ Rules that matter:
 
 ## Connection Options
 
-`RpcEndpointOptions` bundles endpoint settings (all default to unset): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, 0 = unlimited), `EnableCrc32c`, and the TLS fields above. Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
+`RpcEndpointOptions` bundles endpoint settings (all default to unset): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, default `RpcEndpointOptions.DefaultMaxConnections` = 1024; 0 = unlimited, the previous behavior), `EnableCrc32c`, and the TLS fields above. Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
 
 For code that composes hubs manually instead of using generated wiring, `RpcClient.ConnectAsync<THub>` (with a connect-timeout overload) and `RpcHost.ListenAsync<THub>` (with a `maxConnections` overload) are the underlying helpers.
 
@@ -339,7 +339,7 @@ Remote and local failures surface as exceptions on the calling side:
 | `UnknownMethod` | 2 | `RpcFaultException` — method ID not registered on the peer. |
 | `Timeout` | 3 | `TimeoutException` on the caller — never sent on the wire. |
 | `Disconnected` | 4 | `InvalidOperationException` on the caller — never sent on the wire. |
-| `Overloaded` | 5 | `RpcFaultException` — peer's `MaxConcurrentIncoming` exceeded. |
+| `Overloaded` | 5 | `RpcFaultException` — peer's `MaxConcurrentIncoming` exceeded, or the peer is draining for shutdown. |
 | `PermissionDenied` | 6 | `RpcFaultException` — peer's `AuthorizeRequestAsync` hook denied the call. |
 | `ValidationFailed` | 7 | `RpcFaultException` — peer's `_Validate` gate rejected the call. |
 
@@ -360,14 +360,16 @@ Configure on the hub instance, ideally right after connect/listen:
 
 ```csharp
 hub.RpcTimeout = TimeSpan.FromSeconds(5);   // default 30 s
-hub.MaxConcurrentIncoming = 32;             // default 0 = unlimited; set only while idle
+hub.MaxConcurrentIncoming = 32;             // default 32; set only while idle
 hub.SendErrorDetails = false;               // stop leaking exception text in Unhandled errors
-hub.MaxPendingCalls = 256;                  // default 0 = unlimited
+hub.MaxPendingCalls = 256;                  // default 256
 hub.Disconnected += () => Console.WriteLine("dropped");
 hub.Dispose();                              // cancels pending calls, closes the session
 ```
 
-- `MaxConcurrentIncoming`: excess non-one-way calls get `Overloaded`; one-way calls are dropped. Only set it immediately after connection or while idle.
+- `MaxConcurrentIncoming` (default 32): excess non-one-way calls get `Overloaded`; one-way calls are dropped. Only set it immediately after connection or while idle. `0` = unlimited (the previous default).
+- `MaxPendingCalls` (default 256): `0` = unlimited (the previous default).
+- Graceful shutdown (opt-in): `await handle.DrainAsync(TimeSpan.FromSeconds(10))` stops accepting, refuses new requests (`Overloaded` / one-way dropped) and waits for the handlers already running; then call `Dispose()`. `Dispose()` alone keeps its immediate, non-waiting behavior.
 - `SendErrorDetails` (default `true`): `false` sends a fixed generic message instead of exception details — recommended for internet-exposed endpoints. Server-side trace logs always keep the full detail.
 - `AuthorizeRequestAsync(int methodId)`: override on a server hub for per-method permission checks. Denials return `PermissionDenied` (one-way calls are dropped silently). The check runs before the method table lookup, so it does not reveal whether a method exists.
 - `LastDisconnectReason`: read inside the `Disconnected` handler for the observed cause of the drop.

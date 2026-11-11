@@ -241,6 +241,67 @@ public class RudpLoopbackTests
     }
 
     [Fact]
+    public async Task Listener_drain_waits_for_the_inflight_handler_and_its_response_is_delivered()
+    {
+        // Opt-in graceful shutdown: the handler started before the drain runs to completion and its response reaches
+        // the caller, so nothing is cut off (Dispose alone keeps its immediate, non-waiting behavior).
+        int port = NextPort();
+        int slowDelayMs = 700 + port % 200; // unique to this test (SlowStarted/SlowFinished are process-wide)
+
+        await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+        using var client = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
+
+        Task<int> inFlight = client.SlowAsync(slowDelayMs);
+        await WaitUntilAsync(() => E2EServerHub.SlowStarted.Contains(slowDelayMs)); // serving, not merely sent
+
+        Assert.True(await Within(handle.DrainAsync(TimeSpan.FromSeconds(15))));
+
+        // The drain returned only after the implementation finished, and the response is on its way to the caller.
+        Assert.True(E2EServerHub.SlowFinished.Contains(slowDelayMs));
+        Assert.Equal(slowDelayMs, await Within(inFlight));
+    }
+
+    [Fact]
+    public async Task Listener_drain_reports_false_on_timeout_and_does_not_cancel_the_handler()
+    {
+        int port = NextPort();
+        int slowDelayMs = 900 + port % 100; // slower than the drain budget, still finishes on its own
+
+        await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+        using var client = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
+
+        Task<int> inFlight = client.SlowAsync(slowDelayMs);
+        await WaitUntilAsync(() => E2EServerHub.SlowStarted.Contains(slowDelayMs));
+
+        Assert.False(await Within(handle.DrainAsync(TimeSpan.FromMilliseconds(100))));
+
+        // The timeout is not a cancellation: the in-flight call still completes with its real answer.
+        Assert.Equal(slowDelayMs, await Within(inFlight, 15000));
+    }
+
+    [Fact]
+    public async Task Listener_drain_refuses_new_requests_with_overloaded()
+    {
+        int port = NextPort();
+        int slowDelayMs = 700 + port % 200; // keeps the drain open while the follow-up request arrives
+
+        await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+        using var client = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
+
+        Task<int> inFlight = client.SlowAsync(slowDelayMs);
+        await WaitUntilAsync(() => E2EServerHub.SlowStarted.Contains(slowDelayMs));
+
+        Task<bool> drain = handle.DrainAsync(TimeSpan.FromSeconds(15));
+
+        // A request arriving while draining is answered Overloaded instead of being served (the peer stays connected).
+        RpcFaultException fault = await Assert.ThrowsAsync<RpcFaultException>(() => Within(client.AddAsync(2, 3)));
+        Assert.Equal(RpcErrorCode.Overloaded, fault.ErrorCode);
+
+        Assert.True(await Within(drain));
+        Assert.Equal(slowDelayMs, await Within(inFlight));
+    }
+
+    [Fact]
     public async Task Crc32c_both_endpoints_roundtrip_and_mismatch_cannot_connect()
     {
         int port = NextPort();

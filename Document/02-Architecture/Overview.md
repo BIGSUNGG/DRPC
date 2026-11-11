@@ -3,7 +3,7 @@ project: DS_RPC
 type: architecture
 status: stable
 tags: [architecture, layers, data-flow, payload]
-updated: 2026-11-10
+updated: 2026-11-11
 ---
 
 # Architecture Overview — 재구축 2.0.0
@@ -47,7 +47,7 @@ DRPC.Shared  HubBase ── ISession.SendAsync(msg, RudpSendOptions) ──▶ C
 
 **Incoming** RUDP 수신 → `MessagePipeline` → `DRPCMessageHandler`(타입별 라우팅) → `HubBase.OnReceiveRPC*`
 
-- 요청: `ProcessRequestAsync` — `MaxConcurrentIncoming` 세마포어(0=무제한) → 미등록 MethodId 이면 `UnknownMethod` 오류
+- 요청: `ProcessRequestAsync` — 드레인 래치(`DrainAsync`, 세팅 시 새 요청은 `Overloaded`/one-way 폐기) → `MaxConcurrentIncoming` 세마포어(기본 32·0=무제한) → 미등록 MethodId 이면 `UnknownMethod` 오류
   (one-way 는 침묵) → 등록 위임 `{Method}_Requested` → 생성된 `__ReadParams` → 사용자 `{Method}_Implementation` →
   `__WriteReturn` → `ProcedureCallResponseMessage`.
 - **one-way 판정은 `CallId == 0`** (수신 측 등록표 아님 — ADR-0002 결정 3).

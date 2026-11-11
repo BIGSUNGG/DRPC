@@ -10,6 +10,12 @@ namespace DRPC.Shared.Network;
 /// </summary>
 public sealed class RpcEndpointOptions
 {
+    /// <summary>
+    /// The default listen-side connection cap — finite by design. Set <see cref="MaxConnections"/> to 0 to restore
+    /// the previous behavior (unlimited accepts).
+    /// </summary>
+    public const int DefaultMaxConnections = 1024;
+
     /// <summary>Connection key. null/empty uses the transport stack's default key.</summary>
     public string? ConnectionKey { get; set; }
 
@@ -22,9 +28,10 @@ public sealed class RpcEndpointOptions
     /// <summary>
     /// Server-side cap on concurrently accepted connections. At the cap, connection attempts are rejected
     /// immediately while accepts continue (defends against connection-exhaustion attacks).
-    /// 0 (default) means unlimited. Negative values are rejected.
+    /// Default 1024 (<see cref="DefaultMaxConnections" />); 0 means unlimited (the previous default). Negative
+    /// values are rejected.
     /// </summary>
-    public int MaxConnections { get; set; }
+    public int MaxConnections { get; set; } = DefaultMaxConnections;
 
     /// <summary>
     /// Disconnect-detection timeout (ms) — with no packets from the peer for this long, the peer is
@@ -80,7 +87,9 @@ public sealed class RpcEndpointOptions
 
     /// <summary>
     /// Converts to transport-stack options — per-field contracts (negative rejected, 0 = unset) match the
-    /// parameterized version of <see cref="HubSessionFactory.CreateTransportOptions"/>.
+    /// parameterized version of <see cref="HubSessionFactory.CreateTransportOptions"/> except
+    /// <see cref="MaxConnections"/>, whose default is the finite <see cref="DefaultMaxConnections"/> and whose
+    /// 0 restores unlimited accepts.
     /// </summary>
     public RudpTransportOptions ToTransportOptions()
         => HubSessionFactory.CreateTransportOptions(

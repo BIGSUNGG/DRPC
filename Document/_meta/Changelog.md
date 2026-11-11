@@ -3,10 +3,22 @@ project: DS_RPC
 type: meta
 status: stable
 tags: [meta, changelog]
-updated: 2026-11-10
+updated: 2026-11-11
 ---
 
 # Changelog
+
+## 2026-11-11 — 유한 기본 상한 · 그레이스풀 드레인(`DrainAsync`) · 제네릭 박싱 제거 보류
+
+- **① (동작 변경, 승인) 자원 상한 3종의 기본값을 유한값으로** — `HubBase.MaxConcurrentIncoming` 0 → **32**, `HubBase.MaxPendingCalls` 0 → **256**, `RpcEndpointOptions.MaxConnections` 0 → **1024**(`RpcEndpointOptions.DefaultMaxConnections`). 무제한이 기본이던 시절 고갈 방어가 전적으로 운영자 설정에 달려 있었고, 미설정 서버는 요청 플러드에 스레드풀·메모리가 무한정 늘었다.
+- **① 이전 동작 복원** — **0 이 곧 무제한**이다. `hub.MaxConcurrentIncoming = 0`, `hub.MaxPendingCalls = 0`, `RpcEndpointOptions.MaxConnections = 0`(또는 `RpcHost.ListenAsync(port, 0, …)` 오버로드)이면 상한 판정 자체를 건너뛴다. `MaxConcurrentIncoming = 0` 은 세마포어를 만들지 않고, `MaxConnections = 0` 은 전송 옵션에 상한을 싣지 않는다. 상한 "미설정"과 "무제한"이 이제 같은 뜻이 아니므로, 무제한을 원하면 **명시적으로 0** 을 넣어야 한다.
+- **① 기본 상한의 의미 유지** — 상한 도달 시 동작은 바뀌지 않았다: 수신은 non-one-way `Overloaded`·one-way 폐기, 송신은 fail-fast `InvalidOperationException`, 수락은 초과 접속 즉시 거절(수락 계속). `ListenAsync` 의 상한 없는 오버로드는 `RpcEndpointOptions` 경로로 라우팅해 기본값의 **표기가 하나**가 되게 했다. `ListenAsync(port, maxConnections, …)` 의 명시값 경로는 그대로다.
+- **② (가산 API) 그레이스풀 종료 `DrainAsync`** — `HubBase.DrainAsync(TimeSpan timeout, CancellationToken ct = default)` → `Task<bool>`: 드레인 래치를 세워 새 수신 요청을 거부하고(non-one-way `Overloaded`, one-way 폐기), 진행 중 핸들러가 끝날 때까지 기다린다. true = 전부 완료, false = 타임아웃(핸들러는 **취소하지 않는다** — 응답은 정상 전송). 래치는 단방향(허브 = 연결 1개)이라 이후 호출은 남은 작업만 다시 기다린다. `RpcListenHandle.DrainAsync` 는 **수락 중단 → 보유 허브 드레인** 순서의 편의 오버로드이며 아무것도 Dispose 하지 않는다(기존 `Dispose`/`Stop` 동작 유지 — 드레인은 옵트인).
+- **② 구현 비용** — 수신 핫패스는 `Interlocked.Increment`/`Decrement` 2회와 `volatile` 래치 읽기뿐이고 **추가 할당 없음**(drain `TaskCompletionSource` 는 `DrainAsync` 첫 호출에서만 생성, 마지막 요청의 감소만 락을 잡는다). 수락 중단은 전송 계층에 "피어는 유지하고 수락만 중지" 수단이 없어(`RudpListener.Stop()` 이 피어까지 끊는다) DRPC 계층 게이트로 구현했다 — 드레인과 동시에 수락된 접속 1건은 다음 `Dispose` 가 정리한다(최선 노력, 문서화).
+- **③ 제네릭 스텁 박싱 제거는 채택하지 않았다** — 조사 결과 `System.Runtime.CompilerServices.Unsafe` 는 netstandard2.1 BCL 에 없고 이 저장소에서는 `MessageProtocol.Core → System.Memory → Unsafe 4.5.3` 의 **전이 의존**으로만 도달한다. 생성 코드에 `Unsafe.As` 를 넣으면 소비 프로젝트(특히 Unity)가 생성기 계약에 없는 컴파일·런타임 의존을 갖게 되고, `ref` 재해석의 IL2CPP AOT 공유 제네릭 동작은 이 저장소에서 **검증할 수 없다**(검증 수단 없음, 실패 시 예외가 아니라 페이로드 손상). 의존성 없는 대안(`where` 제약 기반 캐스팅)은 C# 으로 표현 불가다. 따라서 **억지 최적화를 하지 않고** 기존 `(object)` 캐스팅을 유지했다(와이어·동작·진단 불변). 제네릭 값 형식 왕복 1건의 박싱 비용은 측정 전이며, 채택하려면 런타임 패키지에 Unsafe 의존을 명시하고 IL2CPP 빌드로 검증하는 별도 결정이 필요하다.
+- **테스트** — `Resource_caps_default_to_finite_values`(32/256/1024), `MaxConcurrentIncoming_DefaultCapRejectsExcessRequests`(기본 상한 도달 시 `Overloaded`), `MaxConcurrentIncoming_ZeroStillMeansUnlimited`(명시 0 = 무제한 경로 유지), `MaxPendingCalls_ZeroStillMeansUnlimited`(기존 기본값 가정 테스트를 명시값으로 교체 — 약화 없음), `Endpoint_options_default_connection_cap_is_finite`/`Endpoint_options_zero_connection_cap_restores_unlimited_accepts`(옵션 기본·0 복원), `RpcListenHandleTests`(수락 중단 → 허브 드레인 순서·Dispose 미호출·수제 핸들 즉시 완료), `DrainAsync_*` 4건(완주·응답 전송, 타임아웃 false 후 핸들러 계속, 드레인 중 신규 요청 `Overloaded`/one-way 폐기, 음수 타임아웃 거부), E2E `Listener_drain_*` 3건(실제 RUDP: 완주·응답 전달, 타임아웃 false, 신규 요청 `Overloaded`). 기존 "in-flight 중 Dispose" 테스트는 드레인 미사용 경로로 그대로 유지.
+- **문서** — `Document/04-Guides/Production-Hardening` §2 표(기본 열)·0 복원 절 + §10 그레이스풀 종료 신설, `Document/03-Reference/Public-API`(노브 기본값·`DrainAsync`·`RpcListenHandle`·`RpcHost`/`RpcEndpointOptions`·`Overloaded` 발생 지점), `README.md`, `skills/drpc/SKILL.md`, `Document/06-Troubleshooting/Known-Issues`(Dispose 는 여전히 대기 없음 — 드레인은 옵트인), `Document/04-Guides/Getting-Started`, `Document/02-Architecture/Overview`, `Document/01-Overview/Feature-Spec`, `Document/03-Reference/Production-Readiness-Review`.
+- **공개 API** — 가산만(`HubBase.DrainAsync`, `RpcListenHandle.DrainAsync`/`StopAccepting`/`DrainHubsAsync`, `RpcEndpointOptions.DefaultMaxConnections`). 기존 시그니처 삭제·변경 없음, 와이어 포맷 무변경, 생성기 진단 불변.
 
 ## 2026-11-11 — 수신 등록표를 단일 홀더 스냅샷으로 게시
 

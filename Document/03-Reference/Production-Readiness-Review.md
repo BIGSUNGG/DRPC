@@ -3,7 +3,7 @@ project: DS_RPC
 type: reference
 status: stable
 tags: [reference, production, review, security]
-updated: 2026-11-10
+updated: 2026-11-11
 ---
 
 # Production-Readiness Review — v2.10.0 상용 투입 평가 (2026-09-09)
@@ -26,8 +26,9 @@ Unity 서버 상용 서비스 라이브러리 관점 전수 검토 기록. 코�
    > **2026-09-09 갱신(v2.11.0)** — 기밀성·서버 인증 축은 전송 계층 옵션으로 해소: `RpcEndpointOptions` 의
    > DTLS 1.2 필드(F13, [[../05-Decisions/0003-dtls-delegation-and-flat-options|ADR-0003]] — 서버 인증서 + 클라 핀닝/TargetHost).
    > 단 클라이언트 인증·세션 토큰은 여전히 앱 계층 몫(DTLS 는 클라를 인증하지 않는다).
-2. **상한 노브 명시 설정** — `MaxConnections`·`MaxConcurrentIncoming`·`MaxPendingCalls` 모두 기본 무제한.
-   [[../04-Guides/Production-Hardening|Production-Hardening]] §2 참고. 기본값 그대로면 고갈 공격에 열려 있음.
+2. **상한 노브 확인** — `MaxConnections`·`MaxConcurrentIncoming`·`MaxPendingCalls` 는 2026-11-11 부터 **기본값이 유한 상한**이다
+   (1024 / 32 / 256 — 이전 기본은 셋 다 0 = 무제한). 기본값으로도 무제한 적체는 막히지만, 트래픽 규모에 맞는 명시값과
+   `0`(무제한) 선택지는 운영자가 결정한다. [[../04-Guides/Production-Hardening|Production-Hardening]] §2 참고.
 3. **버전 고정 배포** — 페이로드 와이어 포맷 버전 간 호환 보장 없음(Known-Issues). 클라·서버 계약 어셈블리 동기
    배포 전략 필수(무중단 롤링 업데이트 불가 가정).
 4. **관측성 연결** — 런타임 로그는 `System.Diagnostics.Trace` 뿐(구조화 로깅·메트릭 훅 없음).

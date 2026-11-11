@@ -229,7 +229,7 @@ Remote and local failures surface as exceptions on the calling side:
 | `UnknownMethod` | 2 | `RpcFaultException` | Method ID not registered on peer (version drift between ends) |
 | `Timeout` | 3 | `TimeoutException` (caller-local, never sent on the wire) | Response budget expired |
 | `Disconnected` | 4 | `InvalidOperationException` (caller-local, never sent on the wire) | Session dropped |
-| `Overloaded` | 5 | `RpcFaultException` | Peer's `MaxConcurrentIncoming` exceeded |
+| `Overloaded` | 5 | `RpcFaultException` | Peer's `MaxConcurrentIncoming` exceeded, or the peer is draining for shutdown |
 | `PermissionDenied` | 6 | `RpcFaultException` | Peer's `AuthorizeRequestAsync` denied the call |
 | `ValidationFailed` | 7 | `RpcFaultException` | Peer's `_Validate` gate rejected the call |
 
@@ -309,13 +309,24 @@ using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
 int result = await hub.AddAsync(2, 3, cts.Token);   // trailing token on any round-trip stub
 ```
 
-**Concurrency & backlog limits (all default 0 = unlimited — set explicit caps for production):**
+**Concurrency & backlog limits (finite defaults — 0 restores the previous unlimited behavior):**
 
-| Knob | Layer | When exceeded |
-| --- | --- | --- |
-| `hub.MaxConcurrentIncoming = 32` | Inbound execution | Non-one-way calls get `Overloaded`; one-way dropped. Set only while idle. |
-| `hub.MaxPendingCalls = 256` | Outbound in-flight | New calls fail fast with `InvalidOperationException` (no queuing) |
-| `RpcEndpointOptions.MaxConnections` / `RpcHost.ListenAsync(port, maxConnections, ...)` | Accepted connections | Excess connects rejected immediately (exhaustion-attack defense) |
+| Knob | Layer | Default | When exceeded |
+| --- | --- | --- | --- |
+| `hub.MaxConcurrentIncoming` | Inbound execution | 32 | Non-one-way calls get `Overloaded`; one-way dropped. Set only while idle. |
+| `hub.MaxPendingCalls` | Outbound in-flight | 256 | New calls fail fast with `InvalidOperationException` (no queuing) |
+| `RpcEndpointOptions.MaxConnections` / `RpcHost.ListenAsync(port, maxConnections, ...)` | Accepted connections | 1024 | Excess connects rejected immediately (exhaustion-attack defense) |
+
+Assign `0` to any of the three to accept without a limit (the pre-hardening behavior); the cap check is skipped entirely. Raising a cap is just an explicit value — production servers usually leave the defaults and tune from metrics.
+
+**Graceful shutdown (opt-in).** `Dispose()` stays immediate: it does not wait for handlers that are already running. To finish in-flight work first:
+
+```csharp
+bool drained = await handle.DrainAsync(TimeSpan.FromSeconds(10));   // stop accepting → drain held hubs
+handle.Dispose();                                                   // release listener + peers
+```
+
+While draining, new requests are refused — round-trips get `Overloaded`, one-way calls are dropped — and peers stay connected. `false` means the budget ran out: handlers are **not** cancelled, they still finish and answer. `HubBase.DrainAsync` does the same for a single hub (e.g. a client shutting down its callback channel).
 
 **Connection budget.** `RpcEndpointOptions.ConnectTimeoutMs` (default 0 = transport default ≈ 5 s) bounds silent-host connect failures; or use the `RpcClient.ConnectAsync<THub>(host, port, key, connectTimeoutMs, factory)` overload.
 **Dead-peer detection.** `RpcEndpointOptions.DisconnectTimeoutMs` (default 0 = transport default 5000 ms) bounds how long a silent peer is kept before disconnect; raise for lossy/mobile links.
@@ -368,8 +379,8 @@ await using var handle = await RpcHost.ListenAsync<GameServerHub>(9050, 100, "se
     async hub => { /* per-peer setup; reverse calls via the client-contract stubs */ });
 ```
 
-- `RpcHost.ListenAsync<THub>(port, connectionKey, hubFactory, onConnected, ct)` is the no-cap overload; `onConnected` may be `null`.
-- Options-batch variants bundle everything: `RpcClient.ConnectWithOptionsAsync<THub>(host, port, RpcEndpointOptions, hubFactory, ct)` and `RpcHost.ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — key, connect timeout, `MaxConnections`, CRC32c, and DTLS in one object.
+- `RpcHost.ListenAsync<THub>(port, connectionKey, hubFactory, onConnected, ct)` is the no-cap overload (the listen-side cap is still the finite `RpcEndpointOptions.DefaultMaxConnections` = 1024); `onConnected` may be `null`.
+- Options-batch variants bundle everything: `RpcClient.ConnectWithOptionsAsync<THub>(host, port, RpcEndpointOptions, hubFactory, ct)` and `RpcHost.ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — key, connect timeout, `MaxConnections`, CRC32c, and DTLS in one object. `MaxConnections = 0` there restores unlimited accepts.
 
 ### Error hygiene & recovery
 
@@ -378,6 +389,7 @@ await using var handle = await RpcHost.ListenAsync<GameServerHub>(9050, 100, "se
 - **Observability:** all engine diagnostics (unhandled exceptions, dispatch firewall records) go to `System.Diagnostics.Trace` — attach a `TraceListener` on headless production hosts or the logs vanish.
 - **Disconnect handling:** `hub.Disconnected` fires once per hub lifetime (pending calls are already failed by then). Read `hub.LastDisconnectReason` inside the handler — `DisconnectReason.FlowControl` means the receiver's unprocessed-data cap tripped: the accurate "server too slow" signal. `hub.IsDisconnected` lets late subscribers check whether the event already fired (a hub disconnected before you subscribe never raises it again).
 - **Saturation signal:** `RpcListenHandle.ActiveConnectionCount` approximates live peers for capacity metrics.
+- **Graceful shutdown:** `await handle.DrainAsync(timeout)` (opt-in) stops accepting, refuses new requests and waits for the handlers already running; then `Dispose()`. Returning `false` means the budget elapsed — the handlers keep running, nothing is cancelled. `Dispose()` alone still stops immediately.
 - **Versioning discipline:** there is no cross-version wire compatibility. Deploy both ends together; a peer running old code surfaces as runtime `UnknownMethod` faults, not compile errors. Reordering `[GenericProcedure]` lists also changes the wire format silently.
 
 ### Generator & contract deep cuts

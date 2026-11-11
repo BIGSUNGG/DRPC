@@ -15,7 +15,7 @@ public static class RpcErrorCode
     /// <summary>The connection dropped while a call was pending. Generated on the calling side.</summary>
     public const int Disconnected = 4;
 
-    /// <summary>Incoming processing exceeded the <c>MaxConcurrentIncoming</c> limit.</summary>
+    /// <summary>Incoming processing exceeded the <c>MaxConcurrentIncoming</c> limit, or the hub is draining for shutdown (<c>DrainAsync</c>).</summary>
     public const int Overloaded = 5;
 
     /// <summary><c>HubBase.AuthorizeRequestAsync</c> rejected the request (no permission to call).</summary>

@@ -3,7 +3,7 @@ project: DS_RPC
 type: reference
 status: stable
 tags: [reference, api, packages, nuget]
-updated: 2026-11-10
+updated: 2026-11-11
 ---
 
 # Public-API — 재구축 3.5.0
@@ -110,14 +110,15 @@ public abstract class ServerHub<TSPD, TCPD> : HubBase<TSPD, TCPD> { /* 위와 �
 | 멤버 | 의미 |
 | ------ | ------ |
 | `TimeSpan RpcTimeout { get; set; }` | 기본 30초. `Timeout.InfiniteTimeSpan`·0 이하는 무제한. 만료는 `TimeoutException`(만료 보고 문구는 그 호출에 실제 적용된 예산을 말한다). ticks 를 volatile 저장해 32비트 플랫폼(IL2CPP) 티어 방지. 만료 스캔 타이머(1Hz)는 시간 제한 대기가 하나도 없으면 주차한다(무제한 대기만 남아도 — 다음 시간 제한 호출 시 재생성) |
-| `int MaxConcurrentIncoming { get; set; }` | 기본 0(무제한). 초과 시 non-one-way 는 `Overloaded` 오류, one-way 은 drop. **연결 직후·유휴 시에만 설정** — 재설정과 겹친 in-flight 요청은 그 1건만 상한을 건너뛰고 정상 처리된다(과거에는 응답 없이 매달렸다) |
+| `int MaxConcurrentIncoming { get; set; }` | 기본 **32**. 0 = 무제한(이전 기본 동작 복원). 초과 시 non-one-way 는 `Overloaded` 오류, one-way 은 drop. **연결 직후·유휴 시에만 설정** — 재설정과 겹친 in-flight 요청은 그 1건만 상한을 건너뛰고 정상 처리된다(과거에는 응답 없이 매달렸다) |
 | `DisconnectReason? LastDisconnectReason { get; }` | 관측된 마지막 끊김 사유(끊김 전 null) — `Disconnected` 핸들러 안에서 읽는다. `FlowControl` = 수신 미처리 상한 단결(백프레셔 신호, 형제 제안 P4) |
 | `bool IsDisconnected { get; }` | `Disconnected` 이벤트가 이미 발화했는지. 이벤트는 허브 수명당 1회라 **구독 이전에 끊긴 허브는 이벤트를 받을 수 없다** — 리스너(`RpcHost`)의 즉시 회수·늦은 구독자의 사전 검사용 관측 신호 |
 | `bool SendErrorDetails { get; set; } = true` | `Unhandled` 오류의 원격 응답에 예외 상세 실을지(기본 true·기존 동작). false면 고정 문구 전송 — 인터넷 노출 엔드포인트 권장. 서버측 Trace 기록은 항상 유지 |
 | `protected virtual Task<bool> AuthorizeRequestAsync(int methodId)` | 호출 권한 검증 훯(기본 전부 허용). 서버 허브 override 로 메서드별 권한 검사 — 거부 시 non-one-way 는 `PermissionDenied` 오류, one-way 는 drop. 등록표 조회 전에 판정(메서드 존재 노출 없음) |
 | `protected Task ProcessRequestAsync(ProcedureCallRequestMessage message)` | 수신 요청 디스패치(예외 방화벽 포함). 테스트 이중 관측용 시임 — 사용자 코드 직접 호출 비대상(생성 스텁도 호출하지 않는다) |
 | `protected void SetMethodTable(Dictionary<int, Func<byte[], Task<byte[]>>> methodCallActions, Dictionary<int, RpcDeliveryMode> methodDeliveryModes)` | 생성된 수신 등록표(`MethodCallActions`/`MethodDeliveryModes`)를 **한 단계로 게시** — 완성된 표로 교체(병합 아님)하므로 수신 스레드가 부분 구축 상태를 관측하지 않는다. 생성 `RegisterRpcHandlers()` 가 호출. null 인자는 `ArgumentNullException` |
-| `int MaxPendingCalls { get; set; }` | 기본 0(무제한). 응답 대기 중 outgoing 호출 상한 — 도달 시 새 호출은 즉시 `InvalidOperationException`(fail-fast). 검사·등록 경쟁으로 순간적 초과 가능(근사 강제) |
+| `int MaxPendingCalls { get; set; }` | 기본 **256**. 0 = 무제한(이전 기본 동작 복원). 응답 대기 중 outgoing 호출 상한 — 도달 시 새 호출은 즉시 `InvalidOperationException`(fail-fast). 검사·등록 경쟁으로 순간적 초과 가능(근사 강제) |
+| `Task<bool> DrainAsync(TimeSpan timeout, CancellationToken cancellationToken = default)` | 그레이스풀 종료: 새 수신 요청 거부(non-one-way 는 `Overloaded`, one-way 는 폐기) 후 **진행 중 핸들러가 끝날 때까지 대기**. true = 전부 완료, false = 타임아웃(핸들러는 취소되지 않음). 단방향 래치 — 한 번 시작한 허브는 남은 수명 동안 새 요청을 받지 않는다. 음수 타임아웃(무한 제외)은 `ArgumentOutOfRangeException` |
 | `event Action? Disconnected` | 끊김 1회(대기 호출은 이미 실패 처리된 뒤) |
 | `void Disconnect()` | 대기 취소 + 세션 끊김 + 이벤트 |
 | `void NotifyDisconnected(Exception? reason)` · `void NotifyDisconnected(Exception? reason, DisconnectReason disconnectReason)` · `void NotifyDisconnected(Exception? reason, DisconnectReason? disconnectReason)` | 수신 경로(세션 이벤트)가 호출. 사유가 있으면 `LastDisconnectReason` 에 기록한 뒤 대기 호출을 실패시키고 `Disconnected` 를 1회 발화. **비-널러블 오버로드가 `IHubBase` 구현**이므로 인터페이스 타입(`DRPCMessageHandler`)으로 호출해도 사유가 유실되지 않는다. `null` 리터럴은 널러블 오버로드로만 해석된다(비-널러블 enum 으로 변환 불가 — 모호성 없음) |
@@ -154,15 +155,15 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 }
 ```
 
-`RpcListenHandle` : `IAsyncDisposable`/`IDisposable`, `Task? ListenTask` (중지·취소 시 반드시 완료), `int ActiveConnectionCount`(수락된 peer 허브 수 — 형제 제안 P4 운영 신호).
+`RpcListenHandle` : `IAsyncDisposable`/`IDisposable`, `Task? ListenTask` (중지·취소 시 반드시 완료), `int ActiveConnectionCount`(수락된 peer 허브 수 — 형제 제안 P4 운영 신호), `Task<bool> DrainAsync(TimeSpan timeout, CancellationToken cancellationToken = default)`(옵트인 그레이스풀 종료 — 수락 중단 → 보유 허브 드레인, 아무것도 Dispose 하지 않는다. 반환 false = 예산 초과. `Dispose` 는 종전대로 즉시 정지·대기 없음).
 
 ## 헬퍼 (보일러플레이트 대체, 직접 호출할 일은 거의 없음)
 
 | 타입 | 멤버 |
 | ------ | ------ |
 | `DRPC.Client.Network.RpcClient` | `Task<THub> ConnectAsync<THub>(string host, int port, string? connectionKey, Func<IMessageChannel, THub> hubFactory, CancellationToken ct = default)`, 오버로드 `ConnectAsync<THub>(host, port, connectionKey, int connectTimeoutMs, hubFactory, ct = default)` — 침묵 호스트 연결 실패를 상한 이내로 확정(Communication 2.0.1 `ConnectTimeout` 채택, 0=기본 약 5초, 음수는 `ArgumentOutOfRangeException`), `ConnectWithOptionsAsync<THub>(host, port, RpcEndpointOptions, hubFactory, ct)` — 옵션 일괄 지정(키·타임아웃·상한·CRC32c·DTLS) |
-| `DRPC.Server.Network.RpcHost` | `Task<RpcListenHandle> ListenAsync<THub>(int port, string? connectionKey, Func<IMessageChannel, THub> hubFactory, Func<THub, Task>? onConnected, CancellationToken ct = default)`, 오버로드 `ListenAsync<THub>(port, int maxConnections, connectionKey, hubFactory, onConnected, ct = default)` — 동시 수락 연결 상한(연결 고갈 공격 방어, 0=무제한·음수 거부), `ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — 옵션 일괄 지정 |
-| `DRPC.Shared.Network.RpcEndpointOptions` | `ConnectionKey`·`ConnectTimeoutMs`(0=기본)·`DisconnectTimeoutMs`(끊김 검출 창 — 이 시간 동안 피어 패킷이 없으면 끊긴 것으로 판정, 전송 `RudpTransportOptions.DisconnectTimeout` 로 전달; 양수 적용·0=전송 기본 5000ms·음수 거부 — 스트림 종료 신호가 없는 UDP 에서 하프오픈을 아는 유일한 신호이고 앱 계층 하트비트와는 별개)·`MaxConnections`(0=무제한)·`EnableCrc32c`(양단 일치 필수 — 와이어 비호환, 검출 전용)·`ServerCertificate`(DTLS 서버 인증서)·`TlsTargetHost`(클라 검증 — SAN/CN 일치, Communication 2.7.0 부터 `TlsAllowNameOnlyCertificateMatch` 옵트인 필요 — 미설정 시 거부·옵트인 시 만료 인증서도 거부)·`TlsAllowNameOnlyCertificateMatch`(이름 전용 매칭 옵트인, 기본 false — fail-closed)·`TlsCertificateValidation`(클라 검증 — 핀닝 콜백, `RudpTlsOptions.GetSha256Fingerprint` 권장; 검증 수단 없으면 기본 거부 — F13, Communication 2.5.0 위임·[[../05-Decisions/0003-dtls-delegation-and-flat-options | ADR-0003]]) + `ToTransportOptions()` |
+| `DRPC.Server.Network.RpcHost` | `Task<RpcListenHandle> ListenAsync<THub>(int port, string? connectionKey, Func<IMessageChannel, THub> hubFactory, Func<THub, Task>? onConnected, CancellationToken ct = default)` — 수락 연결 상한은 기본 **1024**(`RpcEndpointOptions.DefaultMaxConnections`), 오버로드 `ListenAsync<THub>(port, int maxConnections, connectionKey, hubFactory, onConnected, ct = default)` — 동시 수락 연결 상한(연결 고갈 공격 방어, 0=무제한·음수 거부), `ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — 옵션 일괄 지정 |
+| `DRPC.Shared.Network.RpcEndpointOptions` | `ConnectionKey`·`ConnectTimeoutMs`(0=기본)·`DisconnectTimeoutMs`(끊김 검출 창 — 이 시간 동안 피어 패킷이 없으면 끊긴 것으로 판정, 전송 `RudpTransportOptions.DisconnectTimeout` 로 전달; 양수 적용·0=전송 기본 5000ms·음수 거부 — 스트림 종료 신호가 없는 UDP 에서 하프오픈을 아는 유일한 신호이고 앱 계층 하트비트와는 별개)·`MaxConnections`(기본 `DefaultMaxConnections` = **1024**, 0=무제한 — 이전 기본 동작 복원)·`EnableCrc32c`(양단 일치 필수 — 와이어 비호환, 검출 전용)·`ServerCertificate`(DTLS 서버 인증서)·`TlsTargetHost`(클라 검증 — SAN/CN 일치, Communication 2.7.0 부터 `TlsAllowNameOnlyCertificateMatch` 옵트인 필요 — 미설정 시 거부·옵트인 시 만료 인증서도 거부)·`TlsAllowNameOnlyCertificateMatch`(이름 전용 매칭 옵트인, 기본 false — fail-closed)·`TlsCertificateValidation`(클라 검증 — 핀닝 콜백, `RudpTlsOptions.GetSha256Fingerprint` 권장; 검증 수단 없으면 기본 거부 — F13, Communication 2.5.0 위임·[[../05-Decisions/0003-dtls-delegation-and-flat-options | ADR-0003]]) + `ToTransportOptions()` |
 | `DRPC.Shared.Network.HubSessionFactory` | `IMessageConverter Converter`, `ISession CreateRudpSession(IMessageChannel, IHubBase)`, 오버로드 `CreateRudpSession(IMessageChannel, IHubBase, MessageQueueOptions?)`(FrameTimeout·MaxFrameLength 등 세션 큐 정책 — 형제 제안 P3), `RudpTransportOptions CreateTransportOptions(string? connectionKey, int connectTimeoutMs = 0, int maxConnections = 0, bool enableCrc32c = false, RudpTlsOptions? tls = null, int disconnectTimeoutMs = 0)`(각 0/false/null=미설정·음수 거부; `disconnectTimeoutMs` 는 **마지막 선택 인자**라 기존 호출처는 무변경 호환) |
 | `DRPC.Shared.Network.RpcDeliveryMap` | `RudpSendOptions ToSendOptions(this RpcDeliveryMode)` — DRPC↔RUDP 열거형 유일한 대응 지점 |
 
@@ -183,7 +184,7 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | ------ | ---- | ---------- |
 | `Unhandled` | 1 | 피어 구현 본문 예외 (와이어) |
 | `UnknownMethod` | 2 | 등록되지 않은 MethodId (와이어) |
-| `Overloaded` | 5 | `MaxConcurrentIncoming` 초과 (와이어) |
+| `Overloaded` | 5 | `MaxConcurrentIncoming` 초과 또는 드레인 중 신규 요청 (와이어) |
 | `PermissionDenied` | 6 | `AuthorizeRequestAsync` 훅이 요청 거부 (와이어) |
 | `ValidationFailed` | 7 | `_Validate` false 로 `_Implementation` 호출 거부 (와이어, F14) |
 | `Timeout` | 3 | 호출 측 `TimeoutException` — 와이어 코드로는 전송되지 않음 |
