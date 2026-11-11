@@ -65,6 +65,13 @@ public abstract class HubBase : IHubBase, IDisposable
 
     readonly ConcurrentDictionary<uint, PendingCall> _pendingCalls = new();
 
+    /// <summary>
+    /// Approximate number of entries in <see cref="_pendingCalls"/> — the cap check reads this instead of
+    /// <c>ConcurrentDictionary.Count</c> (a full bucket scan under locks on every send). Adjusted only after a
+    /// successful add/remove, so a concurrent completion can make it briefly differ from the table size.
+    /// </summary>
+    int _pendingCount;
+
     Timer? _timeoutTimer;
     readonly object _timeoutTimerGate = new();
 
@@ -128,7 +135,7 @@ public abstract class HubBase : IHubBase, IDisposable
     /// At the cap, a new call fails immediately with <see cref="InvalidOperationException"/> instead of queueing
     /// (fail-fast) — it cuts unbounded growth of the wait table (memory exhaustion) against a peer that never
     /// answers. A momentary overshoot slightly beyond the cap is possible due to the check-then-register race
-    /// (approximate enforcement).
+    /// (approximate enforcement); the check reads an Interlocked counter rather than the wait table's actual size.
     /// </summary>
     public int MaxPendingCalls
     {
@@ -233,7 +240,7 @@ public abstract class HubBase : IHubBase, IDisposable
         cancellationToken.ThrowIfCancellationRequested();
 
         int pendingCap = Volatile.Read(ref _maxPendingCalls);
-        if (pendingCap > 0 && _pendingCalls.Count >= pendingCap)
+        if (pendingCap > 0 && Volatile.Read(ref _pendingCount) >= pendingCap)
         {
             throw new InvalidOperationException(
                 $"Outgoing RPC pending-call capacity ({pendingCap}) reached — the peer is not answering fast enough.");
@@ -249,6 +256,8 @@ public abstract class HubBase : IHubBase, IDisposable
             throw new InvalidOperationException($"The call id {callId} is already in use.");
         }
 
+        Interlocked.Increment(ref _pendingCount);
+
         CancellationTokenRegistration cancellation = default;
         try
         {
@@ -259,6 +268,7 @@ public abstract class HubBase : IHubBase, IDisposable
                 {
                     if (_pendingCalls.TryRemove(callId, out var cancelled))
                     {
+                        Interlocked.Decrement(ref _pendingCount);
                         cancelled.Tcs.TrySetCanceled(cancellationToken);
                     }
                 });
@@ -276,7 +286,13 @@ public abstract class HubBase : IHubBase, IDisposable
         finally
         {
             cancellation.Dispose();
-            _pendingCalls.TryRemove(callId, out _);
+
+            // Decrement only when this call actually removed the entry — a response/timeout/cancel that won the
+            // race already decremented (a second decrement would inflate the effective cap).
+            if (_pendingCalls.TryRemove(callId, out _))
+            {
+                Interlocked.Decrement(ref _pendingCount);
+            }
         }
     }
 
@@ -318,6 +334,7 @@ public abstract class HubBase : IHubBase, IDisposable
 
             if (_pendingCalls.TryRemove(pair.Key, out var pending))
             {
+                Interlocked.Decrement(ref _pendingCount);
                 pending.Tcs.TrySetException(
                     new TimeoutException($"RPC call {pair.Key} timed out after {pending.EffectiveTimeout}."));
             }
@@ -522,6 +539,7 @@ public abstract class HubBase : IHubBase, IDisposable
     {
         if (_pendingCalls.TryRemove(message.CallId, out var pending))
         {
+            Interlocked.Decrement(ref _pendingCount);
             pending.Tcs.TrySetResult(message.ReturnData);
         }
     }
@@ -531,6 +549,7 @@ public abstract class HubBase : IHubBase, IDisposable
     {
         if (_pendingCalls.TryRemove(message.CallId, out var pending))
         {
+            Interlocked.Decrement(ref _pendingCount);
             pending.Tcs.TrySetException(new RpcFaultException(message.CallId, message.ErrorCode, message.Message));
         }
     }
@@ -542,6 +561,7 @@ public abstract class HubBase : IHubBase, IDisposable
         {
             if (_pendingCalls.TryRemove(pair.Key, out var pending))
             {
+                Interlocked.Decrement(ref _pendingCount);
                 pending.Tcs.TrySetException(reason);
             }
         }

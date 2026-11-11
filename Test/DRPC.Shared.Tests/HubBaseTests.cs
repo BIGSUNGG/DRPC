@@ -387,6 +387,84 @@ public class HubBaseTests
     }
 
     [Fact]
+    public async Task MaxPendingCalls_CounterRewindsWhenSlotIsReleased()
+    {
+        // The cap is judged from an approximate Interlocked counter — a leaked increment rejects the next send
+        // too early, a double decrement lets one call beyond the cap through. Both directions are pinned at the cap.
+        var session = new FakeSession();
+        using var hub = new TestHub(session) { MaxPendingCalls = 4 };
+
+        Task<byte[]>[] firstFour = new Task<byte[]>[4];
+        for (int i = 0; i < firstFour.Length; i++)
+        {
+            firstFour[i] = hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered);
+        }
+
+        Assert.All(firstFour, call => Assert.False(call.IsCompleted));
+
+        // At the cap — rejected before a CallId is allocated, so the next accepted call still gets CallId 5.
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered));
+
+        // One completion frees exactly one slot.
+        hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(1u, Payload));
+        Assert.Equal(Payload, await firstFour[0]);
+
+        Task<byte[]> fifth = hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered);
+        Assert.False(fifth.IsCompleted);
+
+        // Back at the cap with calls 2–5 pending — a double decrement on the completion above would have
+        // dropped the counter to 2 and let this one through.
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered));
+
+        for (uint callId = 2; callId <= 5; callId++)
+        {
+            hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(callId, Payload));
+        }
+
+        Assert.Equal(Payload, await firstFour[1]);
+        Assert.Equal(Payload, await firstFour[2]);
+        Assert.Equal(Payload, await firstFour[3]);
+        Assert.Equal(Payload, await fifth);
+
+        // Every slot returned — the full cap is usable again (a leaked decrement shortfall would reject one of these).
+        Task<byte[]>[] nextFour = new Task<byte[]>[4];
+        for (int i = 0; i < nextFour.Length; i++)
+        {
+            nextFour[i] = hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered);
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered));
+
+        for (uint callId = 6; callId <= 9; callId++)
+        {
+            hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(callId, Payload));
+        }
+
+        foreach (Task<byte[]> call in nextFour)
+        {
+            Assert.Equal(Payload, await call);
+        }
+    }
+
+    [Fact]
+    public async Task MaxPendingCalls_CounterRewindsOnTimeout()
+    {
+        // The expiry scan removes the entry through its own TryRemove (not the caller's finally) — the counter must
+        // come back with it, otherwise a cap of 1 keeps refusing every later call after the first timeout.
+        var session = new FakeSession();
+        using var hub = new TestHub(session) { MaxPendingCalls = 1, RpcTimeout = TimeSpan.FromMilliseconds(50) };
+
+        await Assert.ThrowsAsync<TimeoutException>(() => hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered));
+
+        Task<byte[]> next = hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered, Timeout.InfiniteTimeSpan);
+        hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(2u, Payload));
+        Assert.Equal(Payload, await next);
+    }
+
+    [Fact]
     public async Task MaxPendingCalls_DefaultIsUnlimited()
     {
         var session = new FakeSession();

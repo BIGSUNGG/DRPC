@@ -8,6 +8,15 @@ updated: 2026-11-10
 
 # Changelog
 
+## 2026-11-10 — 발신 상한 판정 O(n) 제거(`ConcurrentDictionary.Count` → `Interlocked` 근사 카운터)
+
+- **결함** — `HubBase.RequestRPC` 의 상한 판정이 `_pendingCalls.Count >= pendingCap` 이었다. `ConcurrentDictionary.Count` 는 O(1) 이 아니라 **전체 버킷 순회 + 내부 락**이라, `MaxPendingCalls` 를 켜면(`Document/04-Guides/Production-Hardening.md` 권장 256 — 상용 필수 설정) **모든 발신 RPC 마다** 그 비용을 지불했고 동시에 응답 완료 경로(`TryRemove`)도 같은 버킷 락 대기로 지연될 수 있었다. 기본값 0 에서는 조건 단락으로 회피되어 기존 벤치에 잡히지 않았다.
+- **수정** — `HubBase` 에 `int _pendingCount` 필드를 추가하고 상한 판정은 `Volatile.Read(ref _pendingCount)` 로 읽는다(O(1), 락 없음). 증가는 `_pendingCalls.TryAdd` 가 **성공한 경우에만** `Interlocked.Increment`, 감소는 `TryRemove` 가 **성공한 모든 지점에서만** `Interlocked.Decrement` — 취소 등록 내부·완료/타임아웃 `finally`·`ScanTimeouts`·`OnReceiveRPCResponseMessage`·`OnReceiveRPCErrorMessage`·`CancelPendingCalls` 6곳이며, 이미 완료·경합 패배로 `TryRemove` 가 false 인 경우에는 절대 감소시키지 않는다(이중 감소는 상한을 무력화하고, 누수는 상한을 조기 발동시킨다). `ScanTimeouts`/`HasTimedPendingCall` 의 읽기 전용 `foreach` 는 그대로다.
+- **의미 유지** — 카운터는 **근사치**다. 검사·등록 경쟁으로 상한을 소폭 넘을 수 있다는 기존 근사 강제 의미는 변하지 않으며, `MaxPendingCalls` XML doc 에 "카운터는 근사치(대기 테이블 실제 크기 아님)" 1줄을 명시했다.
+- **공개 API·와이어·기본값 무변화** — 시그니처·와이어 포맷·기본값 0(무제한)·예외 형식(`InvalidOperationException`) 전부 그대로다(내부 계수 방식만 변경).
+- **벤치 변형 추가** — `HubBenchmarks.OutgoingRoundtripAtPendingCap`(`"Outgoing roundtrip (pending cap 256)"`) — `MaxPendingCalls = 256` 을 설정한 두 번째 루프백 허브에서 같은 왕복을 측정해 상한이 켜진 경로를 기존 무제한 기준선과 같은 조건에서 비교한다. 기존 벤치는 그대로 두었다(측정은 다음 작업).
+- **테스트 추가** — `HubBaseTests.MaxPendingCalls_CounterRewindsWhenSlotIsReleased`(상한 4: 4건 대기 → 5번째 거부 → 1건 완료 후 1건 성공 → 다시 상한 도달(이중 감소 검출) → 전건 완료 후 4건 재수용·5번째 거부(누수 검출) → 전건 완료), `MaxPendingCalls_CounterRewindsOnTimeout`(상한 1 + 50ms 예산: 타임아웃 스캔 경로의 `TryRemove` 가 카운터를 되돌려 다음 호출이 수용되는지). 기존 `MaxPendingCalls_FailsFastWhenWaitTableIsFull` 유지.
+
 ## 2026-11-10 — 생성기 정확성 6건 수정 (비-DRPC `*Hub` 오탐·hint name 충돌·계약 상속·internal 허브·`DRPCGEN013`·중첩 허브 `DRPCGEN014`)
 
 - **① 비-DRPC `*Hub` 오탐 제거(DRPCGEN001)** — 후보 필터는 구문 기준("베이스 목록 문자열에 `Hub` 포함")이라 DRPC.Attribute 를 전이 참조하는 프로젝트의 `class ChatHub : Hub`(자체 베이스)·`class LobbyClient : IHubEvents` 까지 들어오는데, `RpcHubSourceGenerator.Generate` 가 DRPC 베이스 확인(`TryResolveHub`)보다 **먼저** MustBePartial(Error)을 보고해 무관한 빌드가 깨졌다. 이제 `TryResolveHub` 로 DRPC 허브임이 확인된 뒤에만 `DRPCGEN001` 을 보고하고, DRPC 허브가 아니면 진단 없이 `null` 을 반환한다(비-partial DRPC 허브의 `DRPCGEN001` 은 그대로 — 진단 순서만 바뀌었다).

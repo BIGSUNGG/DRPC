@@ -3,7 +3,7 @@ project: DS_RPC
 type: reference
 status: stable
 tags: [reference, performance, benchmark]
-updated: 2026-09-09
+updated: 2026-11-10
 ---
 
 # Performance — 핫패스 기준선
@@ -31,4 +31,5 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*" --job short
 
 ## 변경 이력
 
+- 2026-11-10 발신 상한 판정 O(n) → 근사 카운터(`Interlocked`, 측정 예정).
 - 2026-09-09 최초 기준선 확정(v2.9.1, 10차 핫패스 최적화 직후).

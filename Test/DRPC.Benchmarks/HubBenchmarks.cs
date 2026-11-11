@@ -22,28 +22,45 @@ public class HubBenchmarks
     BenchSession _session = null!;
     BenchHub _hub = null!;
     Action<object> _loopback = null!;
+    BenchHub _cappedHub = null!;
 
     [GlobalSetup]
     public void Setup()
     {
         _session = new BenchSession();
-        _hub = new BenchHub(_ => _session);
+        _hub = CreateLoopbackHub(_session, maxPendingCalls: 0);
+        _loopback = _session.Route!;
 
-        // Roundtrip loopback: bounce the sent request straight back as a response (excludes transport-stack cost).
-        _loopback = m =>
+        // Second hub with the production pending cap armed (Document/04-Guides/Production-Hardening.md recommends 256) —
+        // the send path then runs the pending-cap check on every call, which used to scan the whole wait table.
+        _cappedHub = CreateLoopbackHub(new BenchSession(), maxPendingCalls: 256);
+    }
+
+    /// <summary>
+    /// Builds a hub wired to a loopback session: a sent request is bounced straight back as its response
+    /// (excludes transport-stack cost). Built once in setup so construction is not part of the measurement.
+    /// </summary>
+    BenchHub CreateLoopbackHub(BenchSession session, int maxPendingCalls)
+    {
+        var hub = new BenchHub(_ => session) { MaxPendingCalls = maxPendingCalls };
+        session.Route = m =>
         {
             if (m is ProcedureCallRequestMessage { CallId: not 0 } request)
             {
-                _hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(request.CallId, _response));
+                hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(request.CallId, _response));
             }
         };
-        _session.Route = _loopback;
-        _hub.RegisterAction(1, _ => Task.FromResult(_response));
+        hub.RegisterAction(1, _ => Task.FromResult(_response));
+        return hub;
     }
 
     [Benchmark(Description = "Outgoing roundtrip (loopback session)")]
     public async Task<byte[]> OutgoingRoundtrip()
         => await _hub.Roundtrip(1, _payload);
+
+    [Benchmark(Description = "Outgoing roundtrip (pending cap 256)")]
+    public async Task<byte[]> OutgoingRoundtripAtPendingCap()
+        => await _cappedHub.Roundtrip(1, _payload);
 
     [Benchmark(Description = "Incoming dispatch (request→impl→response)")]
     public async Task IncomingDispatch()
