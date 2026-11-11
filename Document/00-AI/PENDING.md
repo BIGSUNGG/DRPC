@@ -27,6 +27,12 @@ updated: 2026-09-08
 - **결과**: Unity `6000.0.83f1` IL2CPP 빌드·실행 모두 성공(`DIM_PROBE_RESULT: DIM_IMPLEMENTED=True BARE_DIM_FORWARDED=True HUBBASE_CAUSE_RECORDED=True`) → **추상 선언 전환 불필요**. 근거·한계·재검증 트리거: [[../03-Reference/IL2CPP-Verification|IL2CPP-Verification]].
 - **남은 후속(비차단)**: (a) 일반 Windows x64 플레이어 IL2CPP 모듈 설치 후 같은 프로브 재실행(`Test/Manual/Il2CppDimProbe/`) — 현재는 Dedicated Server subtarget 으로만 실측. (b) 릴리스 체크리스트에 `Managed Stripping Level` 명시(High 조합 미검증).
 
+## [판정] 타이머 기반 타임아웃 스캔 — 허브별 유지 (2026-11-11)
+
+- **무엇**: 허브마다 1 Hz `Timer` 를 두고 자기 대기표를 훑는 현재 구조를 프로세스 전역 스캐너 하나로 바꿀지.
+- **결과**: **유지 결정** — 실측상 전환이 없애는 것은 허브 수 비례 wakeup 뿐이고 스캔(5k 89 ms/s)은 남으며, 이득이 구조 변경(전역 등록부·격리 손실)을 정당화하지 못한다. 근거·수치·재검토 트리거: [[../05-Decisions/0006-timeout-scan-per-hub-timer|ADR-0006]], 원자료: `artifacts/production-audit/list-followups/timer-cost.md`.
+- **남은 후속(비차단)**: 만료 **위상 정렬**은 5k 에서 84.4 → 4.7 ms/s(−94 %)로 더 싸지만 **총 CPU 만 측정**했다 — 도입 전에 같은 tick 버스트가 만료 지연 분포를 얼마나 나르는지 지연 분포 측정이 필요하다.
+
 ## [관측] pi-lens LSP CS1061·CS0117·CS1503 — 패키지 버전업 후 메타데이터 캐시 (2026-09-08)
 
 - **무엇**: Communication 2.0.0→2.0.1 버전업 이후 pi-lens LSP 뷰에서만 존재하지 않는 멤버·변환 오류(예: `RudpTransportOptions.ConnectTimeout` 부재, `FakeSession`→`ISession` 변환 불가 — 후자는 버전업 전부터 통과하던 테스트). 언어 서버 재시작 후에도 잔존.
