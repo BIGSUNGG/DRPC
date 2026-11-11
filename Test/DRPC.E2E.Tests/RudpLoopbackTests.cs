@@ -576,6 +576,201 @@ public class RudpLoopbackTests
         client.Dispose();
     }
 
+    [Fact]
+    public async Task Concurrent_peers_on_one_listener_each_get_only_their_own_results()
+    {
+        // Regression: request/response state shared across peers (or a single-peer assumption in the listener)
+        // crosses answers between clients, so a peer receives another peer's result. Three peers call at the
+        // same time and every answer must match its own operands; the listener must track all three.
+        const int peerCount = 3;
+        const int callsPerPeer = 10;
+        var group = await PeerGroupAsync(peerCount);
+        await using var _ = group.Handle;
+        try
+        {
+            await WaitUntilAsync(() => group.Handle.ActiveConnectionCount == peerCount);
+
+            int[][] results = await Within(Task.WhenAll(
+                group.Clients.Select((client, peerIndex) => AddRepeatedlyAsync(client, peerIndex, callsPerPeer))));
+
+            for (int peerIndex = 0; peerIndex < peerCount; peerIndex++)
+            {
+                Assert.Equal(ExpectedAdds(peerIndex, callsPerPeer), results[peerIndex]);
+            }
+        }
+        finally
+        {
+            foreach (E2EClientHub client in group.Clients)
+            {
+                client.Dispose();
+            }
+
+            await WaitUntilAsync(() => group.Handle.ActiveConnectionCount == 0);
+        }
+    }
+
+    [Fact]
+    public async Task Repeated_connect_disconnect_churn_reclaims_every_session()
+    {
+        // Regression: each churned session leaves a half-dead peer behind (socket, poll thread, journal), so the
+        // active count never returns to zero. Every iteration must roundtrip for real — a session that is only
+        // half connected answers nothing — and the count must be back at 0 after the churn.
+        const int iterations = 100;
+        int port = NextPort();
+        await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+
+        for (int i = 0; i < iterations; i++)
+        {
+            E2EClientHub client = await Within(E2EClientHub.ConnectAsync("127.0.0.1", port, Key));
+            try
+            {
+                Assert.Equal(i + i, await Within(client.AddAsync(i, i)));
+            }
+            finally
+            {
+                client.Dispose();
+            }
+        }
+
+        await WaitUntilAsync(() => handle.ActiveConnectionCount == 0, 20000);
+    }
+
+    [Fact]
+    public async Task Disposing_listener_during_inflight_call_leaks_no_unobserved_exception_and_port_is_reusable()
+    {
+        // Regression: disposing the listener while a request is being served abandons the dispatch task and the
+        // pending caller — the failure then surfaces as an unobserved task exception (or a dead poll thread) — and
+        // the listening port is not released. Nothing may escape, and the same port must serve a fresh session.
+        int port = NextPort();
+        int slowDelayMs = 1000 + port % 200; // long enough that the teardown lands mid-serve; no other test uses Slow here
+        int unobserved = 0;
+
+        void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs args)
+            => Interlocked.Increment(ref unobserved);
+
+        // The counter is process-wide, so drain whatever an earlier test left behind before this test starts
+        // counting — otherwise its abandoned task would be charged to this one. The E2E assembly also runs its
+        // collections sequentially (xunit.runner.json) so no other test can throw into this window.
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+        try
+        {
+            await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+            E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
+            try
+            {
+                Task<int> inFlight = client.SlowAsync(slowDelayMs);
+                await WaitUntilAsync(() => E2EServerHub.SlowStarted.Contains(slowDelayMs)); // serving, not merely sent
+
+                handle.Dispose(); // torn down mid-serve (idempotent: the using above disposes it again on scope exit)
+                await Within(handle.ListenTask!, 5000);
+
+                Exception? ended = await Record.ExceptionAsync(() => Within(inFlight, 15000));
+                Assert.NotNull(ended); // the pending call ends instead of hanging when its peer disappears
+                Assert.False(ended is TimeoutException, $"the pending call did not end on the disconnect: {ended}");
+
+                // The abandoned server-side dispatch runs to completion and answers into a dead session — the
+                // exact path whose escaped exception would surface as unobserved (dispatch firewall regression).
+                // SlowFinished is enqueued by the implementation, i.e. BEFORE the response send, so it proves the
+                // handler ran but not that the send path finished: give the send a bounded window and recheck.
+                await WaitUntilAsync(() => E2EServerHub.SlowFinished.Contains(slowDelayMs));
+                await WaitUntilAsync(() => Volatile.Read(ref unobserved) == 0);
+            }
+            finally
+            {
+                client.Dispose();
+            }
+
+            // The port is free again: a fresh listener and client on the same port still serve RPC.
+            await using (RpcListenHandle revived = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask))
+            {
+                using var fresh = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
+                Assert.Equal(5, await Within(fresh.AddAsync(2, 3)));
+            }
+
+            // Force finalization of every abandoned task: a leaked exception is counted right here.
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Assert.Equal(0, Volatile.Read(ref unobserved));
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException;
+        }
+    }
+
+    [Fact]
+    public async Task Reconnecting_with_a_fresh_client_and_hub_on_the_same_port_serves_rpc()
+    {
+        // Regression: a released session is not reclaimed, so a fresh connect on the same port either fails
+        // (stale peer state on the listener) or pushes the active count to 2. The reconnect must serve RPC and
+        // leave exactly one active connection.
+        int port = NextPort();
+        await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+
+        using (var first = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key))
+        {
+            Assert.Equal(5, await Within(first.AddAsync(2, 3)));
+            await WaitUntilAsync(() => handle.ActiveConnectionCount == 1);
+        }
+
+        await WaitUntilAsync(() => handle.ActiveConnectionCount == 0); // the released session is reclaimed first
+
+        using var second = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key); // new connector, new hub
+        Assert.Equal(7, await Within(second.AddAsync(3, 4)));
+        await WaitUntilAsync(() => handle.ActiveConnectionCount == 1); // exactly one — not the old session plus the new one
+    }
+
+    /// <summary>
+    /// One listener with <paramref name="peerCount"/> concurrently connected clients — the multi-peer counterpart of
+    /// <see cref="PairAsync"/>. Clients are connected one at a time (each must be live before the next) and then act together.
+    /// </summary>
+    static async Task<(E2EClientHub[] Clients, RpcListenHandle Handle)> PeerGroupAsync(int peerCount)
+    {
+        int port = NextPort();
+        RpcListenHandle handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+        var clients = new List<E2EClientHub>(peerCount);
+        try
+        {
+            for (int i = 0; i < peerCount; i++)
+            {
+                clients.Add(await Within(E2EClientHub.ConnectAsync("127.0.0.1", port, Key)));
+            }
+        }
+        catch
+        {
+            // A half-connected group must not leak a listener or client sockets into the rest of the suite.
+            foreach (E2EClientHub client in clients)
+            {
+                client.Dispose();
+            }
+
+            handle.Dispose();
+            throw;
+        }
+
+        return (clients.ToArray(), handle);
+    }
+
+    // The peer index is folded into the operands, so a crossed response can never match the expectation.
+    static async Task<int[]> AddRepeatedlyAsync(E2EClientHub client, int peerIndex, int calls)
+    {
+        var results = new int[calls];
+        for (int i = 0; i < calls; i++)
+        {
+            results[i] = await client.AddAsync(peerIndex * 1000 + i, i);
+        }
+
+        return results;
+    }
+
+    static int[] ExpectedAdds(int peerIndex, int calls)
+        => Enumerable.Range(0, calls).Select(i => peerIndex * 1000 + i + i).ToArray();
+
     static async Task<(E2EServerHub Server, E2EClientHub Client, RpcListenHandle Handle)> PairAsync()
     {
         int port = NextPort();

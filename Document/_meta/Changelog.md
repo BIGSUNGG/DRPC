@@ -8,6 +8,18 @@ updated: 2026-11-10
 
 # Changelog
 
+## 2026-11-10 — E2E 실사용 시나리오 공백 4건 보강 (테스트만 추가 — 제품 코드 무변경)
+
+- **결함** — `Test/DRPC.E2E.Tests/RudpLoopbackTests.cs` 의 E2E 테스트가 전부 **단일 peer·순차** 실행이라, 상용 서버에서 흔한 (a) 다중 peer 동시 호출, (b) 접속/해제 churn, (c) 수신 in-flight 중 `RpcListenHandle.Dispose()`, (d) 같은 포트 재접속 시나리오가 검증되지 않았다. 기존 테스트는 삭제·약화하지 않고 4건을 **추가**했다.
+- **① 다중 peer 동시 호출** — `Concurrent_peers_on_one_listener_each_get_only_their_own_results`: 리스너 1개에 클라이언트 3개를 동시에 접속시켜 각 10회 `AddAsync` 를 동시 실행. peer 인덱스를 피연산자에 접어 넣어(`peerIndex * 1000 + i`, `i`) **응답 교차 시 반드시 실패**하게 했고, `ActiveConnectionCount` 가 3에 도달하는지와 해제 후 0 복귀까지 단언. 3-peer 전용 로컬 헬퍼 `PeerGroupAsync`(연결 실패 시 부분 성공분·리스너를 정리) 추가.
+- **② connect/disconnect churn** — `Repeated_connect_disconnect_churn_reclaims_every_session`: 같은 서버에 순차 접속·해제 **100회**(반복마다 `AddAsync` 1회로 실왕복 확인 → "연결됐지만 죽은 세션" 미검출), 종료 후 `WaitUntilAsync` 폴링으로 `ActiveConnectionCount == 0` 복귀 단언. 고정 sleep 없음.
+- **③ 수신 in-flight 중 Dispose** — `Disposing_listener_during_inflight_call_leaks_no_unobserved_exception_and_port_is_reusable`: `Slow` (methodId 6, 이미 존재) 호출이 서버에서 **실행 중**임을 확인한 뒤 `RpcListenHandle.Dispose()` → `ListenTask` 완료, 대기 호출이 hang 하지 않고 종료되며, 같은 포트에 새 리스너·클라이언트를 띄워 정상 RPC 확인. `TaskScheduler.UnobservedTaskException` 핸들러로 누출 예외를 세고 `GC.Collect`×2 + `WaitForPendingFinalizers` 후 0건 단언(`try/finally` 로 핸들러 해제).
+- **④ 재접속** — `Reconnecting_with_a_fresh_client_and_hub_on_the_same_port_serves_rpc`: 클라 Dispose 후 같은 포트에 새 커넥터·새 허브로 재접속해 RPC 정상 + `ActiveConnectionCount` 가 (이전 세션 회수 후) 정확히 1.
+- **계약 확장 없음** — 지연 메서드는 이미 계약에 있었다(`IServerProcedures.Slow(int)`, methodId 6). 따라서 methodId 18 추가는 하지 않았고 공개 API·와이어는 불변. 테스트 픽스처 `E2EServerHub` 에 관측용 `SlowStarted`/`SlowFinished` 큐(정적)만 추가해 "실행 시작/응답 직전"을 고정 sleep 없이 결정적으로 기다린다.
+- **제품 코드 무변경** — `Source/` 수정 없음(테스트 파일 2개만 변경). `Document/01-Overview/Feature-Spec.md` 는 테스트 수치를 쓰지 않기 위해 손대지 않았다.
+- **flaky 방지** — E2E 어셈블리에 `xunit.runner.json`(`parallelizeTestCollections: false`)을 추가해 컬렉션을 직렬화했다(프로세스 전역 unobserved-exception 카운터·실제 UDP 포트를 쓰므로 병렬 실행이 다른 테스트의 실패를 이 테스트에 전가할 수 있었다). 예외 카운터 테스트는 등록 전에 `GC.Collect`+`WaitForPendingFinalizers`로 이전 테스트의 잔여 미관측 예외를 드레인하고, `SlowFinished`(구현 반환 시점 = 응답 전송 이전) 이후 짧은 재확인 폴링을 한 번 더 둔다.
+- **문서** — `Document/06-Troubleshooting/Known-Issues.md` 의 '회귀 방지를 위해 남아 있는 테스트' 표에 다중 peer·churn 감지 매핑 2행을 추가했다.
+
 ## 2026-11-10 — 문서 드리프트 정정 (코드 동작 변경 없음 — 문서·주석만)
 
 - **공개 API 레퍼런스 보강(`Document/03-Reference/Public-API.md`)** — `RpcEndpointOptions.DisconnectTimeoutMs`(양수 적용·0 = 전송 기본 5000 ms·음수 거부, 전송 `RudpTransportOptions.DisconnectTimeout` 로 전달)와 `HubSessionFactory.CreateTransportOptions(..., int disconnectTimeoutMs = 0)`(마지막 선택 인자 — 기존 호출처 호환)를 표에 추가.

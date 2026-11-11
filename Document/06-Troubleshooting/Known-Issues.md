@@ -106,6 +106,8 @@ dotnet build DRPC.slnx -c Release
 | sync 스텁 부활(회귀) | 생성기 `Outgoing_generates_async_only_stub`(`[global::System.Obsolete` 금지) + E2E `GeneratedShapeTests.Every_contract_method_has_an_async_stub_and_no_sync_stub`(실제 어셈블리 리플렉션) |
 | 접속/리스닝 팩토리 서명 후퇴 | E2E `GeneratedShapeTests.Connection_factories_are_generated_with_connectionkey_overloads` |
 | 구현 후킹이 반대 편에 생성됨 | E2E `GeneratedShapeTests.Incoming_contract_methods_get_implementation_hooks_on_the_owning_side` |
+| 다중 peer 간 응답 교차(세션 상태 공유·단일 peer 가정) | E2E `Concurrent_peers_on_one_listener_each_get_only_their_own_results` |
+| 접속/해제 churn 후 세션 미회수(`ActiveConnectionCount` 0 미복귀) | E2E `Repeated_connect_disconnect_churn_reclaims_every_session` |
 
 ## 게시(NuGet)에서 알려진 것
 

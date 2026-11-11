@@ -161,6 +161,12 @@ public partial class E2EServerHub : ServerHub<IServerProcedures, IClientProcedur
     public static readonly System.Collections.Concurrent.ConcurrentQueue<string> ReceivedNotes = new();
     public static readonly System.Collections.Concurrent.ConcurrentQueue<string> ReceivedGeneric = new();
 
+    /// <summary>Delay values whose <see cref="Slow_Implementation"/> has started and (separately) returned. Lets a test
+    /// pin "the request is being served" / "the abandoned dispatch reached its response" deterministically instead of
+    /// sleeping for it.</summary>
+    public static readonly System.Collections.Concurrent.ConcurrentQueue<int> SlowStarted = new();
+    public static readonly System.Collections.Concurrent.ConcurrentQueue<int> SlowFinished = new();
+
     private partial Task<int> Add_Implementation(int value1, int value2) => Task.FromResult(value1 + value2);
 
     private partial Task<string> Echo_Implementation(string text) => Task.FromResult("echo:" + text);
@@ -184,7 +190,9 @@ public partial class E2EServerHub : ServerHub<IServerProcedures, IClientProcedur
 
     private partial async Task<int> Slow_Implementation(int delayMs)
     {
+        SlowStarted.Enqueue(delayMs);
         await Task.Delay(delayMs).ConfigureAwait(false);
+        SlowFinished.Enqueue(delayMs);
         return delayMs;
     }
 
