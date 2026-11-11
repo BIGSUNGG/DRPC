@@ -1056,7 +1056,10 @@ public class HubBaseTests
 
     static T First<T>(FakeSession session) => (T)session.Sent.OfType<T>().First();
 
-    static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 2000)
+    // 15 s, matching the other suites: the condition is a fire-and-forget dispatch completing, so under a loaded
+    // machine (solution-wide test runs execute three test assemblies at once) a 2 s deadline failed without any
+    // product defect. The assertions themselves are unchanged — only the deadline moved.
+    static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 15000)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while (DateTime.UtcNow < deadline)
