@@ -88,7 +88,7 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*HubBenchmarks
 
 ## 변경 이력
 
-- 2026-11-11 **기준선 재측정 완료**(v2.9.1 역사 표 → `394f63c` 실측 기준선). 남아 있던 "기준선 ns 재측정은 별도 작업" 두 건을 이 커밋이 해소한다. 벤치 2종 추가 — `TimeoutScanBenchmarks`(1 Hz 스캔 본문과 허브당 타이머 wakeup 분리)와 `FirewallWrapperBenchmarks`(동기 완료 vs await 구현의 요청당 할당). 결과: 스캔 1k 3.44 µs·5k 19.7 µs·할당 0 B, wakeup 20.31 µs/허브/초(1k), 방화벽 래퍼는 두 구현 모두 104 B → **전역 스캐너 전환 보류**, **래퍼 병합 불필요**.
+- 2026-11-11 **기준선 재측정 완료**(v2.9.1 역사 표 → `394f63c` 실측 기준선). 남아 있던 "기준선 ns 재측정은 별도 작업" 두 건을 이 커밋이 해소한다. 벤치 2종 추가 — `TimeoutScanBenchmarks`(1 Hz 스캔 본문과 허브당 타이머 wakeup 분리)와 `FirewallWrapperBenchmarks`(동기 완료 vs await 구현의 요청당 할당). 결과: 스캔 1k 3.536 µs·5k 17.827 µs·할당 0 B, wakeup 20.31 µs/허브/초(1k), 방화벽 래퍼는 두 구현 모두 104 B → **전역 스캐너 전환 보류**, **래퍼 병합 불필요**.
 
 - 2026-11-10 `IncomingDispatch` 벤치의 하네스 할당을 측정 구간 밖으로 이동(TCS·라우팅 델리게이트·수신 메시지를 `[GlobalSetup]` 필드로, 전용 세션·허브 사용 — 수신 벤치가 재는 것은 디스패치 경로뿐) + 할당 게이트에 수신 디스패치·`MaxPendingCalls` 상한 판정 2경로 추가(상한은 2026-11-10 실측 104 B·424 B + 50% 여유).
 - 2026-11-10 할당 예산 CI 게이트 신설(one-way·왕복·취소 토큰 3경로, `AllocationBudgetTests`) + 벤치 확장(생성 스텁 payload 3종·취소 토큰). 기준선 재측정은 별도 작업.
