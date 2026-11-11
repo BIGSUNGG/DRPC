@@ -32,20 +32,24 @@ public class AllocationBudgetTests
     const long PendingCappedRoundtripBudgetBytes = 528;
 
     // Suspending receive path, isolated: the implementation awaits Task.Yield so the dispatch really suspends, and the
-    // request is one-way (CallId 0) so no response is built or sent.
+    // request is one-way (CallId 0) so no response is built or sent. What is left in the window is the suspension itself —
+    // the boxed dispatch state machine, the yield continuation and its bookkeeping.
     //
-    // This path has two allocation modes and they are NOT the code shape. Same binary, repeated runs on 2026-11-11
-    // (raw samples in artifacts/production-audit/suspending-dispatch-{after,before}.log): merged tree 675-725 B or
-    // 801-827 B; pre-merge tree 808-837 B (one outlier at 716). The ~110 B step tracks thread-pool work-item reuse for
-    // the Yield continuation, which is timing-dependent, so the two trees cannot be told apart here at all. An earlier
-    // version of this budget (780 B) sat inside that overlap and would have failed the shipped code five runs out of six.
+    // Measured basis (2026-11-11, retained logs artifacts/production-audit/suspending-dispatch-{before,after}.log, six
+    // runs each, every run's loaded DLL symbol-checked): 667-720 B/call with the firewall and dispatch in one async
+    // method, 811-829 B with the pre-merge two-method shape. That ~110 B is what this gate keeps out — one state machine
+    // box (64 B by static size) plus the continuation record its await registered on the core's task. The budget sits
+    // between the two shapes: 60 B above the worst merged run (720 B), 31 B below the cheapest two-method run (811 B).
+    // BenchmarkDotNet reports the same delta on a two-way request as 438 -> 319 B; Document/03-Reference/Performance.md
+    // carries both figures.
     //
-    // Consequence: this gate is a gross-regression ceiling for the suspending receive path, not evidence for the
-    // firewall/dispatch merge. The merge is measured by FirewallWrapperBenchmarks (438 -> 319 B over five runs) and by
-    // the static size of the removed state machine (192 -> 128 B box, Document/03-Reference/Performance.md).
-    // What this still catches: a doubled dispatch, an extra payload copy or a per-request options allocation (300 B and
-    // up) appearing on the suspension path.
-    const long SuspendingDispatchBudgetBytes = 950;
+    // Re-measuring this needs a FULL build of the test project: `dotnet build Source/DRPC.Shared` refreshes that project's
+    // bin only, so a following `--no-build` run measures the previous tree from the test output directory's own copy of
+    // the DLL. That mistake produced a false "ranges overlap" reading mid-investigation.
+    //
+    // What this catches: un-merging the firewall back into its own async method (the shape measured at 811 B and up), and
+    // a per-request box or continuation regression of similar size.
+    const long SuspendingDispatchBudgetBytes = 780;
 
     const int WarmupCalls = 100;
     const int MeasuredCalls = 100;
@@ -233,9 +237,10 @@ public class AllocationBudgetTests
     /// dispatch suspends; the request is <em>one-way</em> (<c>CallId 0</c>), so no response message is built or sent and
     /// nothing off this thread can land in the measurement.
     /// <para>
-    /// Both states of the dispatch are documented in the budget comment above: one async method since the firewall and
-    /// the core were merged, and the two-method shape before it. Their measured ranges overlap, so this assertion is a
-    /// ceiling against gross regressions — the merge's own saving is measured by the benchmark and by static size.
+    /// The budget comment above carries the numbers and the measurement protocol. In short: one async method measures
+    /// 667-720 B, the pre-merge two-method shape 811-829 B, and the 780 B budget sits between them, so re-extracting the
+    /// firewall into its own method fails this test. The size of the state machine itself is additionally pinned by the
+    /// benchmark and by static size in Document/03-Reference/Performance.md.
     /// </para>
     /// </summary>
     [Fact]
