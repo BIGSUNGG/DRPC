@@ -39,8 +39,9 @@ variation 이 설치되어 있지 않다(`…/WindowsStandaloneSupport/Variation
 ## 증거 (2026-11-11 실행)
 
 산출물은 `artifacts/production-audit/il2cpp-contract/` 에 있다(`artifacts/` 는 `.gitignore` 대상).
-검증 대상 코드가 낡지 않았는지도 확인했다 — `Source/DRPC.Shared/Interface/IHubBase.cs` 는 `7f5d2d9`(2026-09-22) 이후
-변경이 없으므로 이 실측은 **현재 코드의 DIM** 에 대한 결과다.
+검증 대상 코드가 낡지 않았는지도 확인했다 — 마지막 `Source/` 변경은 `e680f90`(2026-11-11 17:37)이고 프로브 바이너리는
+같은 날 20:10 에 빌드됐으므로, 이 실측은 **현재 제품 코드**에 대한 결과다. DIM 을 정의하는
+`Source/DRPC.Shared/Interface/IHubBase.cs` 는 `7f5d2d9`(2026-09-22) 이후 변경이 없다.
 
 ```text
 build.log:1670   Build Finished, Result: Success.
