@@ -32,15 +32,35 @@ public abstract class HubBase : IHubBase, IDisposable
 {
     readonly ISession _session;
 
-    Dictionary<int, Func<byte[], Task<byte[]>>> _methodCallActions = new();
+    /// <summary>One immutable pair of inbound tables — both are replaced together, so a reader that takes the holder
+    /// once always sees a matching action/mode pair (two separate reference writes could mix a new table with the
+    /// previous one under a weak memory model).</summary>
+    sealed class MethodTable
+    {
+        public static readonly MethodTable Empty = new(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>(),
+            new Dictionary<int, RpcDeliveryMode>());
 
-    Dictionary<int, RpcDeliveryMode> _methodDeliveryModes = new();
+        public MethodTable(Dictionary<int, Func<byte[], Task<byte[]>>> actions, Dictionary<int, RpcDeliveryMode> modes)
+        {
+            Actions = actions;
+            Modes = modes;
+        }
+
+        public Dictionary<int, Func<byte[], Task<byte[]>>> Actions { get; }
+        public Dictionary<int, RpcDeliveryMode> Modes { get; }
+    }
+
+    MethodTable _methodTable = MethodTable.Empty;
 
     /// <summary>MethodId → handler delegate (payload bytes → response payload bytes).</summary>
-    protected Dictionary<int, Func<byte[], Task<byte[]>>> MethodCallActions => Volatile.Read(ref _methodCallActions);
+    protected Dictionary<int, Func<byte[], Task<byte[]>>> MethodCallActions => Volatile.Read(ref _methodTable).Actions;
 
     /// <summary>Incoming MethodId → delivery mode used when sending the response or error (matched to the request's mode).</summary>
-    protected Dictionary<int, RpcDeliveryMode> MethodDeliveryModes => Volatile.Read(ref _methodDeliveryModes);
+    protected Dictionary<int, RpcDeliveryMode> MethodDeliveryModes => Volatile.Read(ref _methodTable).Modes;
+
+    /// <summary>Snapshot of the pair, for a reader that must use one consistent action/mode set.</summary>
+    MethodTable InboundMethodTable => Volatile.Read(ref _methodTable);
 
     /// <summary>Next CallId. 0 is reserved for one-way and is never allocated.</summary>
     int _nextCallId;
@@ -208,9 +228,9 @@ public abstract class HubBase : IHubBase, IDisposable
     /// <summary>Publishes the generated inbound method table in one step. The generated <c>RegisterRpcHandlers</c> method calls
     /// this with fully built dictionaries, so a receive thread never observes a partially filled table.</summary>
     /// <remarks>Replaces (does not merge with) whatever the tables held before — direct <c>Add</c>/indexer registration is only
-    /// for hand-built hubs and the test doubles. Both references are published with <c>Volatile.Write</c> so a weak memory model
-    /// (ARM64, Unity IL2CPP) cannot observe a new table reference next to stale contents or the other field's previous value;
-    /// the matching getters read with <c>Volatile.Read</c>.</remarks>
+    /// for hand-built hubs and the test doubles. The two dictionaries are published as ONE holder reference
+    /// (<c>Volatile.Write</c>), so under a weak memory model (ARM64, Unity IL2CPP) a reader can never pair the new action
+    /// table with the previous mode table; the receive path takes the holder once per request for the same reason.</remarks>
     protected void SetMethodTable(
         Dictionary<int, Func<byte[], Task<byte[]>>> methodCallActions,
         Dictionary<int, RpcDeliveryMode> methodDeliveryModes)
@@ -225,10 +245,8 @@ public abstract class HubBase : IHubBase, IDisposable
             throw new ArgumentNullException(nameof(methodDeliveryModes));
         }
 
-        // Actions first: an unregistered MethodId resolves its mode to ReliableOrdered, so a handler that
-        // becomes visible before its mode entry still dispatches with the safe default.
-        Volatile.Write(ref _methodCallActions, methodCallActions);
-        Volatile.Write(ref _methodDeliveryModes, methodDeliveryModes);
+        // One reference write publishes both tables together; a reader therefore sees the new pair or the old pair.
+        Volatile.Write(ref _methodTable, new MethodTable(methodCallActions, methodDeliveryModes));
     }
 
     /// <summary>Sends a one-way request. CallId is fixed at 0 (no wait-table entry).</summary>
@@ -548,7 +566,9 @@ public abstract class HubBase : IHubBase, IDisposable
                 return;
             }
 
-            if (!MethodCallActions.TryGetValue(message.MethodId, out Func<byte[], Task<byte[]>>? action) || action is null)
+            // One holder snapshot per request: the action and the response mode always come from the same publication.
+            MethodTable table = InboundMethodTable;
+            if (!table.Actions.TryGetValue(message.MethodId, out Func<byte[], Task<byte[]>>? action) || action is null)
             {
                 if (!oneWay)
                 {
@@ -559,7 +579,7 @@ public abstract class HubBase : IHubBase, IDisposable
                 return;
             }
 
-            RpcDeliveryMode mode = ResolveMode(message.MethodId);
+            RpcDeliveryMode mode = ResolveMode(table, message.MethodId);
             byte[] result = await action(message.ParameterData).ConfigureAwait(false);
 
             if (!oneWay)
@@ -625,7 +645,10 @@ public abstract class HubBase : IHubBase, IDisposable
 
     /// <summary>The delivery mode registered for the request's MethodId. ReliableOrdered when unregistered.</summary>
     RpcDeliveryMode ResolveMode(int methodId)
-        => MethodDeliveryModes.TryGetValue(methodId, out var mode) ? mode : RpcDeliveryMode.ReliableOrdered;
+        => ResolveMode(InboundMethodTable, methodId);
+
+    static RpcDeliveryMode ResolveMode(MethodTable table, int methodId)
+        => table.Modes.TryGetValue(methodId, out var mode) ? mode : RpcDeliveryMode.ReliableOrdered;
 
     /// <summary>
     /// Hook for authorizing incoming RPC calls. The default allows everything (true).

@@ -24,10 +24,10 @@ public class AllocationBudgetTests
     // and its bookkeeping (measured at 64 B over the plain roundtrip on 2026-11-10).
     const long CancellableRoundtripBudgetBytes = 736;
 
-    // Provisional ceilings — the parent measures and confirms (부모 실측 후 확정). Neither path was gated before, so the
-    // numbers start from the expected per-call shape instead of a measurement: the receive path builds one response
-    // message plus the implementation's Task<byte[]>, and the pending-cap branch adds no allocation to the plain
-    // roundtrip (an Interlocked read and a comparison).
+    // Both were measured on 2026-11-10 (net10.0, loopback fake session) and then given the same 50% headroom as the
+    // send paths: the receive path measured 104 B (one response message plus the implementation's Task<byte[]>), and
+    // the pending-cap roundtrip measured 424 B — identical to the plain roundtrip, because the cap check is an
+    // Interlocked read and a comparison. Each test prints its own measurement, so the budgets can be re-derived.
     const long IncomingDispatchBudgetBytes = 160;
 
     const long PendingCappedRoundtripBudgetBytes = 640;

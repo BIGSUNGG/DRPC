@@ -64,5 +64,5 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*" --job short
 
 - 2026-11-10 `IncomingDispatch` 벤치의 하네스 할당을 측정 구간 밖으로 이동(TCS·라우팅 델리게이트·수신 메시지를 `[GlobalSetup]` 필드로, 전용 세션·허브 사용 — 수신 벤치가 재는 것은 디스패치 경로뿐) + 할당 게이트에 수신 디스패치·`MaxPendingCalls` 상한 판정 2경로 추가(상한은 2026-11-10 실측 104 B·424 B + 50% 여유).
 - 2026-11-10 할당 예산 CI 게이트 신설(one-way·왕복·취소 토큰 3경로, `AllocationBudgetTests`) + 벤치 확장(생성 스텁 payload 3종·취소 토큰). 기준선 재측정은 별도 작업.
-- 2026-11-10 발신 상한 판정 O(n) → 근사 카운터(`Interlocked`, 측정 예정).
+- 2026-11-10 발신 상한 판정 O(n)(ConcurrentDictionary 전체 순회) → 근사 카운터(`Interlocked`) — 왕복 할당은 동일하게 실측 424 B(상한 판정 분기 포함), 기준선 ns 재측정은 별도 작업.
 - 2026-09-09 최초 기준선 확정(v2.9.1, 10차 핫패스 최적화 직후).
