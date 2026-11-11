@@ -101,8 +101,25 @@ public sealed class RpcIncrementalGenerator : IIncrementalGenerator
 
             if (source != null)
             {
-                spc.AddSource($"{hubSymbol.Name}.g.cs", SourceText.From(source, Encoding.UTF8));
+                spc.AddSource(HintName(hubSymbol), SourceText.From(source, Encoding.UTF8));
             }
         });
+    }
+
+    /// <summary>
+    /// Deterministic, unique hint name for a top-level hub: namespace + simple name (+ arity when the hub is generic).
+    /// A bare simple name collides when one assembly holds two hubs of the same name (e.g. <c>Client.GameHub</c> and
+    /// <c>Server.GameHub</c>) and the collision surfaces only as CS8785. The global namespace is spelled
+    /// <c>global</c> so it stays distinct from a user namespace of the same name. Nested hubs never reach here —
+    /// the generator rejects them with DRPCGEN014 because a namespace-scope partial cannot extend a nested type.
+    /// </summary>
+    static string HintName(INamedTypeSymbol hubSymbol)
+    {
+        string ns = hubSymbol.ContainingNamespace is { IsGlobalNamespace: false } containing
+            ? containing.ToDisplayString()
+            : "global";
+        string arity = hubSymbol.Arity == 0 ? string.Empty : $".arity{hubSymbol.Arity}";
+
+        return $"{ns}.{hubSymbol.Name}{arity}.g.cs";
     }
 }

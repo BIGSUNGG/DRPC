@@ -22,6 +22,11 @@ internal sealed class MethodMetadata
     public int MethodId { get; }
     /// <summary>Whether the id came from an explicit [RemoteProcedure] argument (vs. the name-hash fallback).</summary>
     public bool HasExplicitMethodId { get; }
+    /// <summary>
+    /// The explicitly supplied methodId when it is out of range (below -1); null when the id is usable. Reported as
+    /// DRPCGEN013 by contract validation — the value is never used to generate code.
+    /// </summary>
+    public int? InvalidMethodId { get; }
     /// <summary>Whether the call is one-way (fire-and-forget, no response wait).</summary>
     public bool OneWay { get; }
 
@@ -81,7 +86,7 @@ internal sealed class MethodMetadata
 
         AttributeData? attribute = methodSymbol.FindAttribute(references.RemoteProcedureAttributeType);
         ModeExpression = BuildModeExpression(attribute, references);
-        (MethodId, HasExplicitMethodId) = ResolveMethodId(attribute, methodSymbol);
+        (MethodId, HasExplicitMethodId, InvalidMethodId) = ResolveMethodId(attribute, methodSymbol);
         OneWay = ResolveNamedFlag(attribute, nameof(OneWay));
         TimeoutMs = ResolveNamedInt(attribute, nameof(TimeoutMs), -1);
         Validation = ResolveNamedFlag(attribute, nameof(Validation));
@@ -114,25 +119,51 @@ internal sealed class MethodMetadata
         }
     }
 
-    static (int methodId, bool explicitId) ResolveMethodId(AttributeData? attribute, IMethodSymbol method)
+    /// <summary>
+    /// Resolves the wire method id, whether it came from an explicit argument, and the rejected value when the user
+    /// supplied a negative id other than -1 (DRPCGEN013).
+    /// </summary>
+    /// <remarks>
+    /// The [RemoteProcedure] constructor declares <c>int methodId = -1</c>, where -1 means "assign the name hash".
+    /// Roslyn reports that default in <see cref="AttributeData.ConstructorArguments"/> whether or not the argument was
+    /// written, so "omitted" and an explicit -1 are indistinguishable — and identical in meaning, which is why the
+    /// hash path covers both. Any value below -1 can only come from an argument the user wrote.
+    /// </remarks>
+    static (int methodId, bool explicitId, int? invalidId) ResolveMethodId(AttributeData? attribute, IMethodSymbol method)
     {
         if (attribute != null)
         {
-            if (attribute.ConstructorArguments.Length >= 2 && attribute.ConstructorArguments[1].Value is int ctorId && ctorId >= 0)
+            if (attribute.ConstructorArguments.Length >= 2 && attribute.ConstructorArguments[1].Value is int ctorId)
             {
-                return (ctorId, true);
+                if (ctorId >= 0)
+                {
+                    return (ctorId, true, null);
+                }
+
+                if (ctorId != -1)
+                {
+                    return (0, false, ctorId);
+                }
             }
 
             foreach (var named in attribute.NamedArguments)
             {
-                if (named.Key == "MethodId" && named.Value.Value is int namedId && namedId >= 0)
+                if (named.Key == "MethodId" && named.Value.Value is int namedId)
                 {
-                    return (namedId, true);
+                    if (namedId >= 0)
+                    {
+                        return (namedId, true, null);
+                    }
+
+                    if (namedId != -1)
+                    {
+                        return (0, false, namedId);
+                    }
                 }
             }
         }
 
-        return (StableHash(BuildWireIdentity(method)), false);
+        return (StableHash(BuildWireIdentity(method)), false, null);
     }
 
     static bool ResolveNamedFlag(AttributeData? attribute, string key)

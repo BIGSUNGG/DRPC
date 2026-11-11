@@ -5,7 +5,7 @@ using Xunit;
 namespace DRPC.CodeGenerator.Tests;
 
 /// <summary>
-/// Generator diagnostics (DRPCGEN001–012, excluding 004) and the shape of the generated output.
+/// Generator diagnostics (DRPCGEN001–014, excluding 004) and the shape of the generated output.
 /// Behavior pinned against the legacy version: Outgoing generates only <c>{Method}Async</c> (no sync [Obsolete] stubs).
 /// </summary>
 public class RpcHubGeneratorTests
@@ -930,4 +930,254 @@ public class RpcHubGeneratorTests
         // No follow-on compile errors (no CS0759 wall) — DRPCGEN003 is the only error.
         Assert.Empty(result.CompileErrors());
     }
+
+    // ── Non-DRPC candidates, multi-hub assemblies, inherited contracts ─────────
+
+    [Fact]
+    public void Non_drpc_class_with_hub_like_base_reports_no_diagnostic()
+    {
+        // The candidate filter is syntactic ("the base list mentions Hub"), so a class deriving from its own Hub base
+        // or implementing an IHubEvents interface reaches the generator. Neither is a DRPC hub: no diagnostic at all
+        // (an unrelated build must not fail with DRPCGEN001), and no source is emitted.
+        var result = GeneratorHarness.Run("""
+            using DRPC;
+
+            public class Hub { }
+
+            public class ChatHub : Hub
+            {
+            }
+
+            public interface IHubEvents { }
+
+            public class LobbyClient : IHubEvents
+            {
+            }
+            """);
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(result.HintNames);
+    }
+
+    [Fact]
+    public void Same_hub_name_in_two_namespaces_yields_two_sources_with_distinct_hint_names()
+    {
+        // Hint names used to be the simple name only: the second AddSource threw and the user saw CS8785 instead of code.
+        var result = GeneratorHarness.Run("""
+            using DRPC;
+            using DRPC.Client.Network;
+            using DRPC.Shared.Interface;
+
+            namespace Client
+            {
+                public interface IServerProcedures : IServerProcedureDeclarations
+                {
+                    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Ping();
+                }
+
+                public interface IClientProcedures : IClientProcedureDeclarations { }
+
+                public partial class GameHub : ClientHub<IServerProcedures, IClientProcedures> { }
+            }
+
+            namespace Server
+            {
+                public interface IServerProcedures : IServerProcedureDeclarations
+                {
+                    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Ping();
+                }
+
+                public interface IClientProcedures : IClientProcedureDeclarations { }
+
+                public partial class GameHub : ClientHub<IServerProcedures, IClientProcedures> { }
+            }
+            """);
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Equal(2, result.HintNames.Length);
+        Assert.Equal(2, result.HintNames.Distinct().Count());
+        Assert.Contains("Client.GameHub.g.cs", result.HintNames);
+        Assert.Contains("Server.GameHub.g.cs", result.HintNames);
+    }
+
+    [Fact]
+    public void Inherited_contract_methods_are_generated_once()
+    {
+        // A contract that inherits another contract used to drop the inherited [RemoteProcedure] methods silently and
+        // emit an empty hub (the implementation was then blocked with CS0759). The whole interface closure counts.
+        // The same signature is also visible through two paths (IBase and IRight) — it must be registered once.
+        var result = GeneratorHarness.Run("""
+            using DRPC;
+            using DRPC.Server.Network;
+            using DRPC.Shared.Interface;
+            using System.Threading.Tasks;
+
+            public interface IBaseServerProcedures : IServerProcedureDeclarations
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Inherited();
+            }
+
+            public interface ILeftProcedures : IBaseServerProcedures { }
+
+            public interface IRightProcedures : IBaseServerProcedures
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] new int Inherited();
+            }
+
+            public interface IDerivedProcedures : ILeftProcedures, IRightProcedures
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 2)] int Own();
+            }
+
+            public interface IClientProcedures : IClientProcedureDeclarations { }
+
+            public partial class TestServerHub : ServerHub<IDerivedProcedures, IClientProcedures>
+            {
+                private partial Task<int> Inherited_Implementation() => Task.FromResult(1);
+
+                private partial Task<int> Own_Implementation() => Task.FromResult(2);
+            }
+            """);
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Contains("private partial global::System.Threading.Tasks.Task<global::System.Int32> Inherited_Implementation();", result.GeneratedSource);
+        Assert.Contains("__actions.Add(1, Inherited_Requested);", result.GeneratedSource);
+        Assert.Contains("__actions.Add(2, Own_Requested);", result.GeneratedSource);
+        Assert.Equal(2, CountTokens(result.GeneratedSource, "__actions.Add("));
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void Duplicate_method_id_across_inherited_contracts_still_reports_DRPCGEN005()
+    {
+        // The signature dedupe must not hide the id check: two different methods (different signatures) sharing one
+        // MethodId are still a contract error, even when one of them is inherited.
+        var result = GeneratorHarness.Run("""
+            using DRPC;
+            using DRPC.Client.Network;
+            using DRPC.Shared.Interface;
+
+            public interface IBaseServerProcedures : IServerProcedureDeclarations
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 7)] int Inherited();
+            }
+
+            public interface IDerivedServerProcedures : IBaseServerProcedures
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 7)] int Own();
+            }
+
+            public interface IClientProcedures : IClientProcedureDeclarations { }
+
+            public partial class TestClientHub : ClientHub<IDerivedServerProcedures, IClientProcedures> { }
+            """);
+
+        Diagnostic_AssertIds(result, "DRPCGEN005");
+    }
+
+    [Fact]
+    public void Internal_hub_is_generated_as_internal()
+    {
+        // The generated partial fixed `public`, so an internal hub failed with CS0262 (conflicting accessibility).
+        string source = GeneratorHarness.ClientHub(AddContract)
+            .Replace("public partial class TestClientHub", "internal partial class TestClientHub");
+        var result = GeneratorHarness.Run(source);
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Contains("internal partial class TestClientHub", result.GeneratedSource);
+        Assert.DoesNotContain("public partial class TestClientHub", result.GeneratedSource);
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void DRPCGEN013_when_explicit_method_id_is_negative()
+    {
+        // -2 (and anything else below -1) used to fall back to the name hash silently, so the wire id the user wrote
+        // was never the id in use. Only an explicit argument can be below -1: the constructor default is -1 (auto).
+        var result = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, -2)] int Bad();"));
+
+        Diagnostic_AssertIds(result, "DRPCGEN013");
+        Diagnostic diagnostic = result.WithId("DRPCGEN013").Single();
+        Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+        Assert.Contains("methodId must be -1 (auto) or a non-negative id; got -2.", diagnostic.GetMessage());
+    }
+
+    [Theory]
+    [InlineData("[RemoteProcedure]")]
+    [InlineData("[RemoteProcedure(RpcDeliveryMode.ReliableOrdered)]")]
+    [InlineData("[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, -1)]")]
+    [InlineData("[RemoteProcedure(methodId: -1)]")]
+    [InlineData("[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 0)]")]
+    [InlineData("[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 424242)]")]
+    public void Valid_method_ids_report_no_DRPCGEN013(string attribute)
+    {
+        var result = GeneratorHarness.Run(GeneratorHarness.ClientHub($"{attribute} int Ok();"));
+
+        Assert.False(result.HasDiagnostic("DRPCGEN013"));
+        Assert.DoesNotContain(result.Diagnostics, static d => d.Severity == DiagnosticSeverity.Error);
+    }
+
+    [Fact]
+    public void Nested_hub_is_rejected_with_a_named_diagnostic()
+    {
+        // The generated partial is emitted at namespace scope, so a nested hub could never be completed — the user
+        // used to see CS0534/CS0759 on the implementation instead. DRPCGEN014 names the real cause.
+        var result = GeneratorHarness.Run("""
+            using DRPC;
+            using DRPC.Client.Network;
+            using DRPC.Shared.Interface;
+
+            public interface ITestServerProcedures : IServerProcedureDeclarations
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Ping();
+            }
+
+            public interface ITestClientProcedures : IClientProcedureDeclarations { }
+
+            public static class Outer
+            {
+                public partial class InnerHub : ClientHub<ITestServerProcedures, ITestClientProcedures> { }
+            }
+            """);
+
+        Diagnostic_AssertIds(result, "DRPCGEN014");
+        Diagnostic diagnostic = result.WithId("DRPCGEN014").Single();
+        Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+        Assert.Contains("InnerHub", diagnostic.GetMessage());
+        Assert.Contains("Outer", diagnostic.GetMessage());
+        Assert.Empty(result.HintNames);
+    }
+
+    [Fact]
+    public void Signature_redeclared_with_a_different_method_id_reports_a_conflict()
+    {
+        // The dedupe key is signature + resolved MethodId, so a derived contract that re-declares the same signature
+        // with ANOTHER explicit id survives as a second entry and trips the identity checks. Dropping it silently would
+        // leave the wire id to AllInterfaces enumeration order.
+        var result = GeneratorHarness.Run("""
+            using DRPC;
+            using DRPC.Client.Network;
+            using DRPC.Shared.Interface;
+
+            public interface IBaseProcedures : IServerProcedureDeclarations
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Foo();
+            }
+
+            public interface ITestServerProcedures : IBaseProcedures
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 2)] new int Foo();
+            }
+
+            public interface ITestClientProcedures : IClientProcedureDeclarations { }
+
+            public partial class TestClientHub : ClientHub<ITestServerProcedures, ITestClientProcedures> { }
+            """);
+
+        Assert.Contains(result.Diagnostics, static d => d.Severity == DiagnosticSeverity.Error);
+        Assert.Contains(result.Diagnostics, static d => d.Id is "DRPCGEN003" or "DRPCGEN005");
+    }
+
+    static int CountTokens(string source, string token) => source.Split(token).Length - 1;
 }

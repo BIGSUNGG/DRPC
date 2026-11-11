@@ -70,7 +70,7 @@ internal static partial class RpcHubEmitter
             indent = "    ";
         }
 
-        sb.AppendLine($"{indent}public partial class {model.Symbol.Name}");
+        sb.AppendLine($"{indent}{AccessibilityKeyword(model)} partial class {model.Symbol.Name}");
         sb.AppendLine($"{indent}{{");
 
         string inner = indent + "    ";
@@ -104,11 +104,19 @@ internal static partial class RpcHubEmitter
         return sb.ToString();
     }
 
+    /// <summary>
+    /// Accessibility keyword of the emitted partial declaration. <c>internal</c> is carried over so an internal hub
+    /// compiles (a partial declaration must not widen it — CS0262); every other declared accessibility falls back to
+    /// <c>public</c>, the shape a top-level hub has in the documented usage.
+    /// </summary>
+    static string AccessibilityKeyword(TypeMetadata model)
+        => model.Symbol.DeclaredAccessibility == Microsoft.CodeAnalysis.Accessibility.Internal ? "internal" : "public";
+
     static void EmitPartialClass(StringBuilder sb, TypeMetadata model, string indent)
     {
         string hub = model.Symbol.Name;
 
-        sb.AppendLine($"{indent}public partial class {hub}");
+        sb.AppendLine($"{indent}{AccessibilityKeyword(model)} partial class {hub}");
         sb.AppendLine($"{indent}{{");
 
         string inner = indent + "    ";

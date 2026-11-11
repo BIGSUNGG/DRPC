@@ -61,6 +61,9 @@ internal static class GeneratorHarness
                     : r.Diagnostics)
                 .ToImmutableArray(),
             string.Concat(result.GeneratedTrees.Select(static t => t.ToString())),
+            result.Results
+                .SelectMany(static r => r.GeneratedSources.Select(static s => s.HintName))
+                .ToImmutableArray(),
             updated);
     }
 
@@ -118,7 +121,8 @@ internal static class GeneratorHarness
            }
            """;
 
-    public sealed record GeneratorResult(ImmutableArray<Diagnostic> Diagnostics, string GeneratedSource, Compilation Compilation)
+    public sealed record GeneratorResult(ImmutableArray<Diagnostic> Diagnostics, string GeneratedSource,
+        ImmutableArray<string> HintNames, Compilation Compilation)
     {
         public bool HasDiagnostic(string id) => Diagnostics.Any(d => d.Id == id);
 

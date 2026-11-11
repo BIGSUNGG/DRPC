@@ -73,6 +73,7 @@ public sealed class GenericProcedureAttribute : Attribute
 선언 순서와 무관하게 이름이 같으면 항상 같은 값. 해시 충돌(한 계약 안 중복 MethodId)은 DRPCGEN005 컴파일 에러로 차단 → 충돌 메서드만 명시 methodId 지정.
 **주의**: 첫 positional 인자는 `mode` 다. `[RemoteProcedure(0)]` 은 methodId 0 이 아니라 `Unreliable` —
 methodId 만 지정할 때는 `[RemoteProcedure(methodId: 3)]` 을 쓴다(ADR-0002 결정 2).
+명시 methodId 는 `-1`(자동) 또는 `0` 이상이어야 하며, `-1` 미만은 DRPCGEN013 컴파일 에러다(조용한 해시 폴백 없음).
 
 제네릭 프로시저: `[RemoteProcedure(methodId: 7)] [GenericProcedure(typeof(int), typeof(string))] T GetDefault<T>();` —
 타입 파라미터가 [GenericMessage] 파라미터(`void Unwrap<T>(GiftBox<T> box)`)로만 쓰이면 [GenericProcedure] 없이
@@ -199,6 +200,8 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | DRPCGEN005 | error | 한 계약 안에서 MethodId 중복(명시 중복·이름 해시 충돌 포함) |
 | DRPCGEN006 | error | `OneWay = true` 인데 반환이 void 가 아님 |
 | DRPCGEN012 | error | 허브가 직접 선언한 생성자가 생성된 RPC 등록(`RegisterRpcHandlers()`)에 도달하지 않음 — 호출하거나 `: this(...)` 로 체인해야 한다(누락 시 등록표가 비어 모든 수신 호출이 `UnknownMethod`). 예외: 파생 허브가 `: base(<허브 ctor>)` 로 전달하는 경우(베이스 허브가 같은 닫힌 계약의 표를 게시)와 수신 메서드가 0개인 허브. 진단을 보고해도 생성 소스는 계속 방출된다 |
+| DRPCGEN014 | error | 허브가 다른 타입 안에 중첩됨 — 생성기는 네임스페이스 범위 partial 로 허브를 확장하므로 중첩 허브는 완성될 수 없다. 톱레벨 타입으로 선언해야 한다 |
+| DRPCGEN013 | error | 명시한 `[RemoteProcedure(...)]` `methodId` 가 -1(자동) 도 0 이상도 아님 — `methodId must be -1 (auto) or a non-negative id`. 이전에는 조용히 이름 해시로 폴백했다. 검증 실패이므로 DRPCGEN010 과 같이 스켈레톤만 방출된다 |
 
 ## 빌드·테스트
 

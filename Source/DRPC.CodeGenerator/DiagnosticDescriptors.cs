@@ -104,4 +104,22 @@ internal static class DiagnosticDescriptors
         category: Category,
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
+
+    /// <summary>DRPCGEN013: an explicit [RemoteProcedure] methodId is negative (other than -1 = auto).</summary>
+    public static readonly DiagnosticDescriptor InvalidMethodId = new(
+        id: "DRPCGEN013",
+        title: "DRPC MethodId is invalid",
+        messageFormat: "methodId must be -1 (auto) or a non-negative id; got {0}.",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    /// <summary>DRPCGEN014: the hub is nested inside another type, which the generated partial cannot extend.</summary>
+    public static readonly DiagnosticDescriptor HubMustBeTopLevel = new(
+        id: "DRPCGEN014",
+        title: "DRPC hub must be a top-level type",
+        messageFormat: "The hub '{0}' is nested in '{1}'. The generator extends the hub from a partial declaration emitted at namespace scope, so a nested hub cannot be completed — declare it as a top-level type in its own file.",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
 }

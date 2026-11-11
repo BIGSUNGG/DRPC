@@ -387,6 +387,8 @@ The source generator rejects invalid hubs at compile time:
 | `DRPCGEN007`–`009` | error | Invalid generic-procedure declarations or undeclared type arguments at call sites. |
 | `DRPCGEN010`–`011` | error/warning | `TimeoutMs` misuse (non-positive; combined with `OneWay`). |
 | `DRPCGEN012` | error | A hand-declared hub constructor never reaches the generated `RegisterRpcHandlers()` — call it from that constructor (directly or through a helper it calls) or chain with `: this(...)`. |
+| `DRPCGEN013` | error | An explicit `[RemoteProcedure(...)]` `methodId` is negative — it must be `-1` (auto) or a non-negative id. |
+| `DRPCGEN014` | error | A hub is nested inside another type — the generator extends hubs from a namespace-scope partial, so declare the hub as a top-level type. |
 
 Declaring your own hub constructor skips the generated one, so that constructor must reach `RegisterRpcHandlers()` itself — call it (also as `this.RegisterRpcHandlers()` or through a helper method the constructor calls) or chain to a constructor that does with `: this(...)`. Without it the inbound method table stays empty and every inbound call fails as `UnknownMethod`, so the generator reports `DRPCGEN012` as a build error. Two shapes are exempt: a derived hub whose constructor forwards to a base hub constructor with `: base(...)` (that base hub publishes the same table for the same closed contract), and a hub whose incoming contract declares no method (an empty table is its correct state).
 

@@ -13,12 +13,12 @@ namespace DRPC.CodeGenerator;
 internal static class RpcHubSourceGenerator
 {
     /// <summary>
-    /// Generates the partial hub source for <paramref name="hubSymbol"/>. Returns null when a
-    /// structural blocking diagnostic (non-partial hub, invalid hub base) was reported; on
-    /// declaration-validation failure, returns a minimal skeleton so user partials keep their
-    /// definitions.
+    /// Generates the partial hub source for <paramref name="hubSymbol"/>. Returns null when the type is not a DRPC hub
+    /// (a class whose base list merely contains "Hub" is a candidate, not a hub) or when a structural blocking
+    /// diagnostic (non-partial hub, invalid hub base) was reported; on declaration-validation failure, returns a
+    /// minimal skeleton so user partials keep their definitions.
     /// </summary>
-    /// <param name="hubSymbol">The hub class marked with [RpcHub].</param>
+    /// <param name="hubSymbol">The candidate class from a base list containing "Hub".</param>
     /// <param name="references">Cached references to DRPC attribute symbols.</param>
     /// <param name="compilation">The input compilation — used to bind calls inside hand-declared hub constructors.</param>
     /// <param name="report">Receives diagnostics.</param>
@@ -26,14 +26,9 @@ internal static class RpcHubSourceGenerator
     public static string? Generate(INamedTypeSymbol hubSymbol, AttributeReferences references, Compilation compilation,
         System.Action<Diagnostic> report, Location fallbackLocation)
     {
-        if (!hubSymbol.DeclaringSyntaxReferences.Any(static s => s.GetSyntax() is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax c
-                && c.Modifiers.Any(static m => m.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.PartialKeyword))))
-        {
-            report(Diagnostic.Create(DiagnosticDescriptors.MustBePartial,
-                hubSymbol.Locations.FirstOrDefault() ?? fallbackLocation, hubSymbol.Name));
-            return null;
-        }
-
+        // The candidate filter is syntactic ("the base list mentions Hub"), so a user type deriving from its own
+        // `Hub` base — or implementing an `IHubEvents`-style interface — arrives here too. Confirm the DRPC base first:
+        // a non-DRPC class has no partial contract, so asking it to be partial would break an unrelated build.
         if (!TryResolveHub(hubSymbol, out INamedTypeSymbol? hubBase, out NetworkKind networkKind, out bool invalidBase))
         {
             if (invalidBase)
@@ -42,6 +37,25 @@ internal static class RpcHubSourceGenerator
                     hubSymbol.Locations.FirstOrDefault() ?? fallbackLocation, hubSymbol.Name));
             }
 
+            return null;
+        }
+
+        if (!hubSymbol.DeclaringSyntaxReferences.Any(static s => s.GetSyntax() is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax c
+                && c.Modifiers.Any(static m => m.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.PartialKeyword))))
+        {
+            report(Diagnostic.Create(DiagnosticDescriptors.MustBePartial,
+                hubSymbol.Locations.FirstOrDefault() ?? fallbackLocation, hubSymbol.Name));
+            return null;
+        }
+
+        // The generated partial is emitted at namespace scope, so a hub nested inside another type would get a
+        // same-named top-level partial instead of extending itself — the user's hub then stays abstract and fails with
+        // CS0534/CS0759 at the implementation. Name the real cause instead.
+        if (hubSymbol.ContainingType is { } containingType)
+        {
+            report(Diagnostic.Create(DiagnosticDescriptors.HubMustBeTopLevel,
+                hubSymbol.Locations.FirstOrDefault() ?? fallbackLocation, hubSymbol.Name,
+                containingType.ToDisplayString()));
             return null;
         }
 
@@ -220,6 +234,13 @@ internal static class RpcHubSourceGenerator
             // Declarations from metadata (another assembly) have no source location —
             // anchor them to the hub class location so the diagnostic stays clickable.
             Location location = symbol.Locations.FirstOrDefault(static l => l.IsInSource) ?? fallbackLocation;
+
+            // A rejected explicit methodId must not reach the duplicate-id table (its id was resolved to 0).
+            if (method.InvalidMethodId is { } invalidMethodId)
+            {
+                report(Diagnostic.Create(DiagnosticDescriptors.InvalidMethodId, location, invalidMethodId));
+                return false;
+            }
 
             if (!methodIds.Add(method.MethodId))
             {

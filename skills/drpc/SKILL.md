@@ -283,6 +283,8 @@ catch (RpcFaultException fault) when (fault.ErrorCode == RpcErrorCode.Validation
 | `DRPCGEN010` | error | `TimeoutMs` not positive and not -1 |
 | `DRPCGEN011` | warning | `TimeoutMs` combined with `OneWay` (meaningless) |
 | `DRPCGEN012` | error | A hand-declared hub constructor never reaches the generated handlers — call `RegisterRpcHandlers()` from it or chain with `: this(...)`. Exempt: `: base(<base hub ctor>)` forwarding (the base hub publishes the same table) and hubs with no incoming method |
+| `DRPCGEN013` | error | An explicit `[RemoteProcedure(...)]` `methodId` is below `-1` — it must be `-1` (auto) or a non-negative id |
+| `DRPCGEN014` | error | A hub is nested inside another type — declare it as a top-level type (the generator extends hubs from a namespace-scope partial) |
 
 ## Advanced
 

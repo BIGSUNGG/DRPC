@@ -28,6 +28,7 @@ public sealed class RemoteProcedure : System.Attribute
     /// automatically as the FNV-1a hash of the interface FQN, method name, and parameter signature —
     /// the same name always yields the same value regardless of declaration order.
     /// Hash collisions (duplicate MethodId within one declaration) are blocked with compile error DRPCGEN005.
+    /// Values below -1 are rejected by generator diagnostic DRPCGEN013 (writing -2 does not mean "auto").
     /// </summary>
     public int MethodId { get; }
 
