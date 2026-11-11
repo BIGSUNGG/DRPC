@@ -18,11 +18,11 @@ public class AllocationBudgetTests
     // re-derived instead of trusted. Bytes per call (not time) keeps the gate deterministic: CI does not run benchmarks.
     const long OneWayBudgetBytes = 48;
 
-    const long RoundtripBudgetBytes = 640;
+    const long RoundtripBudgetBytes = 528;
 
     // A live token adds the per-call registration to the roundtrip: the capturing closure plus the CTS callback node
     // and its bookkeeping (measured at 64 B over the plain roundtrip on 2026-11-10).
-    const long CancellableRoundtripBudgetBytes = 736;
+    const long CancellableRoundtripBudgetBytes = 624;
 
     // Both were measured on 2026-11-10 (net10.0, loopback fake session) and then given the same 50% headroom as the
     // send paths: the receive path measured 104 B (one response message plus the implementation's Task<byte[]>), and
@@ -30,7 +30,7 @@ public class AllocationBudgetTests
     // Interlocked read and a comparison. Each test prints its own measurement, so the budgets can be re-derived.
     const long IncomingDispatchBudgetBytes = 160;
 
-    const long PendingCappedRoundtripBudgetBytes = 640;
+    const long PendingCappedRoundtripBudgetBytes = 528;
 
     const int WarmupCalls = 100;
     const int MeasuredCalls = 100;

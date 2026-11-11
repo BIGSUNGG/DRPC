@@ -35,10 +35,10 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*" --job short
 | 대상 경로 | 상한(예산) | 근거 |
 | --------- | ---------- | ---- |
 | one-way `SendRPC`(CallId 0) | 48 B | 실측 32 B + 50% 여유 |
-| `RequestRPC` + 응답 주입(왕복) | 640 B | 실측 424 B + 50% 여유 |
-| 취소 토큰 왕복 | 736 B | 실측 488 B + 50% 여유(토큰 등록이 왕복 대비 +64 B) |
-| 수신 디스패치(`OnReceiveRPCRequestMessage` → 구현 → 응답 송신) | 160 B | 실측 104 B + 50% 여유 |
-| `MaxPendingCalls = 256` 왕복(상한 미달 판정 분기) | 640 B | 실측 424 B + 50% 여유(상한 판정은 `Interlocked` 읽기·비교라 왕복과 동일) |
+| `RequestRPC` + 응답 주입(왕복) | 528 B | 실측 352 B + 50% 여유 |
+| 취소 토큰 왕복 | 624 B | 실측 416 B + 50% 여유(토큰 등록이 왕복 대비 +64 B) |
+| 수신 디스패치(`OnReceiveRPCRequestMessage` → 구현 → 응답 송신) | 160 B | 실측 104 B + 50% 여유 — 기본 상한(32)으로 세마포어 `WaitAsync(0)`이 항상 실행되는 상태에서도 동일(할당 0) |
+| `MaxPendingCalls = 256` 왕복(상한 미달 판정 분기) | 528 B | 실측 352 B + 50% 여유(상한 판정은 `Interlocked` 읽기·비교라 왕복과 동일) |
 
 상한은 2026-11-10 로컬 실측값(net10.0, 루프백 fake session)에 50% 여유를 둔 것이다 — 경로가 2배가 되는 회귀는 잡고, 런타임 쪽 상수 변화로는 깨지지 않는 선. 실측값은 각 테스트가 `ITestOutputHelper` 로 출력하므로 상한을 다시 유도할 수 있다.
 
