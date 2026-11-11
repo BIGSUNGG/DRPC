@@ -37,14 +37,18 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*" --job short
 | one-way `SendRPC`(CallId 0) | 48 B | 실측 32 B + 50% 여유 |
 | `RequestRPC` + 응답 주입(왕복) | 640 B | 실측 424 B + 50% 여유 |
 | 취소 토큰 왕복 | 736 B | 실측 488 B + 50% 여유(토큰 등록이 왕복 대비 +64 B) |
+| 수신 디스패치(`OnReceiveRPCRequestMessage` → 구현 → 응답 송신) | 160 B | 실측 104 B + 50% 여유 |
+| `MaxPendingCalls = 256` 왕복(상한 미달 판정 분기) | 640 B | 실측 424 B + 50% 여유(상한 판정은 `Interlocked` 읽기·비교라 왕복과 동일) |
 
 상한은 2026-11-10 로컬 실측값(net10.0, 루프백 fake session)에 50% 여유를 둔 것이다 — 경로가 2배가 되는 회귀는 잡고, 런타임 쪽 상수 변화로는 깨지지 않는 선. 실측값은 각 테스트가 `ITestOutputHelper` 로 출력하므로 상한을 다시 유도할 수 있다.
+
+수신 디스패치는 `OnReceiveRPCRequestMessage` → `ProcessRequestCoreAsync` → 구현 → 응답 송신의 모든 `await` 가 완료된 태스크(권한 기본 허용·`Task.FromResult` 구현·`Task.CompletedTask` fake session)를 만나므로 호출 스레드에서 동기 완료된다 — 이 조건이 성립하지 않는 경로(실제 전송 스택·비동기 구현·타임아웃 스캔)는 게이트에 넣지 않았다.
 
 ## 벤치 항목 (`Test/DRPC.Benchmarks/HubBenchmarks.cs`)
 
 - `Outgoing roundtrip (loopback session)` — `RequestRPC` 송신→루프백 응답→대기 완성
 - `Outgoing roundtrip (pending cap 256)` — `MaxPendingCalls = 256` 경로(상한 판정 비용)
-- `Incoming dispatch (request→impl→response)` — 수신 요청→구현→응답 송신
+- `Incoming dispatch (request→impl→response)` — 수신 요청→구현→응답 송신(측정 구간에 하네스 할당 없음 — 응답 캡처 TCS·라우팅 델리게이트·수신 메시지는 `[GlobalSetup]` 필드)
 - `One-way send (CallId 0)` — `SendRPC`
 - `Converter serialize (RPC request)` — MessageProtocol 직렬화 + `IBufferWriter` 단일 복사
 - `Generated stub payload path`(`GeneratedStubPayloadBenchmarks`) — 생성 스텁과 같은 방식(`MessageBufferWriter` 생성→쓰기→`ToArray` 1회 복사)으로 payload 를 **매 호출 새로 만들어** `RequestRPC`/`SendRPC` 하는 경로. payload 3 B·1 KB·100 KB(`[Params]`, 100 KB 는 LOH 경계 초과)
@@ -58,6 +62,7 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*" --job short
 
 ## 변경 이력
 
+- 2026-11-10 `IncomingDispatch` 벤치의 하네스 할당을 측정 구간 밖으로 이동(TCS·라우팅 델리게이트·수신 메시지를 `[GlobalSetup]` 필드로, 전용 세션·허브 사용 — 수신 벤치가 재는 것은 디스패치 경로뿐) + 할당 게이트에 수신 디스패치·`MaxPendingCalls` 상한 판정 2경로 추가(상한은 2026-11-10 실측 104 B·424 B + 50% 여유).
 - 2026-11-10 할당 예산 CI 게이트 신설(one-way·왕복·취소 토큰 3경로, `AllocationBudgetTests`) + 벤치 확장(생성 스텁 payload 3종·취소 토큰). 기준선 재측정은 별도 작업.
 - 2026-11-10 발신 상한 판정 O(n) → 근사 카운터(`Interlocked`, 측정 예정).
 - 2026-09-09 최초 기준선 확정(v2.9.1, 10차 핫패스 최적화 직후).

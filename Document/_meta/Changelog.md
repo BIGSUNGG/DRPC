@@ -8,6 +8,19 @@ updated: 2026-11-10
 
 # Changelog
 
+## 2026-11-10 — 벤치 측정 품질(수신 디스패치 하네스 할당 제거) + 할당 예산 게이트 커버리지 확장 (테스트·문서만 — 제품 코드 무변경)
+
+- **① (MEDIUM) `IncomingDispatch` 벤치가 측정 구간에서 하네스를 할당** — `Test/DRPC.Benchmarks/HubBenchmarks.cs` 의 `IncomingDispatch` 는 `[Benchmark]` 본문에서 `TaskCompletionSource`·라우팅 클로저를 매 op 만들고 `_session.Route` 를 재대입했다. 루프백 디스패치는 동기 완료라 이 벤치가 재는 것은 수신 경로(디스패치+응답 송신)뿐인데, 역사 기준선의 "Incoming dispatch 312 B" 중 상당분이 **하네스 자신의 할당**이어서 수신 경로 할당 회귀를 그 수치로 판정할 수 없었다.
+- **① 수정** — 수신 메시지(`_inboundRequest`)·응답 캡처 라우팅 델리게이트(`_captureResponse`)·완료 신호(`_responseArrived`)를 `[GlobalSetup]` 에서 한 번 만들어 필드로 둔다. 수신 벤치는 **전용 세션·허브**(`_dispatchSession`/`_dispatchHub` — 같은 `BenchHub` 로 구성)를 써서 다른 벤치의 루프백 배선을 건드리지 않으므로 측정 구간에 `Route` 재대입이 없다(기존 코드의 "restore" 가 필요 없음). 측정 조건·의미는 그대로다 — 페이로드 3 B·MethodId 1·루프백 메모리 세션(전송 스택 제외), 측정 대상은 "수신 요청→구현→응답 송신". 다른 벤치(`OutgoingRoundtrip`·`OutgoingRoundtripAtPendingCap`·`OneWaySend`·`ConverterSerialize`·`GeneratedStubPayloadBenchmarks`·`CancelTokenRoundtripBenchmarks`)는 무수정.
+- **① 신호의 의미** — 루프백 세션이 응답을 디스패치 호출 **안에서** 보내므로 디스패치가 돌아온 시점에 캡처는 이미 실행됐고, 벤치가 BDN 에 넘기는 태스크는 매 op 이미 완료 상태다(추가 대기는 측정에 들어가지 않는다). 즉 이 벤치의 수치는 "수신 디스패치 경로의 할당"이지 "응답 대기"의 할당이 아니다.
+- **② (MEDIUM) 할당 예산 게이트 커버리지 확장** — `Test/DRPC.Shared.Tests/AllocationBudgetTests.cs` 는 송신 3경로(one-way·왕복·취소 토큰)만 덮어, 수신 경로(등록표 게시 조회·수신 게이트 읽기·컬렉션 가드가 전부 지나는 곳)와 `MaxPendingCalls` 상한 판정 분기가 게이트 밖이었다. 기존 3개는 그대로 두고 2개를 **추가**했다(삭제·약화 없음).
+- **②-a 수신 디스패치** — `IncomingDispatch_StaysWithinAllocationBudget`: fake session + `Task.FromResult` 구현으로 `OnReceiveRPCRequestMessage` → 구현 → 응답 송신이 **호출 스레드에서 동기 완료**되는 경로를 잰다. 동기 완료 근거는 두 가지다: (i) 디스패치의 모든 `await` 가 완료된 태스크(권한 기본 허용·구현·`Task.CompletedTask` 송신)를 만나므로 서스펜션이 없다, (ii) 응답이 `SendAsync` 반환 전에 `session.Sent` 에 기록되므로 테스트는 호출 직후 아무것도 기다리지 않고 `Assert.Single(session.Sent)` 로 "이미 응답이 나갔다"를 단언한다(비동기로 새면 이 단언이 실패 = 측정이 아니라 전제가 깨진 것으로 드러나게 했다). 수신 메시지는 프로덕션에서 전송 계층이 역직렬화해 주는 것이므로 테스트가 한 번만 만들어 재사용한다(매 반복 생성하면 하네스 할당이 경로에 붙는다).
+- **②-b `MaxPendingCalls` 상한 판정** — `RoundtripAtPendingCap_StaysWithinAllocationBudget`: `MaxPendingCalls = 256` (프로덕션 권장값) 을 켠 허브의 동기 완료 왕복. 측정 호출들은 상한 **미달** 분기(`pendingCap > 0 && _pendingCount >= pendingCap` 의 거짓 쪽)를 지나므로 이번에 `Interlocked` 카운터 비교로 바뀐 분기가 실행된다. 그 분기가 실제로 살아 있음은 측정 **전에** 따로 고정했다: 캡을 1 로 낮추고 응답을 보류한 호출 1건을 in-flight 로 둔 뒤 다음 호출이 `InvalidOperationException` 으로 즉시 거부되는지(거부된 호출은 송신되지 않는다) 단언하고, in-flight 호출은 응답을 주입해 결정적으로 완료시킨다(대기표·카운터를 측정 시작 시점에 깨끗하게 두고, 타이머·sleep 없음).
+- **② 할당 게이트 2경로 추가(실측 기반 상한)** — 수신 디스패치 160 B(실측 104 B)·`MaxPendingCalls = 256` 왕복 640 B(실측 424 B)는 2026-11-10 로컬 실측에 50% 여유를 둔 값이다. 상한 판정은 `Interlocked` 읽기·비교라 왕복 대비 추가 할당이 없다.
+- **② 제외한 경로** — `GC.GetAllocatedBytesForCurrentThread` 는 같은 스레드 동기 완료에서만 유효하다. 실제 RUDP 전송 스택을 지나는 E2E 경로·비동기 구현·타임아웃 스캔(1 Hz 타이머)·수신 게이트 대기(`MaxConcurrentIncoming > 0` 에서 슬롯을 기다리는 경우)는 동기 완료가 보장되지 않아 넣지 않았다(게이트 수신 경로는 기본값 0=무제한 구성으로 재므로 게이트 **참조 읽기**만 실행된다).
+- **문서** — `Document/03-Reference/Performance.md` "할당 예산 게이트" 표에 2행 추가(실측 기반 상한) + 동기 완료 조건 1단락 + 벤치 항목 설명에 "측정 구간에 하네스 할당 없음" 1줄. **역사 기준선 표는 무수정**(새 수치를 쓰지 않았다 — 재측정은 별도 작업).
+- **`skills/drpc/SKILL.md`·`README.md` 무변경** — 소비자 관점 변화가 없다(공개 API·와이어·오류 모델·생성기 진단·기본값 불변, 바뀐 것은 테스트·벤치 하네스와 문서뿐).
+
 ## 2026-11-10 — 생성기 파이프라인 낭비 제거 · payload 헬퍼 이름 충돌(CS0111) 해소 + 문서 드리프트 4건
 
 - **① (MEDIUM) `stubCalls` 파이프라인이 호출부마다 계약 메타데이터를 재생성** — `Source/DRPC.CodeGenerator/RpcIncrementalGenerator.cs` 의 stub-call 콜백은 `stubCalls.Combine(compilation)` 이라 편집마다 프로젝트의 모든 `*Async` 호출 노드에 대해 다시 돌고, `GenericCallSiteCheck.Check` 는 그 안에서 서버·클라이언트 두 계약의 `DeclarationsMetadata` 를 **매번** 만들었다(생성자 1회당 계약의 `[RemoteProcedure]` 마다 `MethodMetadata` — `ToDisplayString` 수회·FNV-1a 이름 해시·LINQ 중복 제거). 정작 호출된 이름이 비제네릭 프로시저면 그 결과를 곧바로 버렸다.

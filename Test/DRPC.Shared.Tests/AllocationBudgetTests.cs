@@ -5,9 +5,10 @@ using Xunit.Abstractions;
 namespace DRPC.Shared.Tests;
 
 /// <summary>
-/// Allocation-budget gate for the outgoing hub hot paths: an added payload copy, a per-call options object, or a second
-/// wait-table entry would pass every functional test yet regress throughput and GC on the send path every generated stub
-/// call goes through. Bytes per call (not time) keeps the gate deterministic in CI — wall-clock benchmarks are not run there.
+/// Allocation-budget gate for the hub hot paths — the outgoing send/wait path every generated stub call goes through, and
+/// the incoming dispatch path every received request goes through. An added payload copy, a per-call options object, a
+/// second wait-table entry or a per-request registration-table copy would pass every functional test yet regress throughput
+/// and GC. Bytes per call (not time) keeps the gate deterministic in CI — wall-clock benchmarks are not run there.
 /// </summary>
 public class AllocationBudgetTests
 {
@@ -22,6 +23,14 @@ public class AllocationBudgetTests
     // A live token adds the per-call registration to the roundtrip: the capturing closure plus the CTS callback node
     // and its bookkeeping (measured at 64 B over the plain roundtrip on 2026-11-10).
     const long CancellableRoundtripBudgetBytes = 736;
+
+    // Provisional ceilings — the parent measures and confirms (부모 실측 후 확정). Neither path was gated before, so the
+    // numbers start from the expected per-call shape instead of a measurement: the receive path builds one response
+    // message plus the implementation's Task<byte[]>, and the pending-cap branch adds no allocation to the plain
+    // roundtrip (an Interlocked read and a comparison).
+    const long IncomingDispatchBudgetBytes = 160;
+
+    const long PendingCappedRoundtripBudgetBytes = 640;
 
     const int WarmupCalls = 100;
     const int MeasuredCalls = 100;
@@ -120,6 +129,88 @@ public class AllocationBudgetTests
         Assert.Equal(ResponsePayload, await answer);
         Assert.True(perCall <= CancellableRoundtripBudgetBytes,
             $"Roundtrip with a cancellation token allocated {perCall} B/call, over the {CancellableRoundtripBudgetBytes} B budget — a per-call registration/dispose regression.");
+    }
+
+    /// <summary>
+    /// Receive path: inbound request → registered implementation → response send. Every await on this route completes
+    /// synchronously (authorization, implementation and the fake session all return completed tasks), so the whole
+    /// dispatch runs on the calling thread — the condition <see cref="MeasurePerCall"/> needs.
+    /// </summary>
+    [Fact]
+    public void IncomingDispatch_StaysWithinAllocationBudget()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        hub.Register(1, _ => Task.FromResult(ResponsePayload));
+
+        // Reused inbound message: in production the transport deserializes it, so building one per iteration would be
+        // harness cost charged to the runtime.
+        var request = new ProcedureCallRequestMessage(7u, 1, Payload);
+
+        // Synchronous-completion proof: the response is already recorded when the dispatch call returns (it is appended
+        // inside SendAsync, before any continuation could run elsewhere).
+        hub.OnReceiveRPCRequestMessage(request);
+        Assert.Equal(7u, Assert.IsType<ProcedureCallResponseMessage>(Assert.Single(session.Sent)).CallId);
+
+        long perCall = MeasurePerCall("incoming dispatch (request→impl→response)", IncomingDispatchBudgetBytes, () =>
+        {
+            session.Clear(); // the recorded response and its options entry (capacity is kept by the warm-up)
+            hub.OnReceiveRPCRequestMessage(request);
+        });
+
+        // The last iteration really dispatched and answered (a swallowed dispatch failure would leave Sent empty).
+        Assert.Equal(7u, Assert.IsType<ProcedureCallResponseMessage>(Assert.Single(session.Sent)).CallId);
+        Assert.True(perCall <= IncomingDispatchBudgetBytes,
+            $"Incoming dispatch allocated {perCall} B/call, over the {IncomingDispatchBudgetBytes} B budget — a per-request allocation regression on the receive path.");
+    }
+
+    /// <summary>
+    /// The pending-cap branch of <c>RequestRPC</c> (<c>MaxPendingCalls = 256</c>, the production recommendation) with every
+    /// call completing synchronously — the measured calls take the under-cap path, which reads the Interlocked counter
+    /// instead of scanning the wait table.
+    /// </summary>
+    [Fact]
+    public async Task RoundtripAtPendingCap_StaysWithinAllocationBudget()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session) { RpcTimeout = TimeSpan.Zero }; // see the roundtrip test
+
+        // Proof that the cap branch is live on this hub (nothing is measured here): with the cap armed at 1, an in-flight
+        // call makes the next one fail fast before it sends. The in-flight call is answered right after, so the wait
+        // table and the counter are clean when the measurement starts.
+        hub.MaxPendingCalls = 1;
+        session.OnSend = _ => true; // response withheld — the call stays pending
+        Task<byte[]> inFlight = hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered);
+        Assert.False(inFlight.IsCompleted, "The withheld response must leave the call pending — otherwise the cap has nothing to count.");
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered));
+        var heldRequest = Assert.IsType<ProcedureCallRequestMessage>(Assert.Single(session.Sent)); // the rejected call never sent
+        hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(heldRequest.CallId, ResponsePayload));
+        Assert.Equal(ResponsePayload, await inFlight);
+
+        // The measured configuration: the recommended cap armed, every call left under it and completing in-loopback.
+        hub.MaxPendingCalls = 256;
+        session.OnSend = message =>
+        {
+            if (message is ProcedureCallRequestMessage { CallId: not 0 } request)
+            {
+                hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(request.CallId, ResponsePayload));
+            }
+
+            return true;
+        };
+
+        Task<byte[]> answer = null!;
+        long perCall = MeasurePerCall("roundtrip at pending cap 256", PendingCappedRoundtripBudgetBytes, () =>
+        {
+            session.Clear();
+            answer = hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered);
+        });
+
+        Assert.True(answer.IsCompletedSuccessfully, "The loopback response must complete the wait synchronously — otherwise the call spans threads and the measurement is invalid.");
+        Assert.Equal(ResponsePayload, await answer);
+        Assert.True(perCall <= PendingCappedRoundtripBudgetBytes,
+            $"Roundtrip at the pending cap allocated {perCall} B/call, over the {PendingCappedRoundtripBudgetBytes} B budget — the cap check must stay allocation-free.");
     }
 
     /// <summary>

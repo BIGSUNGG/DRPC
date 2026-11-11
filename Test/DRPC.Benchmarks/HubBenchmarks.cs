@@ -22,19 +22,38 @@ public class HubBenchmarks
     readonly byte[] _response = { 1, 2, 3 };
     BenchSession _session = null!;
     BenchHub _hub = null!;
-    Action<object> _loopback = null!;
     BenchHub _cappedHub = null!;
+    BenchSession _dispatchSession = null!;
+    BenchHub _dispatchHub = null!;
+    ProcedureCallRequestMessage _inboundRequest = null!;
+    TaskCompletionSource _responseArrived = null!;
+    Action<object> _captureResponse = null!;
 
     [GlobalSetup]
     public void Setup()
     {
         _session = new BenchSession();
         _hub = CreateLoopbackHub(_session, maxPendingCalls: 0);
-        _loopback = _session.Route!;
 
         // Second hub with the production pending cap armed (Document/04-Guides/Production-Hardening.md recommends 256) —
         // the send path then runs the pending-cap check on every call, which used to scan the whole wait table.
         _cappedHub = CreateLoopbackHub(new BenchSession(), maxPendingCalls: 256);
+
+        // Incoming-dispatch harness, built once. The request message, the response-capture route and its completion
+        // signal used to be created per operation inside the measured region; a dedicated session also keeps the
+        // loopback wiring of the other benchmarks untouched (no route swapping in the measured region).
+        _responseArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _captureResponse = m =>
+        {
+            if (m is ProcedureCallResponseMessage)
+            {
+                _responseArrived.TrySetResult();
+            }
+        };
+        _inboundRequest = new ProcedureCallRequestMessage(1u, 1, _payload);
+        _dispatchSession = new BenchSession();
+        _dispatchHub = CreateLoopbackHub(_dispatchSession, maxPendingCalls: 0);
+        _dispatchSession.Route = _captureResponse;
     }
 
     /// <summary>
@@ -63,22 +82,22 @@ public class HubBenchmarks
     public async Task<byte[]> OutgoingRoundtripAtPendingCap()
         => await _cappedHub.Roundtrip(1, _payload);
 
+    /// <summary>
+    /// Incoming dispatch — request → registered implementation → response send, all synchronous on this thread with the
+    /// loopback session.
+    /// </summary>
+    /// <remarks>
+    /// 하네스 할당 제거(측정 대상만 남김): the request message, the response-capture route and its signal are setup fields, so the
+    /// measured operation holds only the dispatch path.
+    /// </remarks>
     [Benchmark(Description = "Incoming dispatch (request→impl→response)")]
-    public async Task IncomingDispatch()
+    public Task IncomingDispatch()
     {
-        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _session.Route = m =>
-        {
-            if (m is ProcedureCallResponseMessage)
-            {
-                done.TrySetResult();
-            }
-        };
+        _dispatchHub.OnReceiveRPCRequestMessage(_inboundRequest);
 
-        _hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(1u, 1, _payload));
-        await done.Task;
-
-        _session.Route = _loopback; // restore
+        // The loopback session sends the response inside the dispatch call, so the capture has already run when the
+        // dispatch returns; the signal is handed to the runner as the awaited task shape (a completed task — no wait).
+        return _responseArrived.Task;
     }
 
     [Benchmark(Description = "One-way send (CallId 0)")]
