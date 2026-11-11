@@ -16,10 +16,36 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*" --job short
 
 ## 기준선 상태
 
-- **기준선은 v2.9.1(2026-09-09) 측정이며 v3.2.0 이후 핫패스 변경(디스패치 방화벽 래퍼·유휴 타이머 주차·`_pendingCount`)으로 현재 코드를 대표하지 않는다 — 재측정 예정**(아래 표는 재측정 전 역사 기록이며 회귀 판정 기준으로 쓰지 않는다).
-- **CI 는 벤치를 돌리지 않는다**(시간·러너 노이즈). 할당 회귀는 `Test/DRPC.Shared.Tests/AllocationBudgetTests.cs` 의 xUnit 할당 예산 테스트가 CI 에서 잡는다.
+- **현재 기준선은 2026-11-11 측정(커밋 `394f63c`, net10.0, BenchmarkDotNet 기본 잡)이다.** 아래 표가 **회귀 판정 기준**이며, v2.9.1 표는 역사 기록으로 내려갔다.
+- **CI 는 벤치를 돌리지 않는다**(시간·러너 노이즈). 할당 회귀는 `Test/DRPC.Shared.Tests/AllocationBudgetTests.cs` 의 xUnit 할당 예산 테스트가 CI 에서 잡는다. 게이트와 이 표의 수치가 다른 것은 **하네스가 달라서**다(게이트는 응답을 직접 주입해 스레드 로컬 카운터로 재고, 벤치는 실제 왕복 대기까지 포함한다 — 예: 왕복 벤치 392 B vs 게이트 352 B). 두 수치를 서로 맞추려 하지 말고, 같은 하네스 안에서의 변화만 회귀로 판정한다.
 
-## 역사 기록 — 기준선 (2026-09-09, v2.9.1, net10.0, ShortRun)
+```powershell
+dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*HubBenchmarks*" "*GeneratedStubPayload*" "*CancelToken*"
+```
+
+## 기준선 (2026-11-11, `394f63c`, net10.0, 기본 잡)
+
+13 benchmarks · Global total 241.91 s.
+
+| 벤치마크 | 평균 | 할당/오퍼레이션 |
+| ----------- | ------ | ----------------- |
+| Outgoing roundtrip (loopback session) — `RequestRPC` 송신→루프백 응답→대기 완성 | **215.74 ns** | **392 B** |
+| Outgoing roundtrip (pending cap 256) — 상한 판정 분기 포함 | 218.54 ns | 392 B |
+| Incoming dispatch — 수신 요청→구현→응답 송신 | **88.10 ns** | **104 B** |
+| One-way send (CallId 0) — `SendRPC` | **19.52 ns** | **32 B** |
+| Converter serialize (RPC request) — MessageProtocol 직렬화+`IBufferWriter` 단일 복사 | 113.95 ns | 344 B |
+| Roundtrip (cancel token: none) | 200.0 ns | 320 B |
+| Roundtrip (cancel token: live, 취소 안 함) | 247.5 ns | 384 B |
+| Generated stub payload → roundtrip, 3 B | 233.83 ns | 352 B |
+| Generated stub payload → one-way, 3 B | 54.42 ns | 64 B |
+| Generated stub payload → roundtrip, 1 KB | 411.24 ns | 1368 B |
+| Generated stub payload → one-way, 1 KB | 197.39 ns | 1080 B |
+| Generated stub payload → roundtrip, 100 KB (LOH) | 67.66 µs | 102775 B |
+| Generated stub payload → one-way, 100 KB (LOH) | 65.82 µs | 102478 B |
+
+역사 표와 **직접 비교하지 말 것**(잡·런타임·하네스가 다르다). 참고로 달라진 지점: 수신 디스패치 할당이 312 B → **104 B**(방화벽 래퍼·게이트 경로 정리 이후), `Converter serialize` 는 58 ns → 114 ns 로 **느려졌다** — 이번 측정은 기본 잡이고 역사 값은 ShortRun 이라 잡 차이가 섞여 있어 회귀로 단정하지 않으며, 정밀 비교가 필요하면 같은 날 두 커밋을 같은 잡으로 재측정해야 한다.
+
+## 역사 기록 — v2.9.1 (2026-09-09, ShortRun, 회귀 판정에 쓰지 않음)
 
 | 벤치마크 | 평균 | 할당/오퍼레이션 |
 | ----------- | ------ | ----------------- |
@@ -57,10 +83,12 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*" --job short
 ## 읽는 법
 
 - 역사 기준선의 왕복 384B = 요청/응답 메시지 객체 2 + TCS + 등록 해지 등 런타임 필수 할당. 10차(v2.9.1)의 중간 배열 제거 전에는 변환기 경로가 여기에 +배열 1건이었음.
-- 수치는 ShortRun(빠른 기준선용) — 정밀 비교 시 기본 잡으로 재측정.
+- 현재 기준선은 **BenchmarkDotNet 기본 잡**이다(ShortRun 아님). 정밀 A/B 비교를 할 때는 두 커밋을 **같은 잡**으로 연속 측정해야 한다 — 잡이 다르면 ns 차이는 회귀가 아니다.
 - 영역 3(성능) 개선은 이 기준선 대비 유의미한 개선이 있을 때만 수행 — 근거 없는 최적화 금지(스펙 원칙).
 
 ## 변경 이력
+
+- 2026-11-11 **기준선 재측정 완료**(v2.9.1 역사 표 → `394f63c` 실측 기준선). 남아 있던 "기준선 ns 재측정은 별도 작업" 두 건을 이 커밋이 해소한다. 벤치 2종 추가 — `TimeoutScanBenchmarks`(1 Hz 스캔 본문과 허브당 타이머 wakeup 분리)와 `FirewallWrapperBenchmarks`(동기 완료 vs await 구현의 요청당 할당). 결과: 스캔 1k 3.44 µs·5k 19.7 µs·할당 0 B, wakeup 20.31 µs/허브/초(1k), 방화벽 래퍼는 두 구현 모두 104 B → **전역 스캐너 전환 보류**, **래퍼 병합 불필요**.
 
 - 2026-11-10 `IncomingDispatch` 벤치의 하네스 할당을 측정 구간 밖으로 이동(TCS·라우팅 델리게이트·수신 메시지를 `[GlobalSetup]` 필드로, 전용 세션·허브 사용 — 수신 벤치가 재는 것은 디스패치 경로뿐) + 할당 게이트에 수신 디스패치·`MaxPendingCalls` 상한 판정 2경로 추가(상한은 2026-11-10 실측 104 B·424 B + 50% 여유).
 - 2026-11-10 할당 예산 CI 게이트 신설(one-way·왕복·취소 토큰 3경로, `AllocationBudgetTests`) + 벤치 확장(생성 스텁 payload 3종·취소 토큰). 기준선 재측정은 별도 작업.
