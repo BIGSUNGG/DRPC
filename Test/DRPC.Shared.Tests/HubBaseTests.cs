@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Communication.Network.RUDP;
 using DRPC.Shared;
 using DRPC.Shared.Interface;
@@ -119,6 +120,49 @@ public class HubBaseTests
 
         hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(2u, Payload)); // the unlimited call accepts its response
         Assert.Equal(Payload, await infinite);
+    }
+
+    [Fact]
+    public async Task TimeoutTimer_IsReusedAcrossSendsAndReArmsAfterIdleParking()
+    {
+        // The send path no longer takes the timer lock when a timer is already alive (double-checked fast path), so
+        // the steady state must keep reusing one Timer instance. After idle parking a new timed call has to get a
+        // fresh timer and that timer still has to fire — a park that swallowed the wake-up would silently disable
+        // timeouts for every later call.
+        var session = new FakeSession();
+        using var hub = new TestHub(session) { RpcTimeout = TimeSpan.FromMinutes(1) };
+
+        var timerField = typeof(HubBase).GetField("_timeoutTimer",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+
+        // One long-lived timed call keeps a deadline-bounded wait registered for the whole reuse phase (with none
+        // left, the tick would legitimately park the timer between two sends).
+        Task<byte[]> keeper = hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered);
+        object timer = timerField.GetValue(hub)!;
+        Assert.NotNull(timer);
+
+        // Many sends while the timer is alive — the instance is reused instead of re-created per send.
+        for (uint callId = 2; callId <= 9; callId++)
+        {
+            Task<byte[]> call = hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered);
+            hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(callId, Payload));
+            Assert.Equal(Payload, await call);
+            Assert.Same(timer, timerField.GetValue(hub));
+        }
+
+        hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(1u, Payload));
+        Assert.Equal(Payload, await keeper);
+
+        // Idle parking (polled, no fixed sleep) — then re-activation by the next timed call.
+        await WaitUntilAsync(() => timerField.GetValue(hub) is null);
+
+        Task<byte[]> rearmed = hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered, TimeSpan.FromMilliseconds(50));
+        object freshTimer = timerField.GetValue(hub)!;
+        Assert.NotNull(freshTimer);
+        Assert.NotSame(timer, freshTimer); // a new timer, not the parked one
+
+        // The re-armed timer still scans: the 50ms per-call budget expires on the next 1s tick.
+        await Assert.ThrowsAsync<TimeoutException>(() => rearmed);
     }
 
     [Fact]
@@ -360,6 +404,96 @@ public class HubBaseTests
     {
         using var hub = new TestHub(new FakeSession());
         Assert.Throws<ArgumentOutOfRangeException>(() => hub.MaxConcurrentIncoming = -1);
+    }
+
+    [Fact]
+    public async Task MaxConcurrentIncoming_ResetWhileReceiving_AnswersEveryRequest()
+    {
+        // Regression (reset/dispose race): the setter disposed the semaphore while a receive that had already
+        // captured it was about to WaitAsync(0). The ObjectDisposedException was swallowed by the dispatch
+        // firewall, so the caller got no response and waited for its own timeout (a one-way request vanished
+        // silently). Every request must end with a response or an explicit error.
+        const int requestCount = 300;
+        var session = new FakeSession();
+        using var hub = new TestHub(session) { MaxConcurrentIncoming = 1 };
+        hub.Register(1, _ => Task.FromResult(Payload));
+
+        // One answer (response or error) per request, collected off the send hook so the assertion does not depend
+        // on the order the fake session records them in.
+        var answered = new ConcurrentDictionary<uint, byte>();
+        session.OnSend = message =>
+        {
+            switch (message)
+            {
+                case ProcedureCallResponseMessage response:
+                    answered.TryAdd(response.CallId, 0);
+                    break;
+                case ProcedureCallErrorMessage error:
+                    answered.TryAdd(error.CallId, 0);
+                    break;
+            }
+
+            return true;
+        };
+
+        using var stop = new CancellationTokenSource();
+        Task resetter = Task.Run(() =>
+        {
+            int next = 1;
+            while (!stop.IsCancellationRequested)
+            {
+                hub.MaxConcurrentIncoming = next; // every set disposes the previous gate
+                next = next == 1 ? 4 : 1;
+            }
+        });
+
+        try
+        {
+            for (uint callId = 1; callId <= requestCount; callId++)
+            {
+                hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(callId, 1, Payload));
+            }
+
+            // 300 requests in, 300 answers out — a dropped request never completes this condition.
+            await WaitUntilAsync(() => answered.Count == requestCount);
+        }
+        finally
+        {
+            stop.Cancel();
+            await resetter;
+        }
+    }
+
+    [Fact]
+    public async Task MaxConcurrentIncoming_GateDisposedAfterCapture_StillAnswersTheRequest()
+    {
+        // Deterministic reproduction of the same window: the receive path has already captured the gate reference
+        // when the setter disposes it (exactly "captured, then disposed"). Before the fix the disposal exception
+        // escaped into the dispatch firewall, so the request was dropped without a response.
+        var session = new FakeSession();
+        using var hub = new TestHub(session) { MaxConcurrentIncoming = 1 };
+
+        int invoked = 0;
+        hub.Register(1, _ =>
+        {
+            Volatile.Write(ref invoked, 1);
+            return Task.FromResult(Payload);
+        });
+
+        var gateField = typeof(HubBase).GetField("_incomingGate",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        ((SemaphoreSlim)gateField.GetValue(hub)!).Dispose(); // the captured reference is now disposed
+
+        // One-way request — dropped silently before the fix (no response channel to notice the loss on).
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(0u, 1, Payload));
+        await WaitUntilAsync(() => Volatile.Read(ref invoked) != 0);
+
+        // Reliable request — must still receive its response instead of hanging until the caller's timeout.
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(1u, 1, Payload));
+        await WaitUntilAsync(() => session.Sent.OfType<ProcedureCallResponseMessage>().Any());
+
+        ProcedureCallResponseMessage response = Assert.Single(session.Sent.OfType<ProcedureCallResponseMessage>());
+        Assert.Equal(1u, response.CallId);
     }
 
     [Fact]

@@ -110,7 +110,7 @@ public abstract class ServerHub<TSPD, TCPD> : HubBase<TSPD, TCPD> { /* 위와 �
 | 멤버 | 의미 |
 | ------ | ------ |
 | `TimeSpan RpcTimeout { get; set; }` | 기본 30초. `Timeout.InfiniteTimeSpan`·0 이하는 무제한. 만료는 `TimeoutException`(만료 보고 문구는 그 호출에 실제 적용된 예산을 말한다). ticks 를 volatile 저장해 32비트 플랫폼(IL2CPP) 티어 방지. 만료 스캔 타이머(1Hz)는 시간 제한 대기가 하나도 없으면 주차한다(무제한 대기만 남아도 — 다음 시간 제한 호출 시 재생성) |
-| `int MaxConcurrentIncoming { get; set; }` | 기본 0(무제한). 초과 시 non-one-way 는 `Overloaded` 오류, one-way 은 drop. **연결 직후·유휴 시에만 설정** |
+| `int MaxConcurrentIncoming { get; set; }` | 기본 0(무제한). 초과 시 non-one-way 는 `Overloaded` 오류, one-way 은 drop. **연결 직후·유휴 시에만 설정** — 재설정과 겹친 in-flight 요청은 그 1건만 상한을 건너뛰고 정상 처리된다(과거에는 응답 없이 매달렸다) |
 | `DisconnectReason? LastDisconnectReason { get; }` | 관측된 마지막 끊김 사유(끊김 전 null) — `Disconnected` 핸들러 안에서 읽는다. `FlowControl` = 수신 미처리 상한 단결(백프레셔 신호, 형제 제안 P4) |
 | `bool IsDisconnected { get; }` | `Disconnected` 이벤트가 이미 발화했는지. 이벤트는 허브 수명당 1회라 **구독 이전에 끊긴 허브는 이벤트를 받을 수 없다** — 리스너(`RpcHost`)의 즉시 회수·늦은 구독자의 사전 검사용 관측 신호 |
 | `bool SendErrorDetails { get; set; } = true` | `Unhandled` 오류의 원격 응답에 예외 상세 실을지(기본 true·기존 동작). false면 고정 문구 전송 — 인터넷 노출 엔드포인트 권장. 서버측 Trace 기록은 항상 유지 |

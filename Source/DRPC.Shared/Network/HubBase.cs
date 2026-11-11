@@ -75,8 +75,19 @@ public abstract class HubBase : IHubBase, IDisposable
     Timer? _timeoutTimer;
     readonly object _timeoutTimerGate = new();
 
+    /// <summary>
+    /// Approximate number of entries in <see cref="_pendingCalls"/> with a bounded deadline (deadline &gt; 0). The
+    /// timeout scan's parking decision reads this counter instead of enumerating the wait table under
+    /// <see cref="_timeoutTimerGate"/> — that enumeration held the lock for a full bucket scan, serializing every
+    /// sender behind the 1 Hz tick. A concurrent completion can make it briefly overstate the table, which only
+    /// defers the parking decision to the next tick (the timer is never returned while a timed wait is registered).
+    /// </summary>
+    int _timedPendingCount;
+
     SemaphoreSlim? _incomingGate;
     int _maxConcurrentIncoming;
+
+    /// <summary>Serializes gate publication (<see cref="MaxConcurrentIncoming"/>, <see cref="Dispose"/>) — never taken by the receive path.</summary>
     readonly object _incomingGateLock = new();
 
     int _maxPendingCalls;
@@ -91,7 +102,9 @@ public abstract class HubBase : IHubBase, IDisposable
     public bool SendErrorDetails { get; set; } = true;
 
     int _disconnectRaised;
-    bool _disposed;
+
+    /// <summary>Volatile so a sender's double-checked timer creation observes <see cref="Dispose"/> promptly (no timer re-created after shutdown).</summary>
+    volatile bool _disposed;
 
     /// <summary>
     /// The maximum wait for an outgoing RPC response. Default 30 seconds. <see cref="Timeout.InfiniteTimeSpan"/>
@@ -110,10 +123,13 @@ public abstract class HubBase : IHubBase, IDisposable
     /// The cap on concurrent incoming processing. 0 (default) means unlimited. When exceeded, non-one-way
     /// requests receive a <see cref="RpcErrorCode.Overloaded"/> error and one-way requests are dropped.
     /// </summary>
-    /// <remarks>Set right after connecting or while idle. Re-arming the semaphore against in-flight executions is not supported.</remarks>
+    /// <remarks>Set right after connecting or while idle. Re-arming the semaphore against in-flight executions is not supported:
+    /// executions already under way keep their old slot and the new cap applies from the next request on. A request that overlaps
+    /// a reset (its gate was disposed between the read and the wait) skips the cap and is processed normally — answering it
+    /// outranks the limit. It used to be dropped without any response, leaving the caller waiting for its own timeout.</remarks>
     public int MaxConcurrentIncoming
     {
-        get => _maxConcurrentIncoming;
+        get => Volatile.Read(ref _maxConcurrentIncoming);
         set
         {
             if (value < 0)
@@ -121,11 +137,16 @@ public abstract class HubBase : IHubBase, IDisposable
                 throw new ArgumentOutOfRangeException(nameof(value));
             }
 
+            SemaphoreSlim? next = value > 0 ? new SemaphoreSlim(value, value) : null;
             lock (_incomingGateLock)
             {
-                _maxConcurrentIncoming = value;
-                _incomingGate?.Dispose();
-                _incomingGate = value > 0 ? new SemaphoreSlim(value, value) : null;
+                // Publish the new gate before disposing the previous one: the receive path reads the reference
+                // without the lock, so publishing first keeps the disposed-reference window as short as possible
+                // (the receive path tolerates it either way — see ProcessRequestCoreAsync).
+                SemaphoreSlim? previous = _incomingGate;
+                Volatile.Write(ref _incomingGate, next);
+                Volatile.Write(ref _maxConcurrentIncoming, value);
+                previous?.Dispose();
             }
         }
     }
@@ -251,12 +272,26 @@ public abstract class HubBase : IHubBase, IDisposable
         TimeSpan effectiveTimeout = timeout ?? RpcTimeout;
         long deadline = ComputeDeadlineUtcTicks(effectiveTimeout);
 
-        if (!_pendingCalls.TryAdd(callId, new PendingCall(waitResponse, deadline, effectiveTimeout)))
+        // Counted BEFORE the entry becomes visible to the timeout scan. Counting after the add opened a window where
+        // the scan could remove the entry and decrement a counter that had not been incremented yet — an under-count
+        // that let the scan park the timer while another timed wait was registered, leaving that wait permanently
+        // un-timed-out. Over-counting briefly is harmless: it only delays the park by one tick.
+        Interlocked.Increment(ref _pendingCount);
+        if (deadline > 0)
         {
-            throw new InvalidOperationException($"The call id {callId} is already in use.");
+            Interlocked.Increment(ref _timedPendingCount);
         }
 
-        Interlocked.Increment(ref _pendingCount);
+        if (!_pendingCalls.TryAdd(callId, new PendingCall(waitResponse, deadline, effectiveTimeout)))
+        {
+            Interlocked.Decrement(ref _pendingCount);
+            if (deadline > 0)
+            {
+                Interlocked.Decrement(ref _timedPendingCount);
+            }
+
+            throw new InvalidOperationException($"The call id {callId} is already in use.");
+        }
 
         CancellationTokenRegistration cancellation = default;
         try
@@ -268,7 +303,7 @@ public abstract class HubBase : IHubBase, IDisposable
                 {
                     if (_pendingCalls.TryRemove(callId, out var cancelled))
                     {
-                        Interlocked.Decrement(ref _pendingCount);
+                        ReleasePendingCounters(cancelled);
                         cancelled.Tcs.TrySetCanceled(cancellationToken);
                     }
                 });
@@ -289,9 +324,9 @@ public abstract class HubBase : IHubBase, IDisposable
 
             // Decrement only when this call actually removed the entry — a response/timeout/cancel that won the
             // race already decremented (a second decrement would inflate the effective cap).
-            if (_pendingCalls.TryRemove(callId, out _))
+            if (_pendingCalls.TryRemove(callId, out var removed))
             {
-                Interlocked.Decrement(ref _pendingCount);
+                ReleasePendingCounters(removed);
             }
         }
     }
@@ -307,19 +342,32 @@ public abstract class HubBase : IHubBase, IDisposable
     }
 
     /// <summary>One shared scan timer (1s tick). No per-call CTS is ever created.</summary>
+    /// <remarks>
+    /// Double-checked: a live timer needs no action, so the steady state (every send with a timer already running)
+    /// does not touch <see cref="_timeoutTimerGate"/> at all. Only creation — and the idle park in
+    /// <see cref="ParkTimeoutTimerIfIdle"/> — takes the lock.
+    /// </remarks>
     void EnsureTimeoutTimer()
     {
+        if (Volatile.Read(ref _timeoutTimer) is not null)
+        {
+            return;
+        }
+
         lock (_timeoutTimerGate)
         {
-            if (_timeoutTimer != null || _disposed)
+            // Re-checked under the lock: the parker can null the field between the fast-path read and here.
+            if (_timeoutTimer is not null || _disposed)
             {
                 return;
             }
 
-            _timeoutTimer = new Timer(static state => ((HubBase)state!).ScanTimeouts(), this,
-                dueTime: 1000, period: 1000);
+            Volatile.Write(ref _timeoutTimer, CreateTimeoutTimer());
         }
     }
+
+    Timer CreateTimeoutTimer()
+        => new(static state => ((HubBase)state!).ScanTimeouts(), this, dueTime: 1000, period: 1000);
 
     void ScanTimeouts()
     {
@@ -334,41 +382,77 @@ public abstract class HubBase : IHubBase, IDisposable
 
             if (_pendingCalls.TryRemove(pair.Key, out var pending))
             {
-                Interlocked.Decrement(ref _pendingCount);
+                ReleasePendingCounters(pending);
                 pending.Tcs.TrySetException(
                     new TimeoutException($"RPC call {pair.Key} timed out after {pending.EffectiveTimeout}."));
             }
         }
 
-        // Idle parking — when no deadline-bounded wait (deadline > 0) remains, return the timer. Peers with
-        // only unlimited (long-poll) calls also park (unlimited calls are not scanned, so ticks would be pure
-        // overhead). This kills both the idle cost of a 1 Hz tick lingering for the server's lifetime after a
-        // single reverse call, and the leak where a missed Dispose pins the hub via the timer. The condition is
-        // re-evaluated inside the gate — judging from the stale scan-loop value would open a re-creation race
-        // with EnsureTimeoutTimer right after a TryAdd (both take the same lock, so the in-gate decision
-        // serializes the handoff).
+        ParkTimeoutTimerIfIdle();
+    }
+
+    /// <summary>
+    /// Idle parking — when no deadline-bounded wait (deadline &gt; 0) remains, return the timer. Peers with only
+    /// unlimited (long-poll) calls also park (unlimited calls are not scanned, so ticks would be pure overhead).
+    /// This kills both the idle cost of a 1 Hz tick lingering for the server's lifetime after a single reverse
+    /// call, and the leak where a missed Dispose pins the hub via the timer.
+    /// </summary>
+    /// <remarks>
+    /// Lock order: <see cref="_timeoutTimerGate"/> only, and only for the park decision — the wait table is never
+    /// enumerated here (that scan under the same lock serialized every sender behind the tick). The decision reads
+    /// <see cref="_timedPendingCount"/>. The add site counts before publishing the entry and rolls back if the add
+    /// fails, so the count can only be transiently high (one tick's delay) — never low while a wait is registered,
+    /// which is what would strand a timeout. The remove sites decrement once, after a successful removal.
+    /// Park/re-create race: <see cref="EnsureTimeoutTimer"/> re-checks the field inside this lock, and the field is
+    /// nulled here before the old timer is disposed. The residual case is a sender whose lock-free fast path read a
+    /// live timer while this park was in flight and whose timed wait was registered after the counter check — the
+    /// re-check below sees that wait and re-arms, so a registered timed call can never be left without a timer.
+    /// </remarks>
+    void ParkTimeoutTimerIfIdle()
+    {
         lock (_timeoutTimerGate)
         {
-            if (_timeoutTimer is not null && !HasTimedPendingCall())
+            if (_disposed)
             {
-                _timeoutTimer.Dispose();
-                _timeoutTimer = null;
+                return;
+            }
+
+            Timer? timer = _timeoutTimer;
+            if (Volatile.Read(ref _timedPendingCount) > 0)
+            {
+                // A timed wait exists, so a timer must exist: re-arm when it is missing instead of returning, which
+                // would strand that wait without a timeout.
+                if (timer is null)
+                {
+                    Volatile.Write(ref _timeoutTimer, CreateTimeoutTimer());
+                }
+
+                return;
+            }
+
+            if (timer is null)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _timeoutTimer, null);
+            timer.Dispose();
+
+            if (Volatile.Read(ref _timedPendingCount) > 0)
+            {
+                Volatile.Write(ref _timeoutTimer, CreateTimeoutTimer());
             }
         }
     }
 
-    /// <summary>Whether at least one deadline-bounded wait (deadline &gt; 0) remains. Parking decision — called inside the gate to serialize against races.</summary>
-    bool HasTimedPendingCall()
+    /// <summary>Returns a removed wait entry's counters — called only after a successful removal, so each entry is counted out exactly once.</summary>
+    void ReleasePendingCounters(PendingCall removed)
     {
-        foreach (var pair in _pendingCalls)
+        Interlocked.Decrement(ref _pendingCount);
+        if (removed.DeadlineUtcTicks > 0)
         {
-            if (pair.Value.DeadlineUtcTicks > 0)
-            {
-                return true;
-            }
+            Interlocked.Decrement(ref _timedPendingCount);
         }
-
-        return false;
     }
 
     uint AllocateCallId()
@@ -416,21 +500,37 @@ public abstract class HubBase : IHubBase, IDisposable
     {
         bool oneWay = IsOneWay(message);
 
-        SemaphoreSlim? gate;
-        lock (_incomingGateLock)
-        {
-            gate = _incomingGate;
-        }
+        // Lock-free reference read: the setter publishes the new gate before disposing the previous one, so the
+        // captured reference is either live or disposed (the rare case handled in the wait below).
+        SemaphoreSlim? gate = Volatile.Read(ref _incomingGate);
+        bool slotHeld = false;
+        bool gateSkipped = false;
 
-        if (gate != null && !await gate.WaitAsync(0).ConfigureAwait(false))
+        if (gate is not null)
         {
-            if (!oneWay)
+            try
             {
-                await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
-                    "Hub is at MaxConcurrentIncoming capacity.", ResolveMode(message.MethodId)).ConfigureAwait(false);
+                slotHeld = await gate.WaitAsync(0).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                // A MaxConcurrentIncoming reset disposed this gate between the read above and the wait. Answering
+                // the caller outranks the cap: run this request without a slot (the new setting applies from the
+                // next request). Letting the exception escape would drop the response — the caller would wait for
+                // its own timeout and a one-way request would vanish silently.
+                gateSkipped = true;
             }
 
-            return;
+            if (!slotHeld && !gateSkipped)
+            {
+                if (!oneWay)
+                {
+                    await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
+                        "Hub is at MaxConcurrentIncoming capacity.", ResolveMode(message.MethodId)).ConfigureAwait(false);
+                }
+
+                return;
+            }
         }
 
         try
@@ -501,13 +601,16 @@ public abstract class HubBase : IHubBase, IDisposable
         }
         finally
         {
-            try
+            if (slotHeld)
             {
-                gate?.Release();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Hub Dispose or a MaxConcurrentIncoming reset disposed the gate while a slot was held — normal shutdown race.
+                try
+                {
+                    gate!.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Hub Dispose or a MaxConcurrentIncoming reset disposed the gate while a slot was held — normal shutdown race.
+                }
             }
         }
     }
@@ -542,7 +645,7 @@ public abstract class HubBase : IHubBase, IDisposable
     {
         if (_pendingCalls.TryRemove(message.CallId, out var pending))
         {
-            Interlocked.Decrement(ref _pendingCount);
+            ReleasePendingCounters(pending);
             pending.Tcs.TrySetResult(message.ReturnData);
         }
     }
@@ -552,7 +655,7 @@ public abstract class HubBase : IHubBase, IDisposable
     {
         if (_pendingCalls.TryRemove(message.CallId, out var pending))
         {
-            Interlocked.Decrement(ref _pendingCount);
+            ReleasePendingCounters(pending);
             pending.Tcs.TrySetException(new RpcFaultException(message.CallId, message.ErrorCode, message.Message));
         }
     }
@@ -564,7 +667,7 @@ public abstract class HubBase : IHubBase, IDisposable
         {
             if (_pendingCalls.TryRemove(pair.Key, out var pending))
             {
-                Interlocked.Decrement(ref _pendingCount);
+                ReleasePendingCounters(pending);
                 pending.Tcs.TrySetException(reason);
             }
         }
@@ -644,16 +747,18 @@ public abstract class HubBase : IHubBase, IDisposable
 
         lock (_timeoutTimerGate)
         {
-            _timeoutTimer?.Dispose();
-            _timeoutTimer = null;
+            Timer? timer = _timeoutTimer;
+            Volatile.Write(ref _timeoutTimer, null);
+            timer?.Dispose();
         }
 
         Disconnect();
 
         lock (_incomingGateLock)
         {
-            _incomingGate?.Dispose();
-            _incomingGate = null;
+            SemaphoreSlim? gate = _incomingGate;
+            Volatile.Write(ref _incomingGate, null);
+            gate?.Dispose();
         }
     }
 }
