@@ -12,21 +12,20 @@ namespace DRPC.Shared.Tests;
 /// </summary>
 public class AllocationBudgetTests
 {
-    // Budgets are the measured per-call figures (2026-11-10, net10.0, loopback fake session) plus 50% headroom, so a
+    // Budgets are the measured per-call figures (2026-11-11, net10.0, loopback fake session) plus 50% headroom, so a
     // regression that doubles a path fails while a runtime-side constant change does not. Measured: one-way 32 B,
-    // roundtrip 424 B, roundtrip with a live token 488 B — each test also prints what it measured, so the number can be
+    // roundtrip 352 B, roundtrip with a live token 416 B — each test also prints what it measured, so the number can be
     // re-derived instead of trusted. Bytes per call (not time) keeps the gate deterministic: CI does not run benchmarks.
     const long OneWayBudgetBytes = 48;
 
     const long RoundtripBudgetBytes = 528;
 
-    // A live token adds the per-call registration to the roundtrip: the capturing closure plus the CTS callback node
-    // and its bookkeeping (measured at 64 B over the plain roundtrip on 2026-11-10).
+    // The token path measured 416 B in the 2026-11-11 baseline (Document/03-Reference/Performance.md, commit 394f63c).
     const long CancellableRoundtripBudgetBytes = 624;
 
-    // Both were measured on 2026-11-10 (net10.0, loopback fake session) and then given the same 50% headroom as the
+    // Both were measured on 2026-11-11 (net10.0, loopback fake session) and then given the same 50% headroom as the
     // send paths: the receive path measured 104 B (one response message plus the implementation's Task<byte[]>), and
-    // the pending-cap roundtrip measured 424 B — identical to the plain roundtrip, because the cap check is an
+    // the pending-cap roundtrip measured 352 B — identical to the plain roundtrip, because the cap check is an
     // Interlocked read and a comparison. Each test prints its own measurement, so the budgets can be re-derived.
     const long IncomingDispatchBudgetBytes = 160;
 
