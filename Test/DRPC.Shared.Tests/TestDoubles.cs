@@ -11,8 +11,25 @@ namespace DRPC.Shared.Tests;
 /// </summary>
 internal sealed class FakeSession : ISession
 {
-    public List<object> Sent { get; } = new();
-    public List<SendOptions?> SentOptions { get; } = new();
+    // Snapshots, not live lists: inbound dispatch is fire-and-forget, so several handler tasks append here while the
+    // test enumerates. A bare List<object> lost or corrupted entries under that race (48 concurrent responses could
+    // leave the count short), which made the tests fail on a busy machine with no product defect behind it.
+    readonly List<object> _sent = new();
+    readonly List<SendOptions?> _sentOptions = new();
+    readonly object _sentGate = new();
+
+    /// <summary>Messages sent so far, as a stable copy taken under the writer lock.</summary>
+    public IReadOnlyList<object> Sent
+    {
+        get { lock (_sentGate) { return _sent.ToArray(); } }
+    }
+
+    /// <summary>Options of the messages sent so far, in the same order.</summary>
+    public IReadOnlyList<SendOptions?> SentOptions
+    {
+        get { lock (_sentGate) { return _sentOptions.ToArray(); } }
+    }
+
     public int DisconnectCount { get; private set; }
     public Func<object, bool>? OnSend { get; set; }
 
@@ -20,8 +37,12 @@ internal sealed class FakeSession : ISession
 
     public Task SendAsync(object message, SendOptions? options)
     {
-        Sent.Add(message);
-        SentOptions.Add(options);
+        lock (_sentGate)
+        {
+            _sent.Add(message);
+            _sentOptions.Add(options);
+        }
+
         OnSend?.Invoke(message);
         return Task.CompletedTask;
     }
@@ -38,12 +59,18 @@ internal sealed class FakeSession : ISession
     public void RaiseDisconnected(DisconnectReason reason = DisconnectReason.Remote)
         => Disconnected?.Invoke(this, new DisconnectedEventArgs(reason));
 
-    public T Expect<T>(int index) => (T)Sent[index];
+    public T Expect<T>(int index)
+    {
+        lock (_sentGate) { return (T)_sent[index]; }
+    }
 
     public void Clear()
     {
-        Sent.Clear();
-        SentOptions.Clear();
+        lock (_sentGate)
+        {
+            _sent.Clear();
+            _sentOptions.Clear();
+        }
     }
 
     public void Dispose()

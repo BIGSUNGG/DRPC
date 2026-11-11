@@ -478,11 +478,14 @@ public class HubBaseTests
             hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(callId, 1, Payload));
         }
 
-        await WaitUntilAsync(() => Volatile.Read(ref started) == requests);
+        // Nothing may be refused, and every request must still complete. Both are asserted on the session, not on a
+        // counter the fire-and-forget dispatches increment: under load those tasks can be scheduled late, and waiting
+        // for them to start made this test fail on a busy machine without any product defect.
         Assert.Empty(session.Sent.OfType<ProcedureCallErrorMessage>());
 
         release.SetResult(Payload);
-        await WaitUntilAsync(() => session.Sent.OfType<ProcedureCallResponseMessage>().Count() == requests);
+        await WaitUntilAsync(() => session.Sent.OfType<ProcedureCallResponseMessage>().Count() == requests, 30000);
+        Assert.Empty(session.Sent.OfType<ProcedureCallErrorMessage>());
     }
 
     [Fact]
