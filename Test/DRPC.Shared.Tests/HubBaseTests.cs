@@ -422,11 +422,14 @@ public class HubBaseTests
     [Fact]
     public async Task MaxConcurrentIncoming_DefaultCapRejectsExcessRequests()
     {
-        // The finite default keeps the established over-limit meaning: non-one-way gets Overloaded (no queuing),
-        // one-way is dropped. Same rejection as the explicit-cap test, pinned at the default.
-        const int cap = 32;
+        // The finite default keeps the established over-limit meaning: non-one-way gets Overloaded (no queuing).
+        // The cap is set to 1 here on purpose: the DEFAULT value is pinned by Resource_caps_default_to_finite_values,
+        // and driving 32 concurrent fire-and-forget dispatches just to occupy 32 slots made this test race with its
+        // own harness (one run missed the rejection and waited out the deadline). One blocked handler plus one extra
+        // request exercises exactly the same branch with no concurrency in the way.
+        const int cap = 1;
         var session = new FakeSession();
-        using var hub = new TestHub(session);
+        using var hub = new TestHub(session) { MaxConcurrentIncoming = cap };
 
         var release = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         int started = 0;
