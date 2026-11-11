@@ -542,6 +542,32 @@ public class RudpLoopbackTests
     }
 
     [Fact]
+    public async Task Collection_of_nullable_elements_caps_the_count_before_the_byte_bound()
+    {
+        int port = NextPort();
+        await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+
+        // methodId 18 = CountPresent(List<decimal?>). A null Nullable<decimal> element costs one wire byte (the presence
+        // flag) but still occupies a 20-byte struct slot, so a prefix-only frame of 2,000,000 (2,000,000 × 20 bytes
+        // = 40 MB) would pass the remaining-byte bound and force that allocation. The absolute count cap must reject it
+        // first — the byte bound alone cannot.
+        using (var rogue = await RpcClient.ConnectAsync("127.0.0.1", port, Key,
+            channel => new RogueClientHub(hub => HubSessionFactory.CreateRudpSession(channel, hub))))
+        {
+            RpcFaultException fault = await Assert.ThrowsAsync<RpcFaultException>(
+                () => Within(rogue.ProbeAsync(18, BitConverter.GetBytes(2_000_000))));
+            Assert.Equal(RpcErrorCode.Unhandled, fault.ErrorCode);
+            Assert.Contains("element count limit", fault.Message);
+        }
+
+        // The cap did not break the legal contract, and the server survived the hostile frame.
+        E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
+        Assert.Equal(2, await Within(client.CountPresentAsync(new List<decimal?> { 1m, null, 3m })));
+        Assert.Equal(3, await Within(client.AddAsync(1, 2)));
+        client.Dispose();
+    }
+
+    [Fact]
     public async Task Validation_pass_runs_implementation()
     {
         var (_, client, handle) = await PairAsync();

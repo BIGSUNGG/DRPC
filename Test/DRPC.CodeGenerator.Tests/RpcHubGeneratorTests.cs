@@ -279,10 +279,11 @@ public class RpcHubGeneratorTests
     }
 
     [Fact]
-    public void User_constructor_calling_registration_through_base_has_no_DRPCGEN012()
+    public void User_constructor_calling_registration_through_base_hub_reports_DRPCGEN012()
     {
-        // A `base.`-qualified call into a helper declared on a user base hub resolves to that base type — the hub's
-        // base chain counts as "the hub's methods", so the derived constructor is not flagged.
+        // A `base.`-qualified call into a helper declared on a base hub does not register the derived hub: the helper
+        // runs the base hub's generated RegisterRpcHandlers(), which publishes the base hub's {Method}_Requested
+        // delegates. The derived hub's own implementation would never run, so the derived constructor is flagged.
         var result = GeneratorHarness.Run("""
             using DRPC;
             using DRPC.Server.Network;
@@ -328,15 +329,18 @@ public class RpcHubGeneratorTests
             }
             """);
 
-        Assert.DoesNotContain("DRPCGEN012", result.Diagnostics.Select(static d => d.Id));
+        Diagnostic registration = Assert.Single(result.WithId("DRPCGEN012"));
+        // Anchored at the derived constructor — the one that forwards to the base helper.
+        Assert.Contains("base.Init();",
+            registration.Location.SourceTree!.GetText().ToString(registration.Location.SourceSpan));
     }
 
     [Fact]
-    public void Derived_hub_constructor_forwarding_to_base_hub_has_no_DRPCGEN012()
+    public void Derived_hub_constructor_forwarding_to_base_hub_reports_DRPCGEN012()
     {
-        // A derived hub cannot inherit its base hub's constructor, so `: base(sessionFactory)` with an empty body is its
-        // natural form. The base hub's generated constructor already publishes the same MethodId table for the same
-        // closed contract, so forwarding registers the derived hub's inbound handlers — no diagnostic.
+        // The generator emits {Method}_Requested per hub, so a base hub's registration table holds the base hub's
+        // delegates. `: base(sessionFactory)` with an empty body therefore leaves the derived hub's implementations
+        // unregistered — historically silent (no diagnostic, no runtime warning), so it is now an error.
         var result = GeneratorHarness.Run("""
             using DRPC;
             using DRPC.Server.Network;
@@ -379,7 +383,71 @@ public class RpcHubGeneratorTests
             }
             """);
 
+        Diagnostic registration = Assert.Single(result.WithId("DRPCGEN012"));
+        Assert.Equal(DiagnosticSeverity.Error, registration.Severity);
+        Assert.Contains("RegisterRpcHandlers", registration.GetMessage());
+    }
+
+    [Fact]
+    public void Derived_hub_calling_its_own_RegisterRpcHandlers_has_no_DRPCGEN012_and_publishes_its_own_table()
+    {
+        // The supported shape for a derived hub: call its own RegisterRpcHandlers() so the published table holds the
+        // derived hub's delegates. Both hubs emit the method, so the derived one's presence is pinned positionally
+        // (after its own partial class header).
+        var result = GeneratorHarness.Run("""
+            using DRPC;
+            using DRPC.Server.Network;
+            using DRPC.Shared.Interface;
+            using DRPC.Shared.Network;
+            using Communication.Shared.Sessions;
+            using MessageProtocol;
+            using System;
+            using System.Collections.Generic;
+            using System.Threading.Tasks;
+
+            public interface ITestServerProcedures : IServerProcedureDeclarations
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);
+            }
+
+            public interface ITestClientProcedures : IClientProcedureDeclarations
+            {
+            }
+
+            public partial class TestBaseHub : ServerHub<ITestServerProcedures, ITestClientProcedures>
+            {
+                public TestBaseHub(Func<HubBase, ISession> sessionFactory)
+                    : base(sessionFactory)
+                {
+                    RegisterRpcHandlers();
+                }
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+            }
+
+            public partial class TestDerivedHub : TestBaseHub
+            {
+                public TestDerivedHub(Func<HubBase, ISession> sessionFactory)
+                    : base(sessionFactory)
+                {
+                    RegisterRpcHandlers();
+                }
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+            }
+            """);
+
         Assert.DoesNotContain("DRPCGEN012", result.Diagnostics.Select(static d => d.Id));
+
+        const string derivedHeader = "public partial class TestDerivedHub";
+        int derivedAt = result.GeneratedSource.IndexOf(derivedHeader, StringComparison.Ordinal);
+        Assert.True(derivedAt >= 0);
+        string derivedSource = result.GeneratedSource.Substring(derivedAt);
+        Assert.Contains("protected void RegisterRpcHandlers()", derivedSource);
+        Assert.Contains("SetMethodTable(__actions, __modes);", derivedSource);
+        Assert.Contains("__actions.Add(1, Add_Requested);", derivedSource);
+        // One registration method per hub — the derived hub is not relying on the base's.
+        Assert.Equal(2, result.GeneratedSource.Split("protected void RegisterRpcHandlers()").Length - 1);
     }
 
     [Fact]
@@ -576,12 +644,12 @@ public class RpcHubGeneratorTests
     [InlineData("long", 8, false)]
     [InlineData("decimal", 16, false)]
     [InlineData("string", 4, true)]
-    [InlineData("int?", 1, false)]
+    [InlineData("int?", 1, true)]
     [InlineData("TestColor", 4, false)]
     [InlineData("List<int>", 4, true)]
     [InlineData("EmptyPing", 1, true)]
     public void Collection_read_bounds_each_element_type_by_its_minimum_wire_size(string elementType, int minimumBytes,
-        bool referenceElement)
+        bool countCapped)
     {
         // The byte bound is only sound if the per-element minimum is right, so the emitted multiplier is pinned
         // per element shape. Enums bound by their underlying integer, Nullable<T> by its presence flag, and a
@@ -618,11 +686,12 @@ public class RpcHubGeneratorTests
         Assert.True(negativeAt < bytesAt);
         Assert.True(bytesAt < result.GeneratedSource.IndexOf(allocation, StringComparison.Ordinal));
 
-        // A count cap is only justified for reference elements, whose heap cost per element (8-byte reference plus
-        // an object header) is decoupled from payload bytes. Value elements must stay uncapped: a legal maximum
-        // frame can carry more than 2^20 of them (e.g. a List<bool> of ~1 MB), and rejecting those would be a
-        // contract regression.
-        if (referenceElement)
+        // A count cap is only justified where heap cost per element is decoupled from payload bytes: reference
+        // elements (8-byte reference plus an object header) and Nullable<T>, whose null instance costs the 1-byte
+        // presence flag on the wire while the container still allocates a full struct slot for it. Other value
+        // elements must stay uncapped: a legal maximum frame can carry more than 2^20 of them (e.g. a List<bool> of
+        // ~1 MB), and rejecting those would be a contract regression.
+        if (countCapped)
         {
             Assert.Contains(countCap, result.GeneratedSource);
             int capAt = result.GeneratedSource.IndexOf(countCap, StringComparison.Ordinal);
@@ -633,6 +702,40 @@ public class RpcHubGeneratorTests
         {
             Assert.DoesNotContain("1048576", result.GeneratedSource);
         }
+    }
+
+    [Fact]
+    public void Nullable_element_collection_caps_the_count_before_the_byte_bound()
+    {
+        // A null Nullable<T> element occupies one wire byte (the presence flag) but a full struct slot on the heap
+        // (20 bytes for decimal?). A 4 MB frame of 0x00 bytes therefore passes the byte bound with a count of 4M and
+        // would force a 4,194,304 × 20 bytes = 80 MB backing-store allocation, so the absolute count cap must be
+        // emitted — and must run before the byte bound that cannot bound it.
+        var result = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 7)] int Count(List<decimal?> values, decimal?[] numbers);"));
+
+        // __length1 = the List<decimal?> prefix, __length2 = the decimal?[] prefix. A `* 1` byte bound proves the
+        // element is bounded by its presence flag alone, which is exactly why the count cap is needed.
+        foreach (int depth in new[] { 1, 2 })
+        {
+            string negativeGuard = $"if (__length{depth} < 0)";
+            string countCap = $"if (__length{depth} > 1048576)";
+            string byteGuard = $"if ((long)__length{depth} * 1 > __rd.Remaining)";
+
+            int negativeAt = result.GeneratedSource.IndexOf(negativeGuard, StringComparison.Ordinal);
+            int capAt = result.GeneratedSource.IndexOf(countCap, StringComparison.Ordinal);
+            int bytesAt = result.GeneratedSource.IndexOf(byteGuard, StringComparison.Ordinal);
+
+            Assert.True(negativeAt >= 0);
+            Assert.True(capAt >= 0, $"count cap missing for __length{depth}");
+            Assert.True(bytesAt >= 0);
+            Assert.True(negativeAt < capAt);
+            Assert.True(capAt < bytesAt, $"the count cap must precede the byte bound for __length{depth}");
+        }
+
+        Assert.Contains(
+            "exceeds the element count limit (1048576).",
+            result.GeneratedSource);
     }
 
     [Fact]

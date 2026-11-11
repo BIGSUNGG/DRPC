@@ -201,7 +201,7 @@ internal static class RpcPayload
             string elementType = array.ElementType.ToDisplayString(Qualified);
             sb.AppendLine($"{indent}int __length{depth} = {Rd}.ReadInt32();");
             EmitCollectionLengthGuard(sb, indent, depth, MinimumElementWireSize(array.ElementType, references),
-                array.ElementType.IsReferenceType);
+                NeedsCountCap(array.ElementType));
             sb.AppendLine($"{indent}{target} = new {elementType}[__length{depth}];");
             sb.AppendLine($"{indent}for (int __i{depth} = 0; __i{depth} < __length{depth}; __i{depth}++)");
             sb.AppendLine($"{indent}{{");
@@ -224,7 +224,7 @@ internal static class RpcPayload
         {
             sb.AppendLine($"{indent}int __length{depth} = {Rd}.ReadInt32();");
             EmitCollectionLengthGuard(sb, indent, depth, MinimumElementWireSize(element!, references),
-                element!.IsReferenceType);
+                NeedsCountCap(element!));
             sb.AppendLine($"{indent}{target} = new {type.ToDisplayString(Qualified)}(__length{depth});");
             sb.AppendLine($"{indent}for (int __i{depth} = 0; __i{depth} < __length{depth}; __i{depth}++)");
             sb.AppendLine($"{indent}{{");
@@ -251,17 +251,17 @@ internal static class RpcPayload
     /// Three limits are emitted, in this order:
     /// <list type="number">
     /// <item>A negative count is always rejected.</item>
-    /// <item>For a reference element type only, an absolute count cap (2^20). Such an element costs at least an
-    /// 8-byte reference plus an object header on the heap while occupying few wire bytes, so the byte bound below
-    /// would still admit an oversized allocation from a small frame. Value elements are deliberately not capped:
-    /// a legal maximum frame can carry more than 2^20 of them.</item>
+    /// <item>For an element type whose heap cost is decoupled from its wire cost (<see cref="NeedsCountCap"/>), an
+    /// absolute count cap (2^20). The byte bound below would still admit an oversized allocation from a small frame
+    /// for those. Other value elements are deliberately not capped: a legal maximum frame can carry more than 2^20
+    /// of them.</item>
     /// <item>For every element type, the remaining-byte bound
     /// (<c>(long)count × minimumElementBytes ≤ Remaining</c>), which is sound because each supported element
     /// occupies at least one wire byte.</item>
     /// </list>
     /// </summary>
     static void EmitCollectionLengthGuard(StringBuilder sb, string indent, int depth, int minimumElementBytes,
-        bool isReferenceElement)
+        bool needsCountCap)
     {
         string length = $"__length{depth}";
 
@@ -270,13 +270,14 @@ internal static class RpcPayload
         sb.AppendLine($"{indent}    throw new global::System.IO.InvalidDataException(\"Collection length prefix (\" + {length} + \") is negative.\");");
         sb.AppendLine($"{indent}}}");
 
-        if (isReferenceElement)
+        if (needsCountCap)
         {
             sb.AppendLine($"{indent}// A reference element amplifies heap cost per payload byte (at least an 8-byte reference plus");
-            sb.AppendLine($"{indent}// an object header), so the element count itself is capped. Value elements are not capped.");
+            sb.AppendLine($"{indent}// an object header), and a null Nullable<T> element costs one wire byte while still occupying a full");
+            sb.AppendLine($"{indent}// struct slot in the array/List backing store, so the byte bound alone cannot bound the count.");
             sb.AppendLine($"{indent}if ({length} > 1048576)");
             sb.AppendLine($"{indent}{{");
-            sb.AppendLine($"{indent}    throw new global::System.IO.InvalidDataException(\"Collection length prefix (\" + {length} + \") exceeds the reference-element count limit (1048576).\");");
+            sb.AppendLine($"{indent}    throw new global::System.IO.InvalidDataException(\"Collection length prefix (\" + {length} + \") exceeds the element count limit (1048576).\");");
             sb.AppendLine($"{indent}}}");
         }
 
@@ -287,6 +288,17 @@ internal static class RpcPayload
         sb.AppendLine($"{indent}    throw new global::System.IO.InvalidDataException(\"Collection length prefix (\" + {length} + \") exceeds the remaining payload (\" + {Rd}.Remaining + \").\");");
         sb.AppendLine($"{indent}}}");
     }
+
+    /// <summary>
+    /// Whether an absolute element-count cap is required for <paramref name="element"/>: a reference element (its heap
+    /// cost is at least an 8-byte reference plus an object header per payload byte) or <see cref="System.Nullable{T}"/>,
+    /// whose null instance costs only the 1-byte presence flag on the wire while the container still allocates a full
+    /// struct slot (e.g. 20 bytes for <c>decimal?</c>) for it. Any other value element is capped by the byte bound
+    /// instead, because a legal maximum frame can carry more than 2^20 of them.
+    /// </summary>
+    static bool NeedsCountCap(ITypeSymbol element)
+        => element.IsReferenceType ||
+           element is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T };
 
     /// <summary>
     /// The fewest wire bytes one element of <paramref name="type"/> can occupy (at least 1).

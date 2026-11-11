@@ -1,5 +1,6 @@
 using Communication.Network.RUDP;
 using DRPC.Shared;
+using DRPC.Shared.Interface;
 using DRPC.Shared.Message;
 using DRPC.Shared.Network;
 using Xunit;
@@ -502,6 +503,23 @@ public class HubBaseTests
 
         // The disconnect reason is readable inside the Disconnected handler (sibling proposal P4 — identifies FlowControl backpressure).
         Assert.Equal(Communication.Shared.Connection.DisconnectReason.FlowControl, observedInHandler);
+        Assert.Equal(Communication.Shared.Connection.DisconnectReason.FlowControl, hub.LastDisconnectReason);
+    }
+
+    [Fact]
+    public void NotifyDisconnected_through_IHubBase_records_the_reason()
+    {
+        // DRPCMessageHandler holds the hub as IHubBase, so HubBase must implement the interface's non-nullable
+        // DisconnectReason overload. A nullable-only class member does not implement it: the call would fall through to
+        // the interface's default implementation (which drops the cause), leaving LastDisconnectReason null in the real
+        // disconnection path while a concrete-typed unit test still passes.
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        IHubBase hubContract = hub;
+
+        hubContract.NotifyDisconnected(new InvalidOperationException("flow"),
+            Communication.Shared.Connection.DisconnectReason.FlowControl);
+
         Assert.Equal(Communication.Shared.Connection.DisconnectReason.FlowControl, hub.LastDisconnectReason);
     }
 

@@ -589,10 +589,22 @@ public abstract class HubBase : IHubBase, IDisposable
 
     /// <summary>Used by the inbound path (session events) to report a disconnection.</summary>
     public void NotifyDisconnected(Exception? reason)
-        => NotifyDisconnected(reason, null);
+        => NotifyDisconnectedCore(reason, null);
+
+    /// <summary>
+    /// Satisfies <see cref="IHubBase"/>'s non-nullable overload. Without it the class member does not implement the
+    /// interface, so <c>DRPCMessageHandler</c> (typed as <see cref="IHubBase"/>) would fall through to the interface's
+    /// default implementation and drop the cause. A <c>null</c> literal binds to the nullable overload only (a null
+    /// literal is not convertible to the non-nullable enum), so the two do not become ambiguous.
+    /// </summary>
+    public void NotifyDisconnected(Exception? reason, DisconnectReason disconnectReason)
+        => NotifyDisconnectedCore(reason, disconnectReason);
 
     /// <summary>Notifies with the disconnection cause recorded (when absent, <see cref="LastDisconnectReason"/> keeps its previous value).</summary>
     public void NotifyDisconnected(Exception? reason, DisconnectReason? disconnectReason)
+        => NotifyDisconnectedCore(reason, disconnectReason);
+
+    void NotifyDisconnectedCore(Exception? reason, DisconnectReason? disconnectReason)
     {
         if (disconnectReason is { } observed)
         {

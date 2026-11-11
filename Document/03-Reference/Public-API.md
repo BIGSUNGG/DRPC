@@ -120,6 +120,7 @@ public abstract class ServerHub<TSPD, TCPD> : HubBase<TSPD, TCPD> { /* 위와 �
 | `int MaxPendingCalls { get; set; }` | 기본 0(무제한). 응답 대기 중 outgoing 호출 상한 — 도달 시 새 호출은 즉시 `InvalidOperationException`(fail-fast). 검사·등록 경쟁으로 순간적 초과 가능(근사 강제) |
 | `event Action? Disconnected` | 끊김 1회(대기 호출은 이미 실패 처리된 뒤) |
 | `void Disconnect()` | 대기 취소 + 세션 끊김 + 이벤트 |
+| `void NotifyDisconnected(Exception? reason)` · `void NotifyDisconnected(Exception? reason, DisconnectReason disconnectReason)` · `void NotifyDisconnected(Exception? reason, DisconnectReason? disconnectReason)` | 수신 경로(세션 이벤트)가 호출. 사유가 있으면 `LastDisconnectReason` 에 기록한 뒤 대기 호출을 실패시키고 `Disconnected` 를 1회 발화. **비-널러블 오버로드가 `IHubBase` 구현**이므로 인터페이스 타입(`DRPCMessageHandler`)으로 호출해도 사유가 유실되지 않는다. `null` 리터럴은 널러블 오버로드로만 해석된다(비-널러블 enum 으로 변환 불가 — 모호성 없음) |
 | `void Dispose()` | `Disconnect()` + 타이머·세마포어 정리 |
 
 ## 생성기가 만드는 것 (허브마다)
@@ -199,7 +200,7 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | DRPCGEN003 | error | 지원 안 되는 타입·`ref/out`·제네릭 메서드·`Task` 반환·중복 메서드명(오버로드). **선언부 발동**: 허브 유무와 무관하게 계약을 선언한 어셈블리에서 매개변수·반환 검증(메서드 위치 진단). **엄격 규칙**: `[Message]`/`[GenericMessage]` 표시 속성이 없는 `IMessageSerializable<T>` 구현 타입도 거부. **스켈레톤**: 검증 실패 시에도 `_Implementation`/`_Validate` 정의 선언만 배출해 CS0759 후속 에러 벽 방지 |
 | DRPCGEN005 | error | 한 계약 안에서 MethodId 중복(명시 중복·이름 해시 충돌 포함) |
 | DRPCGEN006 | error | `OneWay = true` 인데 반환이 void 가 아님 |
-| DRPCGEN012 | error | 허브가 직접 선언한 생성자가 생성된 RPC 등록(`RegisterRpcHandlers()`)에 도달하지 않음 — 호출하거나 `: this(...)` 로 체인해야 한다(누락 시 등록표가 비어 모든 수신 호출이 `UnknownMethod`). 예외: 파생 허브가 `: base(<허브 ctor>)` 로 전달하는 경우(베이스 허브가 같은 닫힌 계약의 표를 게시)와 수신 메서드가 0개인 허브. 진단을 보고해도 생성 소스는 계속 방출된다 |
+| DRPCGEN012 | error | 허브가 직접 선언한 생성자가 생성된 RPC 등록(`RegisterRpcHandlers()`)에 도달하지 않음 — 호출하거나 `: this(...)` 로 체인해야 한다(누락 시 등록표가 비어 모든 수신 호출이 `UnknownMethod`). 예외: 수신 메서드가 0개인 허브. `: base(<DRPC 허브 ctor>)` 전달은 예외가 **아니다** — 등록표는 인스턴스 메서드를 가리키므로 베이스 허브의 등록표는 베이스 구현을 실행한다(파생 허브도 `RegisterRpcHandlers()`/`: this(...)` 필요). 진단을 보고해도 생성 소스는 계속 방출된다 |
 | DRPCGEN014 | error | 허브가 다른 타입 안에 중첩됨 — 생성기는 네임스페이스 범위 partial 로 허브를 확장하므로 중첩 허브는 완성될 수 없다. 톱레벨 타입으로 선언해야 한다 |
 | DRPCGEN013 | error | 명시한 `[RemoteProcedure(...)]` `methodId` 가 -1(자동) 도 0 이상도 아님 — `methodId must be -1 (auto) or a non-negative id`. 이전에는 조용히 이름 해시로 폴백했다. 검증 실패이므로 DRPCGEN010 과 같이 스켈레톤만 방출된다 |
 

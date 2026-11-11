@@ -90,6 +90,12 @@ public interface IServerProcedures : IServerProcedureDeclarations
     /// 않음을 고정한다.</summary>
     [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 17)]
     int CountPings(List<EmptyPing> pings);
+
+    /// <summary>`Nullable&lt;decimal&gt;` collection: a null element spends one wire byte (the presence flag) but still
+    /// occupies a full struct slot in the backing store, so the read guard's absolute count cap — not the byte bound —
+    /// is what bounds the allocation.</summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 18)]
+    int CountPresent(List<decimal?> values);
 }
 
 public interface IClientProcedures : IClientProcedureDeclarations
@@ -238,6 +244,9 @@ public partial class E2EServerHub : ServerHub<IServerProcedures, IClientProcedur
     private partial Task<int> SumArray_Implementation(int[] values) => Task.FromResult(values.Sum());
 
     private partial Task<int> CountPings_Implementation(List<EmptyPing> pings) => Task.FromResult(pings.Count);
+
+    private partial Task<int> CountPresent_Implementation(List<decimal?> values)
+        => Task.FromResult(values.Count(static value => value.HasValue));
 }
 
 /// <summary>
