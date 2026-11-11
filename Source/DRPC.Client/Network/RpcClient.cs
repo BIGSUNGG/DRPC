@@ -16,7 +16,8 @@ public static class RpcClient
     /// </summary>
     /// <param name="host">Server host name or address.</param>
     /// <param name="port">Server port.</param>
-    /// <param name="connectionKey">Shared connection key, or null for none. Both endpoints must agree.</param>
+    /// <param name="connectionKey">Shared connection key, or null for the transport layer's default key
+    /// (a public constant — not authentication). Both endpoints must agree.</param>
     /// <param name="hubFactory">Creates the hub from the connected channel.</param>
     /// <param name="cancellationToken">Cancels the connect attempt.</param>
     /// <exception cref="InvalidOperationException">Connection refused, host resolution failed, or retries exhausted.</exception>
@@ -37,7 +38,8 @@ public static class RpcClient
     /// </summary>
     /// <param name="host">Server host name or address.</param>
     /// <param name="port">Server port.</param>
-    /// <param name="connectionKey">Shared connection key, or null for none. Both endpoints must agree.</param>
+    /// <param name="connectionKey">Shared connection key, or null for the transport layer's default key
+    /// (a public constant — not authentication). Both endpoints must agree.</param>
     /// <param name="connectTimeoutMs">Connect timeout in milliseconds; 0 or less for the transport default.</param>
     /// <param name="hubFactory">Creates the hub from the connected channel.</param>
     /// <param name="cancellationToken">Cancels the connect attempt.</param>
@@ -110,6 +112,25 @@ public static class RpcClient
         }
 
         IMessageChannel channel = connector.Channel;
-        return hubFactory(channel);
+        try
+        {
+            return hubFactory(channel);
+        }
+        catch
+        {
+            // The client channel owns the RUDP host (polling thread + NetManager), so a factory that throws
+            // during hub assembly would leak the socket and thread on every failed reconnect. The server path
+            // is safe as-is: Communication disposes the accepted channel there.
+            try
+            {
+                channel.Dispose();
+            }
+            catch
+            {
+                // A cleanup failure must not mask the factory's exception.
+            }
+
+            throw;
+        }
     }
 }

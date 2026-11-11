@@ -319,6 +319,7 @@ Rules that matter:
 - A client with neither `TlsTargetHost` nor `TlsCertificateValidation` set **rejects** the server certificate by default (fail-closed).
 - The DTLS handshake completes after the connection key is accepted; handshake failure or timeout fails the connection. Handshake tuning knobs are intentionally not exposed.
 - `RpcEndpointOptions.EnableCrc32c` is a separate both-ends-must-match integrity flag.
+- `ConnectionKey` left `null`/unset does **not** mean "no key": it falls back to the transport layer's default key — a public constant, not authentication. Never rely on it for access control; pair it with DTLS and app-layer authorization (`AuthorizeRequestAsync`).
 
 ## Connection Options
 

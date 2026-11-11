@@ -3,7 +3,7 @@ project: DS_RPC
 type: guide
 status: stable
 tags: [guide, production, hardening, operations]
-updated: 2026-09-13
+updated: 2026-11-10
 ---
 
 # Production-Hardening — 상용 투입 런북
@@ -62,6 +62,7 @@ var clientOptions = new RpcEndpointOptions
 ```
 
 기밀성 + 서버 인증(클라 관점). ConnectionKey 평문 비교·클라이언트 인증은 그대로 앱 계층 몫(세션 토큰 + `AuthorizeRequestAsync`).
+`connectionKey` 를 생략(null/빈 값)하면 전송 계층 **기본 키(공개 상수)** 가 그대로 쓰인다 — 인증 수단이 아니므로 키 없음으로 오해하지 말고 DTLS 와 앱 계층 인가를 함께 켜라.
 자세한 계약: [[../01-Overview/Feature-Spec|Feature-Spec]] F13, [[../05-Decisions/0003-dtls-delegation-and-flat-options|ADR-0003]].
 
 ## 4. 호출 권한 — 관리자 전용 프로시저

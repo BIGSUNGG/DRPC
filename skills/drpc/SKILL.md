@@ -213,6 +213,7 @@ Generated connection surfaces per hub (overload families):
 
 - `ConnectAsync(host, port [, connectionKey | RpcEndpointOptions] [, CancellationToken])`
 - `ListenAsync(port [, connectionKey | RpcEndpointOptions] [, onConnected] [, CancellationToken])`
+- `connectionKey` `null`/omitted means the transport layer's default key — a public constant, **not authentication**. Never use it as an auth mechanism; combine it with DTLS and app-layer authorization (`AuthorizeRequestAsync`).
 - Outgoing stubs are **async-only** (`{Method}Async`); round-trip stubs take an optional trailing `CancellationToken`. One-way stubs take no token (nothing to wait for).
 - `RpcListenHandle`: `IAsyncDisposable`, `ListenTask` (always completes on stop/cancel), `ActiveConnectionCount`.
 

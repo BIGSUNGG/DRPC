@@ -8,6 +8,13 @@ updated: 2026-11-10
 
 # Changelog
 
+## 2026-11-10 — 클라 허브 조립 실패 시 채널 Dispose(누수 수정) + `connectionKey` doc 정정
+
+- **클라 연결 경로 채널 누수 수정(`RpcClient.ConnectCoreAsync`)** — `hubFactory(channel)` 이 예외를 던지면(허브 생성자 또는 `HubSessionFactory.CreateRudpSession` 실패) 방금 연결된 채널이 버려져 **`ownsHost: true` 인 클라 채널의 RUDP 호스트(폴링 스레드 + NetManager·UDP 소켓)가 영구 누수**됐다(채널 finalizer 없음). 재접속 루프에서 매 실패마다 스레드·소켓이 쌓이는 경로였다. 이제 `try { return hubFactory(channel); } catch { … }` 로 감싸 원 예외를 `throw;` 로 그대로 전파하고, `channel.Dispose()` 도 `try`/`catch` 로 감싸 **Dispose 예외가 원 예외를 가리지 않게** 한다. 서버 수락 경로(`RpcHost`)는 Communication 이 채널을 Dispose 하므로 무변경(비대칭 해소).
+- **`connectionKey` XML doc 4곳 정정(`RpcHost.ListenAsync` 2곳·`RpcClient.ConnectAsync` 2곳)** — "null for none" 은 사실과 달랐다. null/빈 키는 전송 계층 기본 키(`RudpTransportOptions.ConnectionKey` 의 공개 상수)가 그대로 쓰이므로, 문구를 "null = the transport layer's default key (a public constant — not authentication)" 로 바로잡았다. 실제 키 문자열은 문서에 하드코딩하지 않았다. `Document/04-Guides/Production-Hardening.md` §3.5 에 같은 취지 한 줄 추가.
+- **회귀 테스트** — `RudpLoopbackTests.Hub_factory_failure_disposes_client_channel_and_leaves_server_healthy`: 실제 서버를 띄우고 팩토리에서 결정적으로 throw → 원 예외 전파·`captured.IsConnected == false`(채널 Dispose 실행)·`ActiveConnectionCount` 0 복귀·새 클라 정상 RPC 를 한 번에 고정한다.
+- **공개 API·와이어 무변화** — 시그니처·와이어 포맷·버전 그대로(문서·내부 동작만 수정).
+
 ## 2026-11-10 — 수신 등록표 원자 게시 + 생성 `RegisterRpcHandlers()` (무증상 UnknownMethod 제거)
 
 - **등록표 원자 게시 지점 신설(`HubBase.SetMethodTable`)** — 수신 등록표(`MethodCallActions`/`MethodDeliveryModes`)를 채우는 곳은 생성 ctor 본문뿐이었는데, `: base(sessionFactory)` 가 `sessionFactory.Invoke(this)` 로 세션을 먼저 만들고 등록은 그 뒤 본문에서 건별 `Add`/인덱서로 이뤄졌다. 살아 있는 수신 파이프라인이 부분 구축된 Dictionary 를 관측할 수 있는 경쟁을 없애기 위해 두 속성을 private backing field 를 가진 식 본문 속성으로 바꾸고(`protected` 이름·타입·접근자 동일 — 외부 시그니처 무변화, `Add`/인덱서 직접 등록도 계속 동작), 완성된 두 표를 한 번에 교체하는 `protected void SetMethodTable(actions, modes)` 를 추가했다. 액션 표를 먼저 대입하는 순서는 안전하다 — 모드 미등록 MethodId 는 `ResolveMode` 가 `ReliableOrdered` 로 폴백한다.

@@ -17,7 +17,8 @@ public static class RpcHost
     /// Uses the transport stack defaults (unlimited concurrent connections, default connect timeout).
     /// </summary>
     /// <param name="port">Port to bind.</param>
-    /// <param name="connectionKey">Shared connection key, or null for none. Both endpoints must agree.</param>
+    /// <param name="connectionKey">Shared connection key, or null for the transport layer's default key
+    /// (a public constant — not authentication). Both endpoints must agree.</param>
     /// <param name="hubFactory">Creates a hub for each accepted channel.</param>
     /// <param name="onConnected">Optional callback invoked per hub after acceptance.</param>
     /// <param name="cancellationToken">Cancels starting the listener.</param>
@@ -39,7 +40,8 @@ public static class RpcHost
     /// </summary>
     /// <param name="port">Port to bind.</param>
     /// <param name="maxConnections">Maximum concurrent accepted connections; 0 for unlimited.</param>
-    /// <param name="connectionKey">Shared connection key, or null for none. Both endpoints must agree.</param>
+    /// <param name="connectionKey">Shared connection key, or null for the transport layer's default key
+    /// (a public constant — not authentication). Both endpoints must agree.</param>
     /// <param name="hubFactory">Creates a hub for each accepted channel.</param>
     /// <param name="onConnected">Optional callback invoked per hub after acceptance.</param>
     /// <param name="cancellationToken">Cancels starting the listener.</param>

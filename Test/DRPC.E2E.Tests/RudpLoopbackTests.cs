@@ -1,3 +1,4 @@
+using Communication.Shared.Channels;
 using Communication.Shared.Sessions;
 using DRPC;
 using DRPC.Client.Network;
@@ -139,6 +140,33 @@ public class RudpLoopbackTests
         stopwatch.Stop();
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(3),
             $"connect failure took {stopwatch.Elapsed} — timeout did not bound the silent host.");
+    }
+
+    [Fact]
+    public async Task Hub_factory_failure_disposes_client_channel_and_leaves_server_healthy()
+    {
+        int port = NextPort();
+        await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+
+        // The transport connects, then the factory throws. The connected client channel owns the RUDP host
+        // (polling thread + socket), so without the dispose in ConnectCoreAsync every failed reconnect attempt
+        // leaks one host for the rest of the process lifetime.
+        IMessageChannel? captured = null;
+        InvalidOperationException failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RpcClient.ConnectAsync<E2EClientHub>("127.0.0.1", port, Key, 2000, channel =>
+            {
+                captured = channel;
+                throw new InvalidOperationException("factory failure");
+            }));
+
+        Assert.Equal("factory failure", failure.Message); // the factory's exception propagates unchanged
+        Assert.NotNull(captured);
+        Assert.False(captured!.IsConnected); // the channel itself was disposed (a leak would leave it connected)
+
+        // No phantom peer holds the accepted slot, and the server still serves a fresh client.
+        await WaitUntilAsync(() => handle.ActiveConnectionCount == 0);
+        using var client = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
+        Assert.Equal(5, await Within(client.AddAsync(2, 3)));
     }
 
     [Fact]
