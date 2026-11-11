@@ -32,17 +32,20 @@ public class AllocationBudgetTests
     const long PendingCappedRoundtripBudgetBytes = 528;
 
     // Suspending receive path, isolated: the implementation awaits Task.Yield so the dispatch really suspends, and the
-    // request is one-way (CallId 0) so no response is built or sent. What is left in the window is the suspension itself —
-    // the boxed dispatch state machine, the yield continuation and its bookkeeping.
+    // request is one-way (CallId 0) so no response is built or sent.
     //
-    // Measured basis (2026-11-11, retained logs artifacts/production-audit/suspending-dispatch-before.log and -after.log):
-    // 675-712 B/call with the firewall and dispatch in one async method, 808-826 B with the pre-merge two-method shape.
-    // That 118 B is exactly what this gate keeps out: one state machine box (64 B by static size) plus the continuation
-    // record its await registered on the core's task. The budget sits between the two shapes — 68 B above the worst
-    // merged run (712 B), 28 B below the cheapest two-method run (808 B) — so re-extracting the core fails here.
-    // BenchmarkDotNet reports the same delta on a two-way request as 438 -> 319 B; Document/03-Reference/Performance.md
-    // carries both figures.
-    const long SuspendingDispatchBudgetBytes = 780;
+    // This path has two allocation modes and they are NOT the code shape. Same binary, repeated runs on 2026-11-11
+    // (raw samples in artifacts/production-audit/suspending-dispatch-{after,before}.log): merged tree 675-725 B or
+    // 801-827 B; pre-merge tree 808-837 B (one outlier at 716). The ~110 B step tracks thread-pool work-item reuse for
+    // the Yield continuation, which is timing-dependent, so the two trees cannot be told apart here at all. An earlier
+    // version of this budget (780 B) sat inside that overlap and would have failed the shipped code five runs out of six.
+    //
+    // Consequence: this gate is a gross-regression ceiling for the suspending receive path, not evidence for the
+    // firewall/dispatch merge. The merge is measured by FirewallWrapperBenchmarks (438 -> 319 B over five runs) and by
+    // the static size of the removed state machine (192 -> 128 B box, Document/03-Reference/Performance.md).
+    // What this still catches: a doubled dispatch, an extra payload copy or a per-request options allocation (300 B and
+    // up) appearing on the suspension path.
+    const long SuspendingDispatchBudgetBytes = 950;
 
     const int WarmupCalls = 100;
     const int MeasuredCalls = 100;
@@ -230,10 +233,9 @@ public class AllocationBudgetTests
     /// dispatch suspends; the request is <em>one-way</em> (<c>CallId 0</c>), so no response message is built or sent and
     /// nothing off this thread can land in the measurement.
     /// <para>
-    /// Both things the receive path can regress by are inside this budget: the shape of the dispatch — one async method
-    /// since the firewall and the core were merged, 675-712 B, against 808-826 B for the two-method shape that added a
-    /// second boxed state machine — and any per-request allocation added to the suspension itself. The numbers and their
-    /// raw logs are in the budget comment above.
+    /// Both states of the dispatch are documented in the budget comment above: one async method since the firewall and
+    /// the core were merged, and the two-method shape before it. Their measured ranges overlap, so this assertion is a
+    /// ceiling against gross regressions — the merge's own saving is measured by the benchmark and by static size.
     /// </para>
     /// </summary>
     [Fact]
