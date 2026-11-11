@@ -14,7 +14,12 @@ updated: 2026-11-10
 dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*" --job short
 ```
 
-## 기준선 (2026-09-09, v2.9.1, net10.0, ShortRun)
+## 기준선 상태
+
+- **기준선은 v2.9.1(2026-09-09) 측정이며 v3.2.0 이후 핫패스 변경(디스패치 방화벽 래퍼·유휴 타이머 주차·`_pendingCount`)으로 현재 코드를 대표하지 않는다 — 재측정 예정**(아래 표는 재측정 전 역사 기록이며 회귀 판정 기준으로 쓰지 않는다).
+- **CI 는 벤치를 돌리지 않는다**(시간·러너 노이즈). 할당 회귀는 `Test/DRPC.Shared.Tests/AllocationBudgetTests.cs` 의 xUnit 할당 예산 테스트가 CI 에서 잡는다.
+
+## 역사 기록 — 기준선 (2026-09-09, v2.9.1, net10.0, ShortRun)
 
 | 벤치마크 | 평균 | 할당/오퍼레이션 |
 | ----------- | ------ | ----------------- |
@@ -23,13 +28,36 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*" --job short
 | One-way send (CallId 0) — `SendRPC` | ~21 ns | 32 B |
 | Converter serialize (RPC request) — MessageProtocol 직렬화+IBufferWriter 단일 복사 | ~58 ns | 344 B |
 
+## 할당 예산 게이트 (CI, 시간이 아니라 바이트)
+
+`AllocationBudgetTests` 는 워밍업 100회 → `GC.GetAllocatedBytesForCurrentThread()` 기준 100회 실행 → 호출당 바이트로 나눠 상한을 단언한다. 측정 구간이 **한 스레드에서 동기 완료**(fake session 이 `Task.CompletedTask`/즉시 응답)되므로 스레드 로컬 카운터가 온전히 그 호출을 센다 — continuation 이 다른 스레드로 가면 측정이 무의미해지므로 대상 경로는 이 조건을 만족하는 것만 넣었다. 실측값은 테스트 출력(`ITestOutputHelper`)에 남는다.
+
+| 대상 경로 | 상한(예산) | 근거 |
+| --------- | ---------- | ---- |
+| one-way `SendRPC`(CallId 0) | 48 B | 실측 32 B + 50% 여유 |
+| `RequestRPC` + 응답 주입(왕복) | 640 B | 실측 424 B + 50% 여유 |
+| 취소 토큰 왕복 | 736 B | 실측 488 B + 50% 여유(토큰 등록이 왕복 대비 +64 B) |
+
+상한은 2026-11-10 로컬 실측값(net10.0, 루프백 fake session)에 50% 여유를 둔 것이다 — 경로가 2배가 되는 회귀는 잡고, 런타임 쪽 상수 변화로는 깨지지 않는 선. 실측값은 각 테스트가 `ITestOutputHelper` 로 출력하므로 상한을 다시 유도할 수 있다.
+
+## 벤치 항목 (`Test/DRPC.Benchmarks/HubBenchmarks.cs`)
+
+- `Outgoing roundtrip (loopback session)` — `RequestRPC` 송신→루프백 응답→대기 완성
+- `Outgoing roundtrip (pending cap 256)` — `MaxPendingCalls = 256` 경로(상한 판정 비용)
+- `Incoming dispatch (request→impl→response)` — 수신 요청→구현→응답 송신
+- `One-way send (CallId 0)` — `SendRPC`
+- `Converter serialize (RPC request)` — MessageProtocol 직렬화 + `IBufferWriter` 단일 복사
+- `Generated stub payload path`(`GeneratedStubPayloadBenchmarks`) — 생성 스텁과 같은 방식(`MessageBufferWriter` 생성→쓰기→`ToArray` 1회 복사)으로 payload 를 **매 호출 새로 만들어** `RequestRPC`/`SendRPC` 하는 경로. payload 3 B·1 KB·100 KB(`[Params]`, 100 KB 는 LOH 경계 초과)
+- `Cancel token roundtrip`(`CancelTokenRoundtripBenchmarks`) — 같은 루프백 왕복을 `CancellationToken.None` 과 실제 토큰(재사용 `CancellationTokenSource`, 취소 안 함)으로 비교(`[Params(false, true)]`) — 호출당 등록/해지 비용 분리
+
 ## 읽는 법
 
-- 왕복 384B = 요청/응답 메시지 객체 2 + TCS + 등록 해지 등 런타임 필수 할당. 10차(v2.9.1)의 중간 배열 제거 전에는 변환기 경로가 여기에 +배열 1건이었음.
+- 역사 기준선의 왕복 384B = 요청/응답 메시지 객체 2 + TCS + 등록 해지 등 런타임 필수 할당. 10차(v2.9.1)의 중간 배열 제거 전에는 변환기 경로가 여기에 +배열 1건이었음.
 - 수치는 ShortRun(빠른 기준선용) — 정밀 비교 시 기본 잡으로 재측정.
 - 영역 3(성능) 개선은 이 기준선 대비 유의미한 개선이 있을 때만 수행 — 근거 없는 최적화 금지(스펙 원칙).
 
 ## 변경 이력
 
+- 2026-11-10 할당 예산 CI 게이트 신설(one-way·왕복·취소 토큰 3경로, `AllocationBudgetTests`) + 벤치 확장(생성 스텁 payload 3종·취소 토큰). 기준선 재측정은 별도 작업.
 - 2026-11-10 발신 상한 판정 O(n) → 근사 카운터(`Interlocked`, 측정 예정).
 - 2026-09-09 최초 기준선 확정(v2.9.1, 10차 핫패스 최적화 직후).

@@ -6,6 +6,7 @@ using Communication.Shared.Connection;
 using Communication.Shared.Sessions;
 using DRPC.Shared.Message;
 using DRPC.Shared.Network;
+using MessageProtocol.Serialize;
 
 namespace DRPC.Benchmarks;
 
@@ -108,6 +109,10 @@ sealed class BenchHub : HubBase
     public Task OneWay(int methodId, byte[] payload)
         => SendRPC(methodId, payload, RpcDeliveryMode.ReliableOrdered);
 
+    /// <summary>Roundtrip variant that carries a cancellation token (the registration path of the send).</summary>
+    public Task<byte[]> Roundtrip(int methodId, byte[] payload, CancellationToken cancellationToken)
+        => RequestRPC(methodId, payload, RpcDeliveryMode.ReliableOrdered, cancellationToken);
+
     public void RegisterAction(int methodId, Func<byte[], Task<byte[]>> action)
         => MethodCallActions[methodId] = action;
 }
@@ -136,4 +141,100 @@ sealed class BenchSession : ISession
     public event EventHandler<DisconnectedEventArgs>? Disconnected;
 
     public void Dispose() { }
+}
+
+/// <summary>Wires a loopback route on a memory session: a sent request is bounced straight back as its own response.</summary>
+static class BenchLoopback
+{
+    public static void RouteRequestsBack(BenchSession session, BenchHub hub, byte[] response)
+        => session.Route = message =>
+        {
+            if (message is ProcedureCallRequestMessage { CallId: not 0 } request)
+            {
+                hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage(request.CallId, response));
+            }
+        };
+}
+
+/// <summary>
+/// Generated-stub payload path — every call builds its payload the way a generated stub does (one
+/// <see cref="MessageBufferWriter"/> per call plus a single <c>ToArray</c> copy) and then sends it, so the payload
+/// construction, the send, and the wait are all in the measurement. The three sizes cover the pooled boundary:
+/// 3 B (tiny), 1 KB (small object heap), 100 KB (above the 85 KB LOH threshold — the buffer and its copy land on the
+/// large object heap).
+/// </summary>
+[MemoryDiagnoser]
+public class GeneratedStubPayloadBenchmarks
+{
+    readonly byte[] _response = { 1, 2, 3 };
+    byte[] _source = null!;
+    BenchSession _session = null!;
+    BenchHub _hub = null!;
+
+    [Params(3, 1024, 102_400)]
+    public int PayloadSize { get; set; }
+
+    [GlobalSetup]
+    public void Setup()
+    {
+        _source = new byte[PayloadSize];
+        _session = new BenchSession();
+        _hub = new BenchHub(_ => _session);
+        BenchLoopback.RouteRequestsBack(_session, _hub, _response);
+    }
+
+    [Benchmark(Description = "Generated stub payload → roundtrip")]
+    public Task<byte[]> Roundtrip() => _hub.Roundtrip(1, CreateStubPayload(_source));
+
+    [Benchmark(Description = "Generated stub payload → one-way send")]
+    public Task OneWay() => _hub.OneWay(2, CreateStubPayload(_source));
+
+    /// <summary>Same shape as the generated stub payload helper: <c>MessageBufferWriter.Create(64)</c>, write, <c>ToArray</c>, dispose.</summary>
+    static byte[] CreateStubPayload(byte[] source)
+    {
+        var buffer = MessageBufferWriter.Create(64);
+        try
+        {
+            buffer.WriteBytes(source);
+            return buffer.ToArray();
+        }
+        finally
+        {
+            buffer.Dispose();
+        }
+    }
+}
+
+/// <summary>
+/// Cancel-token roundtrip — the same loopback roundtrip with <see cref="CancellationToken.None"/> and with a live
+/// token from a reused source, isolating the per-call registration/dispose cost that a cancellable wait adds
+/// (the source is never cancelled, so the call still completes through the response).
+/// </summary>
+[MemoryDiagnoser]
+public class CancelTokenRoundtripBenchmarks
+{
+    readonly byte[] _payload = { 1, 2, 3 };
+    readonly byte[] _response = { 1, 2, 3 };
+    BenchSession _session = null!;
+    BenchHub _hub = null!;
+    CancellationTokenSource _cancellation = null!;
+
+    [Params(false, true)]
+    public bool WithCancellation { get; set; }
+
+    [GlobalSetup]
+    public void Setup()
+    {
+        _cancellation = new CancellationTokenSource();
+        _session = new BenchSession();
+        _hub = new BenchHub(_ => _session);
+        BenchLoopback.RouteRequestsBack(_session, _hub, _response);
+    }
+
+    [GlobalCleanup]
+    public void Cleanup() => _cancellation.Dispose();
+
+    [Benchmark(Description = "Roundtrip (cancel token: none / live)")]
+    public Task<byte[]> Roundtrip()
+        => _hub.Roundtrip(1, _payload, WithCancellation ? _cancellation.Token : CancellationToken.None);
 }

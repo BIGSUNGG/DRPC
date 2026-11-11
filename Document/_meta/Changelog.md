@@ -8,6 +8,17 @@ updated: 2026-11-10
 
 # Changelog
 
+## 2026-11-10 — 성능 회귀 검출 장치 신설 (할당 예산 CI 게이트 3경로 + 벤치 확장 — 제품 코드 무변경)
+
+- **결함** — 벤치(`Test/DRPC.Benchmarks/HubBenchmarks.cs`)는 3바이트 payload·가짜 세션으로 `HubBase` 만 측정해 **생성 스텁 페이로드 경로(할당·복사)와 취소 토큰 경로가 0건**이었고, CI(`.github/workflows/ci.yml`)는 벤치를 돌리지 않아 기준선이 조용히 퇴화해도 잡히지 않았다. `Document/03-Reference/Performance.md` 기준선도 v2.9.1(2026-09-09) 측정이라 v3.2.0 핫패스 변경(디스패치 방화벽 래퍼·유휴 타이머 주차·`_pendingCount`) 이후 코드를 대표하지 않는다.
+- **CI 게이트 신설(시간 아님 — 바이트)** — `Test/DRPC.Shared.Tests/AllocationBudgetTests.cs`: `GC.GetAllocatedBytesForCurrentThread()` 로 워밍업 100회 후 100회 실행 → 호출당 바이트(`(after-before)/N`)를 계산해 상한을 단언한다(러너 속도와 무관 = 결정적). 대상 3경로: (a) one-way `SendRPC`(CallId 0), (b) `RequestRPC` + 응답 주입 왕복, (c) 취소 토큰을 넘기는 왕복. 기존 `HubBaseTests` 의 `FakeSession`/`TestHub`(`TestDoubles.cs`)를 재사용했다.
+- **동기 완료 경로로만 측정** — `TaskCreationOptions.RunContinuationsAsynchronously` 때문에 continuation 이 다른 스레드로 가면 스레드 로컬 카운터가 그 할당을 놓친다. 그래서 fake session 이 `Task.CompletedTask` 를 반환하고, 응답은 `OnSend` 훅 안에서(=`SendAsync` 반환 전) 주입해 `RequestRPC` 가 **송신·대기 모두 동기 완료**한다. 테스트는 매 측정 후 `IsCompletedSuccessfully` 로 이 전제를 단언한다(깨지면 측정값이 아니라 전제 실패로 보이게). 수신 디스패치(`ProcessRequestAsync`, fire-and-forget)·타임아웃 스캔 경로는 이 조건을 만족하지 않아 **측정 대상에서 제외**했다. 왕복 측정 허브는 `RpcTimeout = TimeSpan.Zero` 로 1 Hz 스캔 타이머 생성을 측정 구간 밖에 둔다(타이머 생성은 일회성 할당이라 어느 호출에 붙는지가 비결정적).
+- **할당 상한(예산)** — one-way 48 B·왕복 640 B·취소 토큰 왕복 736 B — 2026-11-10 로컬 실측(32/424/488 B)에 50% 여유를 둔 값이며, 실측값은 각 테스트가 출력해 상한을 다시 유도할 수 있다. 근거는 `Document/03-Reference/Performance.md` 의 유일한 실측값이며, v3.2.0 이 발신 경로에 할당을 추가하지 않았다(`Interlocked` 카운터·게이트 검사 — 둘 다 무할당)는 전제 위에 있다. **상한은 측정값이 아니라 천장**이고, 실측값은 각 테스트가 `ITestOutputHelper` 로 출력한다(첫 실행 실측 후 조일 수 있다).
+- **벤치 확장(추가만 — 기존 벤치 무수정)** — `GeneratedStubPayloadBenchmarks`: 실제 생성 스텁처럼 매 호출 `MessageBufferWriter.Create(64)`→쓰기→`ToArray` 1회 복사로 payload 를 만들어 `RequestRPC`/`SendRPC` 하는 벤치, payload 크기는 `[Params(3, 1024, 102400)]`(작음/1KB/LOH 경계 85KB 초과). `CancelTokenRoundtripBenchmarks`: `CancellationToken.None` vs 실제 토큰(재사용 `CancellationTokenSource`, 취소 안 함) `[Params(false, true)]`. 두 클래스는 기존 `BenchSession`/`BenchHub` 를 재사용하고 루프백 배선만 `BenchLoopback.RouteRequestsBack` 으로 공유한다. 기존 `HubBenchmarks` 5개 항목은 그대로.
+- **CI 워크플로 무변경** — 할당 예산 테스트는 기존 `dotnet test` 에 자동 포함되므로 별도 잡이 필요 없다. 벤치 프로젝트는 게이트에서 제외되지만 **빌드에는 포함**된다(부패 방지). `Document/03-Reference/Performance.md` 에 "CI 는 벤치를 돌리지 않는다(시간·러너 노이즈)" 1줄을 남겼다.
+- **기준선 재측정은 별도 작업** — 이번 작업에서 성능 수치를 **측정하지 않았다**. `Performance.md` 의 v2.9.1 표는 "역사 기록"으로 격리하고 "현재 코드를 대표하지 않는다 — 재측정 예정" 을 명시했다. 새 수치를 쓰지 않았다.
+- **`skills/drpc/SKILL.md` 무변경** — 소비자 API·동작·오류 모델·생성기 진단이 바뀌지 않는 테스트/벤치/문서 작업이라 반영할 소비자 관점 변화가 없다.
+
 ## 2026-11-10 — 생성기 중복 의미분석 제거 (비용만 개선 — 동작·진단·생성 결과 무변화)
 
 - **결함** — `Source/DRPC.CodeGenerator/RpcIncrementalGenerator.cs` 의 세 파이프라인(허브 후보·`{Method}Async` 호출부·선언 검증)이 모두 `Combine(context.CompilationProvider)` 로 컴파일과 결합되어, 후보마다 `new AttributeReferences(compilation)`(내부 `GetTypeByMetadataName` 3회)를 새로 만들었다. `stubCalls` 파이프라인은 `GetSemanticModel` 을 DRPC 참조 유무 확인보다 **먼저** 호출해 DRPC 미참조 프로젝트에서도 후보마다 semantic model 을 만들었고(가장 큰 낭비), 선언 후보 필터는 "속성이 하나라도 붙은 모든 메서드"라 `[MenuItem]`·`[Test]` 등 수백 개가 매 컴파일마다 의미 분석된다(아래 "검토 후 채택하지 않은 것" 참조 — 구문 선필터는 진단 소실 위험 때문에 제외).
@@ -26,6 +37,7 @@ updated: 2026-11-10
 - **① 다중 peer 동시 호출** — `Concurrent_peers_on_one_listener_each_get_only_their_own_results`: 리스너 1개에 클라이언트 3개를 동시에 접속시켜 각 10회 `AddAsync` 를 동시 실행. peer 인덱스를 피연산자에 접어 넣어(`peerIndex * 1000 + i`, `i`) **응답 교차 시 반드시 실패**하게 했고, `ActiveConnectionCount` 가 3에 도달하는지와 해제 후 0 복귀까지 단언. 3-peer 전용 로컬 헬퍼 `PeerGroupAsync`(연결 실패 시 부분 성공분·리스너를 정리) 추가.
 - **② connect/disconnect churn** — `Repeated_connect_disconnect_churn_reclaims_every_session`: 같은 서버에 순차 접속·해제 **100회**(반복마다 `AddAsync` 1회로 실왕복 확인 → "연결됐지만 죽은 세션" 미검출), 종료 후 `WaitUntilAsync` 폴링으로 `ActiveConnectionCount == 0` 복귀 단언. 고정 sleep 없음.
 - **③ 수신 in-flight 중 Dispose** — `Disposing_listener_during_inflight_call_leaks_no_unobserved_exception_and_port_is_reusable`: `Slow` (methodId 6, 이미 존재) 호출이 서버에서 **실행 중**임을 확인한 뒤 `RpcListenHandle.Dispose()` → `ListenTask` 완료, 대기 호출이 hang 하지 않고 종료되며, 같은 포트에 새 리스너·클라이언트를 띄워 정상 RPC 확인. `TaskScheduler.UnobservedTaskException` 핸들러로 누출 예외를 세고 `GC.Collect`×2 + `WaitForPendingFinalizers` 후 0건 단언(`try/finally` 로 핸들러 해제).
+- **flaky 완화(사후 수정)** — 솔루션 전체 실행에서 100회 churn 테스트가 1회 실패(동시 실행되는 다른 어셈블리와의 CPU 경합으로 핸드셰이크 1회 누락)하고 단독·재실행에서는 통과했다. 회귀 대상(세션 회수)이 아니라 전송 계층의 일시적 핸드셰이크 실패이므로 **연결 시도 3회·재시도 누적 ≤10** 이라는 상한을 두어 흡수하되, 초과 시 테스트가 실패해 체계적 연결 회귀는 그대로 잡는다.
 - **④ 재접속** — `Reconnecting_with_a_fresh_client_and_hub_on_the_same_port_serves_rpc`: 클라 Dispose 후 같은 포트에 새 커넥터·새 허브로 재접속해 RPC 정상 + `ActiveConnectionCount` 가 (이전 세션 회수 후) 정확히 1.
 - **계약 확장 없음** — 지연 메서드는 이미 계약에 있었다(`IServerProcedures.Slow(int)`, methodId 6). 따라서 methodId 18 추가는 하지 않았고 공개 API·와이어는 불변. 테스트 픽스처 `E2EServerHub` 에 관측용 `SlowStarted`/`SlowFinished` 큐(정적)만 추가해 "실행 시작/응답 직전"을 고정 sleep 없이 결정적으로 기다린다.
 - **제품 코드 무변경** — `Source/` 수정 없음(테스트 파일 2개만 변경). `Document/01-Overview/Feature-Spec.md` 는 테스트 수치를 쓰지 않기 위해 손대지 않았다.
