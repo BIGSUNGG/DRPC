@@ -18,18 +18,25 @@ public enum WrapperImplementation
 }
 
 /// <summary>
-/// Cost of the receive firewall wrapper. <c>HubBase.ProcessRequestAsync</c> awaits <c>ProcessRequestCoreAsync</c>, so each
-/// of the two is its own async method; a request that never suspends allocates neither state machine (both awaits see
-/// completed tasks), while one that does pays a heap box for <em>each</em> of them. The measured operation is one inbound
-/// dispatch through the full gate path (default <c>MaxConcurrentIncoming</c>).
+/// Cost of the inbound dispatch per implementation kind. Since the firewall and the dispatch share one async method
+/// (<c>HubBase.ProcessRequestAsync</c>; the separate <c>ProcessRequestCoreAsync</c> was merged away on 2026-11-11), a
+/// request that never suspends allocates no dispatch state machine at all, and one that does pays exactly one.
+/// The measured operation is one inbound dispatch through the full gate path (default <c>MaxConcurrentIncoming</c>).
 ///
 /// <para>
-/// <see cref="WrapperImplementation.AwaitSuspend"/> is the case the earlier <c>AwaitCompleted</c> parameter could not see:
-/// <c>await Task.CompletedTask</c> resumes inline, so the wrapper reported the same 104 B as the sync implementation and
+/// <see cref="WrapperImplementation.AwaitSuspend"/> is the case the earlier two-valued parameter could not see:
+/// <c>await Task.CompletedTask</c> resumes inline, so the async implementation reported the same 104 B as the sync one and
 /// the boxed state machine stayed unmeasured. Here the implementation awaits <c>Task.Yield</c>, which is genuinely
 /// incomplete, so the box is allocated on the dispatching thread inside the measured region. The continuation runs on a
-/// thread-pool thread, so the response send is allocated off this thread in every variant — between before/after runs of
-/// this benchmark that off-thread part is identical, which is why the delta is the number under test.
+/// thread-pool thread, so the response send is allocated off this thread in every variant — between runs of this benchmark
+/// that off-thread part is identical, which is why the delta is the number under test.
+/// </para>
+///
+/// <para>
+/// History, because these numbers are quoted in <c>Document/03-Reference/Performance.md</c>: before the merge —
+/// <c>ProcessRequestAsync</c> awaiting its own <c>ProcessRequestCoreAsync</c> — <see cref="WrapperImplementation.AwaitSuspend"/>
+/// measured 438 B per request (two boxes plus two continuation records); after the merge it measures 319 B. The two
+/// non-suspending kinds stayed at 104 B in both. The parameter name <c>WrapperImplementation</c> is kept from that era.
 /// </para>
 /// </summary>
 [MemoryDiagnoser]

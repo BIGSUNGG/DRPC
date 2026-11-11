@@ -32,11 +32,16 @@ public class AllocationBudgetTests
     const long PendingCappedRoundtripBudgetBytes = 528;
 
     // Suspending receive path (implementation awaits Task.Yield, so the dispatch suspends and the response is sent from
-    // the continuation). This harness measured 649-698 B across six runs on 2026-11-11, so the budget sits ~30% above the
-    // worst run: it catches a doubled path, an added payload copy or a per-request options object. It deliberately does
-    // NOT try to catch the wrapper/dispatch merge itself — that difference is 119 B, inside this harness's run-to-run
-    // spread (±26 B, measured), while it is unambiguous in BenchmarkDotNet (438 -> 319 B). The exact figures live in
-    // Document/03-Reference/Performance.md; a tighter budget here would only produce flakes.
+    // the continuation). Measured basis in this harness on 2026-11-11: 686-708 B per call over six runs (three before and
+    // three after the wrapper/dispatch merge), so the budget sits ~27% above the worst run. It is larger than the 319 B
+    // BenchmarkDotNet reports for the same path because the continuation lands on the measured thread here, charging the
+    // response message, its send options and the fake session's recording to this counter too. That part is constant,
+    // which is what makes the budget usable as a ceiling.
+    // What this catches: a doubled dispatch, an extra payload copy or a per-request options allocation (300 B and up).
+    // What it does NOT catch: the wrapper/dispatch merge that motivated this path. That merge removes one state machine
+    // and its continuation record — 119 B in BenchmarkDotNet, ~64 B of boxes by static size — which is BELOW this
+    // harness's resolution: measured 686-699 B before and 695-708 B after, the ranges overlap and even invert. That axis
+    // is pinned by the committed benchmark instead; Document/03-Reference/Performance.md carries both figures.
     const long SuspendingDispatchBudgetBytes = 900;
 
     const int WarmupCalls = 100;
@@ -251,23 +256,16 @@ public class AllocationBudgetTests
 
         long perCall = MeasurePerCall("incoming dispatch with a suspending implementation", SuspendingDispatchBudgetBytes, () =>
         {
-            // xUnit runs this test under its own ExecutionContext, and every await that suspends captures it — that
-            // capture would be charged to the hub (measured: 663 B with the flow, 319 B without, while the hub itself is
-            // identical). Suppressing the flow for the measured window makes the number describe the hub, which is what
-            // this gate is for. Nothing on this path reads AsyncLocal.
-            using (ExecutionContext.SuppressFlow())
-            {
-                Volatile.Write(ref answered, 0);
-                hub.OnReceiveRPCRequestMessage(request);
+            Volatile.Write(ref answered, 0);
+            hub.OnReceiveRPCRequestMessage(request);
 
-                long started = Environment.TickCount64;
-                SpinWait spin = default;
-                while (Volatile.Read(ref answered) == 0)
-                {
-                    spin.SpinOnce();
-                    Assert.True(Environment.TickCount64 - started < 10_000,
-                        "The suspended dispatch never answered — the receive path is stuck, not merely allocating.");
-                }
+            long started = Environment.TickCount64;
+            SpinWait spin = default;
+            while (Volatile.Read(ref answered) == 0)
+            {
+                spin.SpinOnce();
+                Assert.True(Environment.TickCount64 - started < 10_000,
+                    "The suspended dispatch never answered — the receive path is stuck, not merely allocating.");
             }
         });
 

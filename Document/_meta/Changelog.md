@@ -25,7 +25,7 @@ updated: 2026-11-11
 - **정적 검산** — 컴파일러 생성 상태머신 크기를 직접 읽어(`Unsafe.SizeOf` + 박스 정렬) 박스 몫을 분리했다: 수신 경로 박싱은 병합 전 **192 B**(래퍼 48 B 구조체 → 64 B 박스 + 디스패치 112 B → 128 B 박스), 병합 후 **128 B**(디스패치 박스 하나) = **−64 B**. 나머지 ≈55 B 는 별도 `Task` 를 await 할 때 그 task 에 등록되는 continuation 레코드로, 박스 계산에 잡히지 않는 몫이다. 즉 "−119 B" 는 박스 + continuation 등록이 함께 사라진 값이다.
 - **병합**(`Source/DRPC.Shared/Network/HubBase.cs`) — `ProcessRequestCoreAsync` 를 `ProcessRequestAsync` 안으로 인라인하고 두 번째 async 메서드를 제거했다. 방화벽은 없어지지 않는다: 인라인된 본문 전체를 감싸는 **바깥 catch**(모든 탈출 예외 → `Trace.TraceError`)로 남고, 게이트 획득·해제는 같은 `finally` 안에 있다. 의미 보존을 위해 catch 중첩 구조를 그대로 유지했다(안쪽 `Unhandled`/`ValidationFailed` 응답, 바깥 추적).
 - **회귀 테스트 2건 상주**:
-  - `AllocationBudgetTests.IncomingDispatchOfSuspendingImplementation_StaysWithinAllocationBudget` — 중단 경로 요청당 할당 ≤ **900 B**(같은 하니스 6회 실측 649–698 B 의 ±26 B 변동 위). **한계를 테스트 주석에 명시**: 119 B 차이는 이 하니스 변동보다 작아 이 예산이 잡지 못하며, 그 축은 BDN 벤치가 담당한다.
+  - `AllocationBudgetTests.IncomingDispatchOfSuspendingImplementation_StaysWithinAllocationBudget` — 중단 경로 요청당 할당 ≤ **900 B**(같은 하니스 6회 실측 686–708 B 위, ~27 % 여유). **한계를 테스트 주석에 명시**: 병합 전 686–699 B / 후 695–708 B 로 구간이 겹쳐 119 B 차이를 이 하니스가 분해하지 못하므로, 그 축은 BDN 벤치가 담당한다.
   - `HubBaseTests.Incoming_SuspendingImplementationThrows_SendsUnhandledError_AndHubKeepsServing` — 중단 후 예외가 `Unhandled` 오류 응답으로 나가고, 같은 허브가 다음 요청을 정상 처리(=슬롯 반납)하는지.
 - **문서**: `03-Reference/Performance.md` 에 3행 비교표·정적 검산·병합 근거·게이트와 한계를 추가하고, 같은 파일의 이전 "둘 다 104 B" 문장에 **중단 없는 구현으로 잰 값**이라는 각주를 달았다. `Production-Readiness-Review.md` 의 방화벽 위치 설명도 병합된 메서드명으로 정정.
 - **미검증으로 남긴 것**: 실제 전송 스택(I/O) 위에서의 중단 경로, 다중 동시 요청에서의 boxing·continuation 상호작용.
