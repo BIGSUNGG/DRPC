@@ -397,7 +397,7 @@ Declaring your own hub constructor skips the generated one, so that constructor 
 
 ```powershell
 dotnet build DRPC.slnx -c Release
-dotnet test  DRPC.slnx -c Release     # 211 tests: 97 generator, 64 unit, 50 E2E over real RUDP loopback
+dotnet test  DRPC.slnx -c Release     # 227 tests: 98 generator, 76 unit, 53 E2E over real RUDP loopback
 ```
 
 Use `-c Release`: Debug builds can fail to copy `DRPC.CodeGenerator.dll` while a language server holds the file.
