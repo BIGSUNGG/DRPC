@@ -1179,5 +1179,95 @@ public class RpcHubGeneratorTests
         Assert.Contains(result.Diagnostics, static d => d.Id is "DRPCGEN003" or "DRPCGEN005");
     }
 
+    // ── Incremental pipeline: behavior in unrelated projects and unrelated attribute names ─────────
+
+    [Fact]
+    public void Compilation_without_drpc_reference_reports_nothing_and_generates_nothing()
+    {
+        // Projects that do not reference DRPC still feed the generator: a *Hub base list, an attributed method and an
+        // {Method}Async call site reach it syntactically. It must stay silent instead of analysing them, and it must not
+        // throw (a generator exception would surface here as CS8785).
+        var result = GeneratorHarness.Run("""
+            using System.Threading.Tasks;
+
+            public interface IServer
+            {
+                [RemoteProcedure] int Ping();
+            }
+
+            public partial class TestHub : ClientHub<IServer>
+            {
+            }
+
+            public static class Caller
+            {
+                public static Task<int> Call(TestHub hub) => hub.PingAsync();
+            }
+            """, GeneratorHarness.ReferencesWithoutDrpc);
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(result.HintNames);
+    }
+
+    [Fact]
+    public void Unrelated_attributes_named_remote_procedure_are_not_validated()
+    {
+        // The declaration pipeline judges the resolved attribute, not its name: [Obsolete("RemoteProcedure")] and an
+        // unrelated Legacy.RemoteProcedure must not be validated — a DRPCGEN003 on them would be a false positive. The
+        // payload type is unsupported on purpose, so only the real [RemoteProcedure] method may report.
+        var result = GeneratorHarness.Run("""
+            using System;
+            using DRPC;
+            using DRPC.Shared.Interface;
+
+            public class Untagged { public int Id { get; set; } }
+
+            public interface ITestServerProcedures : IServerProcedureDeclarations
+            {
+                [RemoteProcedure(0)] int Join(Untagged player);
+
+                [Obsolete("RemoteProcedure")] void Legacy(Untagged player);
+
+                [Legacy.RemoteProcedure] void Other(Untagged player);
+            }
+
+            namespace Legacy
+            {
+                public sealed class RemoteProcedureAttribute : Attribute { }
+            }
+            """);
+
+        // Only the real [RemoteProcedure] method is validated.
+        Diagnostic diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("DRPCGEN003", diagnostic.Id);
+        Assert.Contains("Join", diagnostic.GetMessage());
+    }
+
+    [Fact]
+    public void Aliased_remote_procedure_attribute_is_still_validated()
+    {
+        // A syntax prefilter keyed on the attribute NAME would drop this candidate, because the source spells the
+        // attribute [Rpc] while its name lives in the using alias — the DRPCGEN003 for the unsupported payload would
+        // then vanish silently. Pins that candidate selection is symbol-based (this is why a name prefilter was
+        // rejected when the generator cost was reduced).
+        var result = GeneratorHarness.Run("""
+            using System;
+            using DRPC;
+            using DRPC.Shared.Interface;
+            using Rpc = DRPC.RemoteProcedure;
+
+            public class UntaggedAlias { public int Id { get; set; } }
+
+            public interface ITestServerProcedures : IServerProcedureDeclarations
+            {
+                [Rpc(0)] int Aliased(UntaggedAlias player);
+            }
+            """);
+
+        Diagnostic diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("DRPCGEN003", diagnostic.Id);
+        Assert.Contains("Aliased", diagnostic.GetMessage());
+    }
+
     static int CountTokens(string source, string token) => source.Split(token).Length - 1;
 }

@@ -13,10 +13,22 @@ internal static class GeneratorHarness
     static GeneratorHarness()
     {
         References = BuildReferences();
+        ReferencesWithoutDrpc = References.Where(static r => !IsDrpcStackAssembly(r)).ToImmutableArray();
     }
 
     /// <summary>Assemblies referenced by the compilation under test (DRPC, MessageProtocol, and Communication included).</summary>
     public static readonly ImmutableArray<MetadataReference> References;
+
+    /// <summary>
+    /// The same reference set minus the DRPC stack, for pinning the generator's behavior in a project that does not
+    /// reference DRPC at all (it must stay silent there instead of analysing every candidate).
+    /// </summary>
+    public static readonly ImmutableArray<MetadataReference> ReferencesWithoutDrpc;
+
+    /// <summary>Whether the reference is one of the DRPC assemblies (DRPC.Attribute/Shared/Client/Server, the generator, the test host).</summary>
+    static bool IsDrpcStackAssembly(MetadataReference reference)
+        => reference is PortableExecutableReference { FilePath: { } path }
+            && Path.GetFileName(path).StartsWith("DRPC.", StringComparison.OrdinalIgnoreCase);
 
     static ImmutableArray<MetadataReference> BuildReferences()
     {
@@ -37,13 +49,18 @@ internal static class GeneratorHarness
         return byName.Values.Select(static p => (MetadataReference)MetadataReference.CreateFromFile(p)).ToImmutableArray();
     }
 
-    public static GeneratorResult Run(string source)
+    public static GeneratorResult Run(string source) => Run(source, References);
+
+    /// <summary>Runs the generator over a compilation built from a narrowed reference set.</summary>
+    /// <param name="source">Source of the compilation under test.</param>
+    /// <param name="references">Assemblies the compilation references.</param>
+    public static GeneratorResult Run(string source, ImmutableArray<MetadataReference> references)
     {
         SyntaxTree tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
         var compilation = CSharpCompilation.Create(
             "DrpcGenTests",
             new[] { tree },
-            References,
+            references,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
         IIncrementalGenerator generator = new RpcIncrementalGenerator();

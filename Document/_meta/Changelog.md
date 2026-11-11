@@ -8,6 +8,18 @@ updated: 2026-11-10
 
 # Changelog
 
+## 2026-11-10 — 생성기 중복 의미분석 제거 (비용만 개선 — 동작·진단·생성 결과 무변화)
+
+- **결함** — `Source/DRPC.CodeGenerator/RpcIncrementalGenerator.cs` 의 세 파이프라인(허브 후보·`{Method}Async` 호출부·선언 검증)이 모두 `Combine(context.CompilationProvider)` 로 컴파일과 결합되어, 후보마다 `new AttributeReferences(compilation)`(내부 `GetTypeByMetadataName` 3회)를 새로 만들었다. `stubCalls` 파이프라인은 `GetSemanticModel` 을 DRPC 참조 유무 확인보다 **먼저** 호출해 DRPC 미참조 프로젝트에서도 후보마다 semantic model 을 만들었고(가장 큰 낭비), 선언 후보 필터는 "속성이 하나라도 붙은 모든 메서드"라 `[MenuItem]`·`[Test]` 등 수백 개가 매 컴파일마다 의미 분석된다(아래 "검토 후 채택하지 않은 것" 참조 — 구문 선필터는 진단 소실 위험 때문에 제외).
+- **수정 ① 컴파일당 `AttributeReferences` 1회** — `context.CompilationProvider.Select(static (c, _) => new AttributeReferences(c))` 로 provider 승격(`drpc-references`). 세 `RegisterSourceOutput` 은 `...Combine(attributeReferences).Combine(context.CompilationProvider)` 로 바꿨다. `AttributeReferences` 는 적용 컴파일을 보관하지 않으므로 **컴파일도 함께 결합**했다(속성 추가 없음) — 의미 모델이 필요한 단계는 같은 컴파일에서 얻어, 해석된 심볼과 semantic model 이 항상 동일 컴파일 출처다.
+- **수정 ② 조기 반환 순서** — 참조 확인(`RemoteProcedureAttributeType == null`)을 `GetSemanticModel` **앞**으로 옮겼다. 지시된 `stubCalls` 외에 허브 후보·선언 검증도 같은 순서로 통일했다(셋 다 결과 동일 — 참조가 없으면 원래도 진단·생성이 없었다). DRPC 미참조 프로젝트에서 semantic model 을 만들지 않는다.
+- **수정 ③ 증분 단계 추적 이름** — `drpc-references`·`drpc-hub-candidates`·`drpc-stub-calls`·`drpc-declaration-candidates` (`WithTrackingName`, 4.3.0 참조 API 의 공개 확장).
+- **검토 후 채택하지 않은 것: 선언 후보 구문 선필터** — 속성 이름 기반 선필터는 드문 형태에서 의미 단계에 도달하지 못해 진단이 조용히 사라질 수 있고(이 리포는 진단 소실을 결함으로 다룬다 — `DRPCGEN012`/`013`), 그 이득이 그 트레이드오프를 정당화하지 못해 제외했다. 따라서 선언 파이프라인은 **속성이 붙은 모든 메서드를 후보로 방문한다**(비용이며 정확성 문제는 아니다).
+- **동작·진단·생성 결과 무변화** — 진단 ID/메시지/위치, 생성 소스 형태, hint name, 공개 API 전부 그대로다. 줄어든 것은 의미 분석 횟수뿐이며 **성능 수치는 이번 작업에서 측정하지 않았다**(측정은 별도 작업).
+- **전체 증분 재설계는 범위 밖** — 속성 단위 파이프라인(`ForAttributeWithMetadataName`) 전환은 **API 부재 때문이 아니라**(Roslyn 4.3.0 에 존재한다) 파이프라인 형태·동작 검증 비용 때문에 이번 범위 밖이며 별도 결정 사항이다. `RoslynAnalyzerApiVersion` 4.3.0 핀은 유지했다(Unity 6 번들 호환).
+- **테스트 추가** — `Test/DRPC.CodeGenerator.Tests/RpcHubGeneratorTests.cs`: `Compilation_without_drpc_reference_reports_nothing_and_generates_nothing`(DRPC 참조가 없는 컴파일에서 허브 후보·`[RemoteProcedure]` 선언·`{Method}Async` 호출부가 모두 들어와도 진단·생성 소스 0건, 생성기 예외 없음 = CS8785 부재), `Unrelated_attributes_named_remote_procedure_are_not_validated`(`[Obsolete("RemoteProcedure")]`·무관한 `Legacy.RemoteProcedure` 가 붙은 미지원 페이로드 메서드가 DRPCGEN003 오탐을 만들지 않음 — 진단은 실제 `[RemoteProcedure]` 1건뿐). 하네스 `GeneratorHarness` 에 `ReferencesWithoutDrpc` 참조 집합과 `Run(source, references)` 오버로드를 추가했다(테스트 인프라).
+- **문서** — `Document/06-Troubleshooting/Known-Issues.md` "동작상 알려진 한계" 절에 같은 한계 1항목 추가. `Document/03-Reference/Performance.md` 는 측정 작업이 아니므로 손대지 않았다.
+
 ## 2026-11-10 — E2E 실사용 시나리오 공백 4건 보강 (테스트만 추가 — 제품 코드 무변경)
 
 - **결함** — `Test/DRPC.E2E.Tests/RudpLoopbackTests.cs` 의 E2E 테스트가 전부 **단일 peer·순차** 실행이라, 상용 서버에서 흔한 (a) 다중 peer 동시 호출, (b) 접속/해제 churn, (c) 수신 in-flight 중 `RpcListenHandle.Dispose()`, (d) 같은 포트 재접속 시나리오가 검증되지 않았다. 기존 테스트는 삭제·약화하지 않고 4건을 **추가**했다.

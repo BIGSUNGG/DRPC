@@ -17,6 +17,14 @@ public sealed class RpcIncrementalGenerator : IIncrementalGenerator
     /// <summary>Registers the syntax providers and source outputs: hub stub generation, declaration type validation (DRPCGEN003), and generic call-site checks (DRPCGEN008).</summary>
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
+        // One AttributeReferences per compilation. It used to be built per candidate, repeating the three
+        // GetTypeByMetadataName lookups behind it. It keeps no Compilation of its own, so the pipelines that need a
+        // SemanticModel combine the compilation as well — the symbols it resolves belong to that same compilation.
+        IncrementalValueProvider<AttributeReferences> attributeReferences =
+            context.CompilationProvider
+                .Select(static (compilation, _) => new AttributeReferences(compilation))
+                .WithTrackingName("drpc-references");
+
         IncrementalValuesProvider<ClassDeclarationSyntax> candidates =
             context.SyntaxProvider.CreateSyntaxProvider(
                 static (node, _) => node is ClassDeclarationSyntax classDecl
@@ -24,7 +32,8 @@ public sealed class RpcIncrementalGenerator : IIncrementalGenerator
                     // Filter hub candidates by syntax only: non-partial classes must pass
                     // through too, so DRPCGEN001 can be raised for them.
                     && classDecl.BaseList.Types.Any(static b => b.Type.ToString().IndexOf("Hub", System.StringComparison.Ordinal) >= 0),
-                static (ctx, _) => (ClassDeclarationSyntax)ctx.Node);
+                static (ctx, _) => (ClassDeclarationSyntax)ctx.Node)
+                .WithTrackingName("drpc-hub-candidates");
 
         // Generic stub call sites (DRPCGEN008): structurally validate unresolved {Method}Async calls.
         IncrementalValuesProvider<InvocationExpressionSyntax> stubCalls =
@@ -32,27 +41,32 @@ public sealed class RpcIncrementalGenerator : IIncrementalGenerator
                 static (node, _) => node is InvocationExpressionSyntax inv
                     && inv.Expression is MemberAccessExpressionSyntax { Name.Identifier.ValueText: { } methodName }
                     && methodName.EndsWith("Async", System.StringComparison.Ordinal),
-                static (ctx, _) => (InvocationExpressionSyntax)ctx.Node);
+                static (ctx, _) => (InvocationExpressionSyntax)ctx.Node)
+                .WithTrackingName("drpc-stub-calls");
 
         // Declaration type validation (DRPCGEN003): [RemoteProcedure] methods get
         // parameter/return type validation in their declaring assembly regardless of any hub —
-        // the diagnostic appears right at the method declaration.
+        // the diagnostic appears right at the method declaration. Every attributed method is a candidate;
+        // the attribute check below is semantic (a syntax name filter would drop diagnostics for aliased attributes).
         IncrementalValuesProvider<MethodDeclarationSyntax> rpcDeclarations =
             context.SyntaxProvider.CreateSyntaxProvider(
                 static (node, _) => node is MethodDeclarationSyntax { AttributeLists.Count: > 0 },
-                static (ctx, _) => (MethodDeclarationSyntax)ctx.Node);
+                static (ctx, _) => (MethodDeclarationSyntax)ctx.Node)
+                .WithTrackingName("drpc-declaration-candidates");
 
-        context.RegisterSourceOutput(rpcDeclarations.Combine(context.CompilationProvider), static (spc, pair) =>
+        context.RegisterSourceOutput(rpcDeclarations.Combine(attributeReferences).Combine(context.CompilationProvider), static (spc, pair) =>
         {
-            var (syntax, compilation) = pair;
-            SemanticModel semanticModel = compilation.GetSemanticModel(syntax.SyntaxTree);
-            if (semanticModel.GetDeclaredSymbol(syntax) is not IMethodSymbol method)
+            var (declaration, compilation) = pair;
+            var (syntax, references) = declaration;
+
+            // Checked before any semantic work: a project without a DRPC.Attribute reference is not a target.
+            if (references.RemoteProcedureAttributeType == null)
             {
                 return;
             }
 
-            var references = new AttributeReferences(compilation);
-            if (references.RemoteProcedureAttributeType == null ||
+            SemanticModel semanticModel = compilation.GetSemanticModel(syntax.SyntaxTree);
+            if (semanticModel.GetDeclaredSymbol(syntax) is not IMethodSymbol method ||
                 !method.HasAttribute(references.RemoteProcedureAttributeType))
             {
                 return; // Method without [RemoteProcedure] — not a target.
@@ -62,17 +76,19 @@ public sealed class RpcIncrementalGenerator : IIncrementalGenerator
                 spc.ReportDiagnostic, syntax.Identifier.GetLocation());
         });
 
-        context.RegisterSourceOutput(stubCalls.Combine(context.CompilationProvider), static (spc, pair) =>
+        context.RegisterSourceOutput(stubCalls.Combine(attributeReferences).Combine(context.CompilationProvider), static (spc, pair) =>
         {
-            var (invocation, compilation) = pair;
-            SemanticModel semanticModel = compilation.GetSemanticModel(invocation.SyntaxTree);
+            var (call, compilation) = pair;
+            var (invocation, references) = call;
 
-            var references = new AttributeReferences(compilation);
+            // Checked before GetSemanticModel: a project without DRPC.Attribute must not build a semantic model
+            // per call site — this used to be the most expensive no-op path in unrelated builds.
             if (references.RemoteProcedureAttributeType == null)
             {
                 return; // Project without a DRPC.Attribute reference — not a target.
             }
 
+            SemanticModel semanticModel = compilation.GetSemanticModel(invocation.SyntaxTree);
             Diagnostic? diagnostic = GenericCallSiteCheck.Check(invocation, semanticModel, references);
             if (diagnostic != null)
             {
@@ -80,19 +96,20 @@ public sealed class RpcIncrementalGenerator : IIncrementalGenerator
             }
         });
 
-        context.RegisterSourceOutput(candidates.Combine(context.CompilationProvider), static (spc, pair) =>
+        context.RegisterSourceOutput(candidates.Combine(attributeReferences).Combine(context.CompilationProvider), static (spc, pair) =>
         {
-            var (syntax, compilation) = pair;
+            var (candidate, compilation) = pair;
+            var (syntax, references) = candidate;
+
+            if (references.RemoteProcedureAttributeType == null)
+            {
+                return; // Project without a DRPC.Attribute reference — not a target.
+            }
+
             SemanticModel semanticModel = compilation.GetSemanticModel(syntax.SyntaxTree);
             if (semanticModel.GetDeclaredSymbol(syntax) is not INamedTypeSymbol hubSymbol)
             {
                 return;
-            }
-
-            var references = new AttributeReferences(compilation);
-            if (references.RemoteProcedureAttributeType == null)
-            {
-                return; // Project without a DRPC.Attribute reference — not a target.
             }
 
             string? source = RpcHubSourceGenerator.Generate(hubSymbol, references, compilation,
