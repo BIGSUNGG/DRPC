@@ -10,7 +10,7 @@ updated: 2026-11-11
 
 ## 2026-11-11 — 감사 후속 3건 실측·결정 + 성능 기준선 재측정 — **제품 코드 변경 0**
 
-지난 감사에서 후속 대기열로 넘긴 3건을 "**측정 → 근거 있는 결정 → 기록**" 으로 종결하고, 미뤄 두었던 기준선 재측정까지 마쳤다. 결론적으로 **제품 코드는 바뀌지 않았다** — 세 건 모두 측정 결과가 "현행 유지"를 지지했다. 상세 원문은 `artifacts/production-audit/list-followups/`(저장소 ignore 경로), 벤치 코드는 `394f63c`, 기록 커밋은 `8d05559`·`86c87d2`(그리고 할당 축 보강 커밋).
+지난 감사에서 후속 대기열로 넘긴 3건을 "**측정 → 근거 있는 결정 → 기록**" 으로 종결하고, 미뤄 두었던 기준선 재측정까지 마쳤다. 결론적으로 **제품 코드는 바뀌지 않았다** — 세 건 모두 측정 결과가 "현행 유지"를 지지했다. 상세 원문은 `artifacts/production-audit/list-followups/`(저장소 ignore 경로), 벤치 코드는 `394f63c`, 기록 커밋은 `8d05559`·`86c87d2`, 할당 축 보강은 `476e38a`.
 
 - **① `IHubBase` DIM 의 Unity 6 IL2CPP 실기 검증 — 동작 확인, 추상 선언 전환 불필요**
   - Unity `6000.0.83f1` + IL2CPP 로 최소 계약 프로젝트를 빌드(`BUILD_RESULT: Succeeded errors=0`, `GameAssembly.dll` 생성)하고 빌드된 플레이어를 실행 — `DIM_PROBE_RESULT: DIM_IMPLEMENTED=True BARE_DIM_FORWARDED=True HUBBASE_CAUSE_RECORDED=True`, exit 0.
