@@ -5,7 +5,7 @@ using Xunit;
 namespace DRPC.CodeGenerator.Tests;
 
 /// <summary>
-/// Generator diagnostics (DRPCGEN001–011, excluding 004) and the shape of the generated output.
+/// Generator diagnostics (DRPCGEN001–012, excluding 004) and the shape of the generated output.
 /// Behavior pinned against the legacy version: Outgoing generates only <c>{Method}Async</c> (no sync [Obsolete] stubs).
 /// </summary>
 public class RpcHubGeneratorTests
@@ -106,8 +106,8 @@ public class RpcHubGeneratorTests
 
         Assert.Contains("private async global::System.Threading.Tasks.Task<byte[]> Compute_Requested(byte[] __parameterData)", result.GeneratedSource);
         Assert.Contains("private partial global::System.Threading.Tasks.Task<global::System.Int32> Compute_Implementation(global::System.Int32 value);", result.GeneratedSource);
-        Assert.Contains("MethodCallActions.Add(1, Compute_Requested);", result.GeneratedSource);
-        Assert.Contains("MethodDeliveryModes[1] = global::DRPC.RpcDeliveryMode.ReliableOrdered;", result.GeneratedSource);
+        Assert.Contains("__actions.Add(1, Compute_Requested);", result.GeneratedSource);
+        Assert.Contains("__modes[1] = global::DRPC.RpcDeliveryMode.ReliableOrdered;", result.GeneratedSource);
     }
 
     [Fact]
@@ -142,9 +142,304 @@ public class RpcHubGeneratorTests
             "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int In();",
             "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Out();"));
 
-        Assert.Contains("MethodCallActions.Add(1, In_Requested);", result.GeneratedSource);
+        Assert.Contains("__actions.Add(1, In_Requested);", result.GeneratedSource);
         Assert.DoesNotContain("Out_Requested", result.GeneratedSource);
         Assert.Contains("Task<global::System.Int32> OutAsync(global::System.Threading.CancellationToken cancellationToken = default)", result.GeneratedSource);
+    }
+
+    /// <summary>The session-factory parameter every hand-written hub constructor needs (fully qualified — the harness source has no DRPC usings).</summary>
+    const string HubCtorSignature =
+        "public TestServerHub(global::System.Func<global::DRPC.Shared.Network.HubBase, global::Communication.Shared.Sessions.ISession> sessionFactory)";
+
+    [Fact]
+    public void Generated_constructor_registers_handlers_through_RegisterRpcHandlers()
+    {
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);",
+            hubBody: "private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);"));
+
+        // Registration moved out of the constructor body into one published table (no per-entry dictionary writes).
+        Assert.Contains("RegisterRpcHandlers();", result.GeneratedSource);
+        Assert.Contains("protected void RegisterRpcHandlers()", result.GeneratedSource);
+        Assert.Contains("SetMethodTable(__actions, __modes);", result.GeneratedSource);
+        Assert.DoesNotContain("MethodCallActions.Add(", result.GeneratedSource);
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void User_constructor_calling_RegisterRpcHandlers_has_no_DRPCGEN012()
+    {
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);",
+            hubBody: $$"""
+                {{HubCtorSignature}}
+                    : base(sessionFactory)
+                {
+                    RegisterRpcHandlers();
+                }
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+                """));
+
+        Assert.DoesNotContain("DRPCGEN012", result.Diagnostics.Select(static d => d.Id));
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void User_constructor_without_registration_reports_DRPCGEN012_error()
+    {
+        string source = GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);",
+            hubBody: $$"""
+                {{HubCtorSignature}}
+                    : base(sessionFactory)
+                {
+                }
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+                """);
+
+        var result = GeneratorHarness.Run(source);
+        Diagnostic registration = Assert.Single(result.WithId("DRPCGEN012"));
+
+        // Reported on the offending constructor — the hub would compile and then fail every inbound call as UnknownMethod.
+        Assert.Equal(DiagnosticSeverity.Error, registration.Severity);
+        int ctorLine = Array.FindIndex(source.Split('\n'), static line => line.Contains(HubCtorSignature));
+        Assert.Equal(ctorLine, registration.Location.GetLineSpan().StartLinePosition.Line);
+
+        // The source is still generated, so adding the call fixes the build immediately (the method exists).
+        Assert.Contains("protected void RegisterRpcHandlers()", result.GeneratedSource);
+    }
+
+    [Fact]
+    public void User_constructor_chaining_with_this_has_no_DRPCGEN012()
+    {
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);",
+            hubBody: $$"""
+                public TestServerHub()
+                    : this(static hub => throw new global::System.NotSupportedException())
+                {
+                }
+
+                {{HubCtorSignature}}
+                    : base(sessionFactory)
+                {
+                    RegisterRpcHandlers();
+                }
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+                """));
+
+        // The chain reaches the registering constructor, so no diagnostic — and the hub still compiles.
+        Assert.DoesNotContain("DRPCGEN012", result.Diagnostics.Select(static d => d.Id));
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void User_constructor_this_qualified_registration_has_no_DRPCGEN012()
+    {
+        // A `this.`-qualified call is a registration path — the check binds the call symbol, not its spelling.
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);",
+            hubBody: $$"""
+                {{HubCtorSignature}}
+                    : base(sessionFactory)
+                {
+                    this.RegisterRpcHandlers();
+                }
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+                """));
+
+        Assert.DoesNotContain("DRPCGEN012", result.Diagnostics.Select(static d => d.Id));
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void User_constructor_registering_through_helper_method_has_no_DRPCGEN012()
+    {
+        // Indirect registration through a hub method the constructor calls is still a registration path.
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);",
+            hubBody: $$"""
+                {{HubCtorSignature}}
+                    : base(sessionFactory)
+                {
+                    Init();
+                }
+
+                void Init() => RegisterRpcHandlers();
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+                """));
+
+        Assert.DoesNotContain("DRPCGEN012", result.Diagnostics.Select(static d => d.Id));
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void User_constructor_calling_registration_through_base_has_no_DRPCGEN012()
+    {
+        // A `base.`-qualified call into a helper declared on a user base hub resolves to that base type — the hub's
+        // base chain counts as "the hub's methods", so the derived constructor is not flagged.
+        var result = GeneratorHarness.Run("""
+            using DRPC;
+            using DRPC.Server.Network;
+            using DRPC.Shared.Interface;
+            using DRPC.Shared.Network;
+            using Communication.Shared.Sessions;
+            using MessageProtocol;
+            using System;
+            using System.Collections.Generic;
+            using System.Threading.Tasks;
+
+            public interface ITestServerProcedures : IServerProcedureDeclarations
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);
+            }
+
+            public interface ITestClientProcedures : IClientProcedureDeclarations
+            {
+            }
+
+            public partial class TestBaseHub : ServerHub<ITestServerProcedures, ITestClientProcedures>
+            {
+                public TestBaseHub(Func<HubBase, ISession> sessionFactory)
+                    : base(sessionFactory)
+                {
+                    Init();
+                }
+
+                protected void Init() => RegisterRpcHandlers();
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+            }
+
+            public partial class TestDerivedHub : TestBaseHub
+            {
+                public TestDerivedHub(Func<HubBase, ISession> sessionFactory)
+                    : base(sessionFactory)
+                {
+                    base.Init();
+                }
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+            }
+            """);
+
+        Assert.DoesNotContain("DRPCGEN012", result.Diagnostics.Select(static d => d.Id));
+    }
+
+    [Fact]
+    public void Derived_hub_constructor_forwarding_to_base_hub_has_no_DRPCGEN012()
+    {
+        // A derived hub cannot inherit its base hub's constructor, so `: base(sessionFactory)` with an empty body is its
+        // natural form. The base hub's generated constructor already publishes the same MethodId table for the same
+        // closed contract, so forwarding registers the derived hub's inbound handlers — no diagnostic.
+        var result = GeneratorHarness.Run("""
+            using DRPC;
+            using DRPC.Server.Network;
+            using DRPC.Shared.Interface;
+            using DRPC.Shared.Network;
+            using Communication.Shared.Sessions;
+            using MessageProtocol;
+            using System;
+            using System.Collections.Generic;
+            using System.Threading.Tasks;
+
+            public interface ITestServerProcedures : IServerProcedureDeclarations
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);
+            }
+
+            public interface ITestClientProcedures : IClientProcedureDeclarations
+            {
+            }
+
+            public partial class TestBaseHub : ServerHub<ITestServerProcedures, ITestClientProcedures>
+            {
+                public TestBaseHub(Func<HubBase, ISession> sessionFactory)
+                    : base(sessionFactory)
+                {
+                    RegisterRpcHandlers();
+                }
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+            }
+
+            public partial class TestDerivedHub : TestBaseHub
+            {
+                public TestDerivedHub(Func<HubBase, ISession> sessionFactory)
+                    : base(sessionFactory)
+                {
+                }
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+            }
+            """);
+
+        Assert.DoesNotContain("DRPCGEN012", result.Diagnostics.Select(static d => d.Id));
+    }
+
+    [Fact]
+    public void User_constructor_chaining_to_framework_base_still_reports_DRPCGEN012()
+    {
+        // The base-chain exemption stops at user hubs: chaining straight to the framework base (ServerHub<,>) publishes
+        // no table, so the empty constructor is still flagged — the false-positive fix did not defuse the diagnostic.
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);",
+            hubBody: $$"""
+                {{HubCtorSignature}}
+                    : base(sessionFactory)
+                {
+                }
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+                """));
+
+        Diagnostic registration = Assert.Single(result.WithId("DRPCGEN012"));
+        Assert.Equal(DiagnosticSeverity.Error, registration.Severity);
+    }
+
+    [Fact]
+    public void User_constructor_calling_only_foreign_methods_reports_DRPCGEN012()
+    {
+        // The rule is not "any call passes": a call to an unrelated type registers nothing.
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);",
+            hubBody: $$"""
+                {{HubCtorSignature}}
+                    : base(sessionFactory)
+                {
+                    global::System.Console.WriteLine("ready");
+                }
+
+                private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);
+                """));
+
+        Assert.Single(result.WithId("DRPCGEN012"));
+    }
+
+    [Fact]
+    public void Hub_with_no_incoming_methods_needs_no_registration_call()
+    {
+        // Empty incoming contract: the inbound table is correctly empty, so a constructor that registers nothing is
+        // not a defect (the E2E RogueClientHub shape). Requiring the call there would be a false build error.
+        var result = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            serverContractBody: "",
+            hubBody: """
+                public TestClientHub(global::System.Func<global::DRPC.Shared.Network.HubBase, global::Communication.Shared.Sessions.ISession> sessionFactory)
+                    : base(sessionFactory)
+                {
+                }
+                """));
+
+        Assert.DoesNotContain("DRPCGEN012", result.Diagnostics.Select(static d => d.Id));
+
+        // The method is still emitted (a hand-written hub may call it) and still publishes through one step.
+        Assert.Contains("protected void RegisterRpcHandlers()", result.GeneratedSource);
+        Assert.Contains("SetMethodTable(__actions, __modes);", result.GeneratedSource);
     }
 
     [Fact]
@@ -444,7 +739,7 @@ public class RpcHubGeneratorTests
             """));
 
         Diagnostic_AssertIds(result, "DRPCGEN005");
-        Assert.DoesNotContain("MethodCallActions", result.GeneratedSource);
+        Assert.DoesNotContain("RegisterRpcHandlers", result.GeneratedSource);
     }
 
     [Fact]
@@ -520,8 +815,9 @@ public class RpcHubGeneratorTests
     static void Diagnostic_AssertIds(GeneratorHarness.GeneratorResult result, string id)
     {
         Assert.Contains(id, result.Diagnostics.Select(static d => d.Id));
-        // A hub halted by a diagnostic leaves no stubs behind.
-        Assert.DoesNotContain("MethodCallActions.Add", result.GeneratedSource);
+        // A hub halted by a diagnostic leaves no stubs behind — RegisterRpcHandlers exists only on the full-emit path,
+        // never in the skeleton emitted after a validation failure.
+        Assert.DoesNotContain("RegisterRpcHandlers", result.GeneratedSource);
     }
     [Fact]
     public void Per_call_timeout_is_emitted_into_request_calls()

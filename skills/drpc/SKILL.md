@@ -260,6 +260,7 @@ catch (RpcFaultException fault) when (fault.ErrorCode == RpcErrorCode.Validation
 | `TimeoutMs` on a `OneWay` method | Warning `DRPCGEN011` (no wait exists) |
 | Hub class not `partial` | Compile error `DRPCGEN001` |
 | Hub not inheriting `ClientHub<,>`/`ServerHub<,>` | Compile error `DRPCGEN002` |
+| Hand-declared hub constructor that doesn't register the generated handlers | Compile error `DRPCGEN012` (if it slipped through: every inbound call fails as `UnknownMethod`) |
 | `Validation = true` but no `_Validate` implemented | Compile error (fail-closed — partial declaration disappears) |
 | Calling a method whose ID is missing on the peer (one end rebuilt without the other) | `RpcFaultException` (`UnknownMethod`) at runtime |
 | One end encrypted, other plaintext | RUDP connect succeeds but **no RPC ever completes** — wire incompatibility, not a fallback |
@@ -280,6 +281,7 @@ catch (RpcFaultException fault) when (fault.ErrorCode == RpcErrorCode.Validation
 | `DRPCGEN007`–`009` | error | Invalid generic-procedure declaration / undeclared call-site type argument / malformed declaration |
 | `DRPCGEN010` | error | `TimeoutMs` not positive and not -1 |
 | `DRPCGEN011` | warning | `TimeoutMs` combined with `OneWay` (meaningless) |
+| `DRPCGEN012` | error | A hand-declared hub constructor never reaches the generated handlers — call `RegisterRpcHandlers()` from it or chain with `: this(...)`. Exempt: `: base(<base hub ctor>)` forwarding (the base hub publishes the same table) and hubs with no incoming method |
 
 ## Advanced
 
@@ -348,7 +350,7 @@ using var client = await RpcClient.ConnectAsync(host, port, key,
 
 The generated `ConnectAsync`/`ListenAsync` wiring covers the common path. Drop to `RpcClient`/`RpcHost` when you need something it doesn't express — a scalar connect budget or accept cap without building an `RpcEndpointOptions`, a custom session queue policy (`MessageQueueOptions`), or constructing hubs through your own DI/factory.
 
-**Contract:** hub bases declare `protected THub(Func<HubBase, ISession> sessionFactory)`, and the generator emits a `public` forwarding constructor on your hub — that public constructor is what lets `RpcClient`/`RpcHost` (and your examples) build the hub from outside. If you hand-declare the constructor instead, it must accept the session factory and be publicly accessible. `HubSessionFactory.CreateRudpSession(channel, hub)` (optionally with `MessageQueueOptions`) is the standard session implementation, and both helpers take a `Func<IMessageChannel, THub>` hubFactory that receives the connected channel:
+**Contract:** hub bases declare `protected THub(Func<HubBase, ISession> sessionFactory)`, and the generator emits a `public` forwarding constructor on your hub — that public constructor is what lets `RpcClient`/`RpcHost` (and your examples) build the hub from outside. If you hand-declare the constructor instead, it must accept the session factory, be publicly accessible, **and reach the generated `RegisterRpcHandlers()`** (call it directly, call it as `this.RegisterRpcHandlers()`, or call a helper method of yours that does — or chain to a constructor that does with `: this(...)`) — the generated constructor is skipped in that case, so a constructor that never registers leaves the inbound method table empty and every inbound call fails as `UnknownMethod`; the generator turns that into a build error (`DRPCGEN012`). A derived hub that forwards to a base hub constructor with `: base(...)` is exempt, because that base hub publishes the same table for the same closed contract, as is a hub whose incoming contract declares no method. `HubSessionFactory.CreateRudpSession(channel, hub)` (optionally with `MessageQueueOptions`) is the standard session implementation, and both helpers take a `Func<IMessageChannel, THub>` hubFactory that receives the connected channel:
 
 ```csharp
 // Client: manual connect with an 800 ms budget (fast-fail on silent hosts).
@@ -378,7 +380,7 @@ await using var handle = await RpcHost.ListenAsync<GameServerHub>(9050, 100, "se
 ### Generator & contract deep cuts
 
 - **Method-ID stability:** hash-based auto IDs survive reordering and renaming-free refactors, but **renaming a method or changing its parameter list changes the wire ID**. For contracts peers share across deployments, pin explicit `methodId` values.
-- **What the generator emits per hub:** static `ConnectAsync`/`ListenAsync` overload families, `Task`-returning `{Method}Async` stubs (async only — no sync stubs), generic stubs with type-parameter inference, and `private partial {Method}_Implementation` (+ `{Name}_Validate` when `Validation = true`) declarations for you to fill. Generic implementations keep the open type parameters (`_Implementation<T...>`); dispatch calls closed combinations.
+- **What the generator emits per hub:** static `ConnectAsync`/`ListenAsync` overload families, `protected void RegisterRpcHandlers()` (the inbound method table, published in one step; the generated constructor calls it — a hand-declared constructor must too, else `DRPCGEN012`), `Task`-returning `{Method}Async` stubs (async only — no sync stubs), generic stubs with type-parameter inference, and `private partial {Method}_Implementation` (+ `{Name}_Validate` when `Validation = true`) declarations for you to fill. Generic implementations keep the open type parameters (`_Implementation<T...>`); dispatch calls closed combinations.
 - **Validation gate details:** `_Validate` receives the same parameters as the method and must return `Task<bool>`. Only `true` invokes `_Implementation`; `false` produces a `ValidationFailed` (7) response without executing it. One-way calls skip silently (no response channel). Missing `_Validate` under `Validation = true` is a compile error — the gate can never silently pass.
 - **Skeleton safety net:** when validation of a member fails, the generator still emits the `_Implementation`/`_Validate` declarations so you get one precise error instead of a wall of CS0759 follow-ups.
 - **Strict payload rule:** parameter/return types must be primitives, supported collections, or carry `[Message]`/`[GenericMessage]` — a type implementing the serializer interface without the attribute is rejected too.

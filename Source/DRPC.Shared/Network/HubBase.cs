@@ -32,11 +32,15 @@ public abstract class HubBase : IHubBase, IDisposable
 {
     readonly ISession _session;
 
+    Dictionary<int, Func<byte[], Task<byte[]>>> _methodCallActions = new();
+
+    Dictionary<int, RpcDeliveryMode> _methodDeliveryModes = new();
+
     /// <summary>MethodId → handler delegate (payload bytes → response payload bytes).</summary>
-    protected Dictionary<int, Func<byte[], Task<byte[]>>> MethodCallActions { get; } = new();
+    protected Dictionary<int, Func<byte[], Task<byte[]>>> MethodCallActions => Volatile.Read(ref _methodCallActions);
 
     /// <summary>Incoming MethodId → delivery mode used when sending the response or error (matched to the request's mode).</summary>
-    protected Dictionary<int, RpcDeliveryMode> MethodDeliveryModes { get; } = new();
+    protected Dictionary<int, RpcDeliveryMode> MethodDeliveryModes => Volatile.Read(ref _methodDeliveryModes);
 
     /// <summary>Next CallId. 0 is reserved for one-way and is never allocated.</summary>
     int _nextCallId;
@@ -172,6 +176,32 @@ public abstract class HubBase : IHubBase, IDisposable
 
     /// <summary>The transport entry point, also used to observe session events. Protected surface used by generated code.</summary>
     protected internal ISession Session => _session;
+
+    /// <summary>Publishes the generated inbound method table in one step. The generated <c>RegisterRpcHandlers</c> method calls
+    /// this with fully built dictionaries, so a receive thread never observes a partially filled table.</summary>
+    /// <remarks>Replaces (does not merge with) whatever the tables held before — direct <c>Add</c>/indexer registration is only
+    /// for hand-built hubs and the test doubles. Both references are published with <c>Volatile.Write</c> so a weak memory model
+    /// (ARM64, Unity IL2CPP) cannot observe a new table reference next to stale contents or the other field's previous value;
+    /// the matching getters read with <c>Volatile.Read</c>.</remarks>
+    protected void SetMethodTable(
+        Dictionary<int, Func<byte[], Task<byte[]>>> methodCallActions,
+        Dictionary<int, RpcDeliveryMode> methodDeliveryModes)
+    {
+        if (methodCallActions is null)
+        {
+            throw new ArgumentNullException(nameof(methodCallActions));
+        }
+
+        if (methodDeliveryModes is null)
+        {
+            throw new ArgumentNullException(nameof(methodDeliveryModes));
+        }
+
+        // Actions first: an unregistered MethodId resolves its mode to ReliableOrdered, so a handler that
+        // becomes visible before its mode entry still dispatches with the safe default.
+        Volatile.Write(ref _methodCallActions, methodCallActions);
+        Volatile.Write(ref _methodDeliveryModes, methodDeliveryModes);
+    }
 
     /// <summary>Sends a one-way request. CallId is fixed at 0 (no wait-table entry).</summary>
     protected async Task SendRPC(int methodId, byte[] parameterData, RpcDeliveryMode mode)

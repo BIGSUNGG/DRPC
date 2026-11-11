@@ -95,7 +95,7 @@ public sealed class RpcIncrementalGenerator : IIncrementalGenerator
                 return; // Project without a DRPC.Attribute reference — not a target.
             }
 
-            string? source = RpcHubSourceGenerator.Generate(hubSymbol, references,
+            string? source = RpcHubSourceGenerator.Generate(hubSymbol, references, compilation,
                 diagnostic => spc.ReportDiagnostic(diagnostic),
                 syntax.Identifier.GetLocation());
 

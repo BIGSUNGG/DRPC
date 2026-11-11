@@ -207,7 +207,7 @@ public class GenericProcedureGeneratorTests
             "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] T Bad<T>(T value);"));
 
         Assert.True(result.HasDiagnostic("DRPCGEN007"));
-        Assert.DoesNotContain("MethodCallActions.Add", result.GeneratedSource);
+        Assert.DoesNotContain("RegisterRpcHandlers", result.GeneratedSource);
     }
 
     [Fact]

@@ -20,9 +20,10 @@ internal static class RpcHubSourceGenerator
     /// </summary>
     /// <param name="hubSymbol">The hub class marked with [RpcHub].</param>
     /// <param name="references">Cached references to DRPC attribute symbols.</param>
+    /// <param name="compilation">The input compilation — used to bind calls inside hand-declared hub constructors.</param>
     /// <param name="report">Receives diagnostics.</param>
     /// <param name="fallbackLocation">Location used when a symbol has no source location.</param>
-    public static string? Generate(INamedTypeSymbol hubSymbol, AttributeReferences references,
+    public static string? Generate(INamedTypeSymbol hubSymbol, AttributeReferences references, Compilation compilation,
         System.Action<Diagnostic> report, Location fallbackLocation)
     {
         if (!hubSymbol.DeclaringSyntaxReferences.Any(static s => s.GetSyntax() is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax c
@@ -67,7 +68,144 @@ internal static class RpcHubSourceGenerator
             return Emitter.RpcHubEmitter.EmitSkeleton(model);
         }
 
+        // Checked only on the emit path: the skeleton carries no RegisterRpcHandlers method, so asking the
+        // user to call it there would be unfollowable (and the already-reported error blocks the build anyway).
+        ReportUnregisteredConstructors(model, compilation, report);
+
         return Emitter.RpcHubEmitter.Emit(model);
+    }
+
+    /// <summary>
+    /// Reports DRPCGEN012 for each hub-declared constructor that neither chains with <c>: this(...)</c>/<c>: base(&lt;hub&gt;)</c>
+    /// nor reaches any hub method, so the generated <c>RegisterRpcHandlers()</c> never runs. Such a hub compiles but its
+    /// inbound method table stays empty, so every inbound call fails as UnknownMethod with no build-time signal — the
+    /// diagnostic turns that into a build error.
+    /// </summary>
+    /// <remarks>Hubs whose incoming contract declares no method are skipped: an empty table is their correct end state
+    /// (that is how raw-probe hubs are built), so a constructor that registers nothing is not a defect there.</remarks>
+    static void ReportUnregisteredConstructors(TypeMetadata model, Compilation compilation,
+        System.Action<Diagnostic> report)
+    {
+        if (model.Incoming.Length == 0)
+        {
+            return;
+        }
+
+        INamedTypeSymbol hubSymbol = model.Symbol;
+
+        foreach (IMethodSymbol constructor in hubSymbol.InstanceConstructors)
+        {
+            if (constructor.IsImplicitlyDeclared)
+            {
+                continue;
+            }
+
+            foreach (Microsoft.CodeAnalysis.CSharp.Syntax.ConstructorDeclarationSyntax syntax in constructor
+                         .DeclaringSyntaxReferences
+                         .Select(static reference => reference.GetSyntax())
+                         .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ConstructorDeclarationSyntax>())
+            {
+                // A this(...) chain reaches the constructor that registers (which is checked on its own). A base(<hub>)
+                // chain does the same for a derived hub, which cannot inherit its base's constructor.
+                if (syntax.Initializer is { } initializer &&
+                    (initializer.ThisOrBaseKeyword.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.ThisKeyword) ||
+                     ChainsToHubConstructor(initializer, compilation)))
+                {
+                    continue;
+                }
+
+                if (ReachesRegistration(syntax, hubSymbol, compilation))
+                {
+                    continue;
+                }
+
+                report(Diagnostic.Create(DiagnosticDescriptors.MissingHandlerRegistration,
+                    syntax.GetLocation(), hubSymbol.Name));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether a constructor initializer targets a constructor declared by a DRPC hub type — a user hub whose base chain
+    /// contains <c>ClientHub&lt;,&gt;</c>/<c>ServerHub&lt;,&gt;</c> (<see cref="TryResolveHub"/> accepts it). That hub publishes the
+    /// same generated table for the same closed contract arguments, so forwarding to its constructor registers this
+    /// hub's inbound handlers too. Chaining straight to a framework base (<c>HubBase</c>·<c>ClientHub&lt;,&gt;</c>·
+    /// <c>ServerHub&lt;,&gt;</c> themselves) registers nothing, so the body still has to do it.
+    /// </summary>
+    /// <remarks>The target constructor is diagnosed on its own, so a base hub that registers nothing is reported at the
+    /// base hub — a forwarding chain cannot hide that. An initializer whose target does not bind counts as a hub chain:
+    /// half-written code must not be reported as a registration failure.</remarks>
+    static bool ChainsToHubConstructor(Microsoft.CodeAnalysis.CSharp.Syntax.ConstructorInitializerSyntax initializer,
+        Compilation compilation)
+    {
+        SymbolInfo info = compilation.GetSemanticModel(initializer.SyntaxTree).GetSymbolInfo(initializer);
+        if (info.Symbol is null && info.CandidateSymbols.Length == 0)
+        {
+            return true;
+        }
+
+        // An overload-ambiguous initializer keeps its candidates; taking the first one is enough to ask "is this a hub's?".
+        ISymbol? target = info.Symbol ?? info.CandidateSymbols[0];
+        return target is IMethodSymbol { MethodKind: MethodKind.Constructor, ContainingType: { } containingType } &&
+               TryResolveHub(containingType, out _, out _, out _);
+    }
+
+    /// <summary>
+    /// Whether the constructor body (block or expression body) reaches a registration path: it calls an ordinary method
+    /// declared by the hub type or by one of its base types. The call is bound by symbol, not by spelling, so
+    /// <c>RegisterRpcHandlers()</c>, <c>this.RegisterRpcHandlers()</c>, <c>base.Init()</c> and a helper method that
+    /// registers all count the same way. A call that cannot be bound counts as reaching one — the generated method does
+    /// not exist in the input compilation, and half-written code must not be reported as a registration failure.
+    /// </summary>
+    /// <remarks>Registration performed by a method the constructor does not call cannot be proven statically, so only a
+    /// constructor that reaches no hub method at all is reported (a call to an unrelated type is not a registration path).</remarks>
+    static bool ReachesRegistration(Microsoft.CodeAnalysis.CSharp.Syntax.ConstructorDeclarationSyntax constructor,
+        INamedTypeSymbol hubSymbol, Compilation compilation)
+    {
+        // Only the body counts here: a `: base(...)` initializer is judged separately (see ChainsToHubConstructor).
+        Microsoft.CodeAnalysis.SyntaxNode? body = constructor.Body ?? (Microsoft.CodeAnalysis.SyntaxNode?)constructor.ExpressionBody;
+        if (body is null)
+        {
+            return false;
+        }
+
+        SemanticModel semanticModel = compilation.GetSemanticModel(body.SyntaxTree);
+
+        foreach (Microsoft.CodeAnalysis.CSharp.Syntax.InvocationExpressionSyntax invocation in
+                 body.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.InvocationExpressionSyntax>())
+        {
+            SymbolInfo info = semanticModel.GetSymbolInfo(invocation);
+            if (info.Symbol is null && info.CandidateSymbols.Length == 0)
+            {
+                // Unresolved — cannot be proven wrong, so it counts as a registration path (false positives first).
+                return true;
+            }
+
+            // An overload-ambiguous call keeps its candidates; taking the first one is enough to ask "is this the hub's?".
+            ISymbol? callee = info.Symbol ?? info.CandidateSymbols[0];
+            if (callee is IMethodSymbol { MethodKind: MethodKind.Ordinary } method &&
+                IsDeclaredByHubOrBase(method.ContainingType, hubSymbol))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Whether <paramref name="containingType"/> is the hub type itself or one of its base types — where the
+    /// generated registration method and the user's own helper methods live.</summary>
+    static bool IsDeclaredByHubOrBase(INamedTypeSymbol? containingType, INamedTypeSymbol hubSymbol)
+    {
+        for (INamedTypeSymbol? current = hubSymbol; current != null; current = current.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(current, containingType))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     static bool Validate(DeclarationsMetadata declarations, AttributeReferences references,

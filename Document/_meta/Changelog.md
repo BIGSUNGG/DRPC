@@ -8,6 +8,21 @@ updated: 2026-11-10
 
 # Changelog
 
+## 2026-11-10 — 수신 등록표 원자 게시 + 생성 `RegisterRpcHandlers()` (무증상 UnknownMethod 제거)
+
+- **등록표 원자 게시 지점 신설(`HubBase.SetMethodTable`)** — 수신 등록표(`MethodCallActions`/`MethodDeliveryModes`)를 채우는 곳은 생성 ctor 본문뿐이었는데, `: base(sessionFactory)` 가 `sessionFactory.Invoke(this)` 로 세션을 먼저 만들고 등록은 그 뒤 본문에서 건별 `Add`/인덱서로 이뤄졌다. 살아 있는 수신 파이프라인이 부분 구축된 Dictionary 를 관측할 수 있는 경쟁을 없애기 위해 두 속성을 private backing field 를 가진 식 본문 속성으로 바꾸고(`protected` 이름·타입·접근자 동일 — 외부 시그니처 무변화, `Add`/인덱서 직접 등록도 계속 동작), 완성된 두 표를 한 번에 교체하는 `protected void SetMethodTable(actions, modes)` 를 추가했다. 액션 표를 먼저 대입하는 순서는 안전하다 — 모드 미등록 MethodId 는 `ResolveMode` 가 `ReliableOrdered` 로 폴백한다.
+- **생성 `RegisterRpcHandlers()` 분리** — 생성기가 ctor 본문의 등록 라인을 `local Dictionary` 를 채운 뒤 `SetMethodTable(__actions, __modes)` 로 게시하는 `protected void RegisterRpcHandlers()` 로 이동하고, 생성 ctor 본문은 `RegisterRpcHandlers();` 한 줄이 된다. 이 메서드는 **정상 방출 경로에서 항상** 방출된다(계약 메서드 0개·사용자 선언 생성자 존재 시에도) — 검증 실패로 스켈레톤만 나가는 경로에는 없다(그 경로에서는 호출을 요구할 수 없다).
+- **`DRPCGEN012`(Error) 신설** — 사용자가 직접 선언한 허브 생성자가 등록 경로에 닿지 않으면 그 생성자 위치에 빌드 오류를 낸다. 판정 규칙은 다음과 같다.
+  - **① `: this(...)`** — 통과. 대상 생성자가 스스로 검사된다.
+  - **② `: base(<허브 ctor>)`** — 대상 생성자의 `ContainingType` 이 **DRPC 허브 타입**(`ClientHub<>`/`ServerHub<>` 를 상속하는 사용자 허브 — `TryResolveHub` 성립)이면 통과. 파생 허브는 베이스 허브 생성자를 상속할 수 없어 순수 전달 생성자가 유일한 자연 형태이고, 베이스의 생성된 ctor 가 같은 닫힌 제네릭 인자에 대해 같은 MethodId·모드·`{Method}_Requested` 로 표를 이미 게시하므로 수신이 정상 동작한다. 대상 해석 실패(심볼·후보 없음)도 통과 — 반쯤 쓴 코드를 등록 실패로 보고하지 않는다.
+  - **③ `: base(<프레임워크 베이스>)` 또는 이니셜라이저 없음** — 통과시키지 않고 본문의 허브 메서드 호출을 요구한다(`HubBase`·`ClientHub<>`·`ServerHub<>` 자체는 등록표를 게시하지 않는다).
+  - **④ 본문의 허브 메서드 호출** — 블록/식 본문이 허브 타입이나 그 베이스 타입이 선언한 `Ordinary` 메서드를 호출하면 통과. 호출은 심볼로 바인딩하므로 `RegisterRpcHandlers()`·`this.`·`base.Init()`·헬퍼 메서드가 모두 동일하게 인정되고, 무관한 타입의 호출은 등록 경로가 아니다.
+  - **⑤ 심볼 미해결** — 통과(오탐 회피). 생성된 메서드는 입력 컴파일에 존재하지 않는다.
+  - **⑥ 수신 메서드가 0개인 허브** — 진단 대상에서 제외한다. 등록표가 빈 것이 그 허브의 정상 종착 상태이므로(리포 자신의 `RogueClientHub` 가 이 형태다 — 빈 계약 + 등록 호출 없는 생성자) 등록 호출이 없는 생성자를 결함으로 보지 않는다.
+  - **⑦ 배경·영향** — 이전에는 등록표가 영원히 비어 **빌드는 성공하고 모든 수신 호출이 조용히 `UnknownMethod`(2)로 실패**하는 무증상 전면 장애였다. 진단을 보고해도 생성 소스는 계속 방출하므로 생성자가 등록 경로를 갖도록 고치면 즉시 해결되고, 베이스 허브 자신의 등록 누락은 그 베이스 허브 위치에서 따로 진단되므로 전달 체인 뒤에 무증상 누락이 숨지 않는다. DRPCGEN001–011 동작·문구 무변화.
+- **공개 API·와이어 무변화** — 추가만 있다(`HubBase.SetMethodTable`·생성 `RegisterRpcHandlers()`); 기존 시그니처·와이어 포맷·버전은 그대로다.
+- **테스트 추가** — `RpcHubGeneratorTests.Generated_constructor_registers_handlers_through_RegisterRpcHandlers`(생성 ctor 가 `RegisterRpcHandlers()` 호출·`SetMethodTable(` 게시를 쓰고 `MethodCallActions.Add(` 를 직접 쓰지 않음 + 생성 소스 컴파일 무오류), `User_constructor_calling_RegisterRpcHandlers_has_no_DRPCGEN012`, `User_constructor_without_registration_reports_DRPCGEN012_error`(Error 1건·해당 생성자 줄 위치·그래도 `RegisterRpcHandlers` 방출), `User_constructor_chaining_with_this_has_no_DRPCGEN012`, `User_constructor_this_qualified_registration_has_no_DRPCGEN012`, `User_constructor_registering_through_helper_method_has_no_DRPCGEN012`, `User_constructor_calling_registration_through_base_has_no_DRPCGEN012`, `User_constructor_calling_only_foreign_methods_reports_DRPCGEN012`, `Hub_with_no_incoming_methods_needs_no_registration_call`, `Derived_hub_constructor_forwarding_to_base_hub_has_no_DRPCGEN012`(순수 전달 생성자 오탐 없음), `User_constructor_chaining_to_framework_base_still_reports_DRPCGEN012`(프레임워크 베이스 대상은 여전히 Error 1건 — 오탐 수정이 진단을 무력화하지 않았음을 고정). 기존 등록 배선 단언 2건은 새 방출 형태(`__actions.Add`/`__modes[...]`)로 표기만 갱신했고, "진단 시 스텁 미방출" 단언 3곳(`Diagnostic_AssertIds` 헬퍼·`DRPCGEN005`·`DRPCGEN007` 테스트)은 더 이상 생성 소스에 없는 `MethodCallActions` 대신 정상 방출에만 존재하는 `RegisterRpcHandlers` 토큰으로 교체해 판별력을 되살렸다.
+
 ## 2026-11-10 — 컬렉션 길이 프리픽스 가드 (원격 DoS 수정)
 
 - **수신 컬렉션 사전 할당 전 길이 검증 추가** — `RpcPayload.EmitRead` 의 배열(`T[]` — `byte[]` 제외)과 `List<T>` 분기가 와이어에서 읽은 개수를 검증 없이 `new T[__lengthN]`/`new List<T>(__lengthN)` 에 넘겨, 4바이트 길이 프리픽스(예: `0x40000000`)만 담은 프레임으로 서버에 GB급 할당을 유발할 수 있었다(원격 DoS·OOM). 이제 `ReadInt32()` 직후·할당 직전에 다음 순서로 검증한다:

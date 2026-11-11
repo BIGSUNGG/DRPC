@@ -6,13 +6,17 @@ namespace DRPC.CodeGenerator.Emitter;
 
 /// <summary>
 /// Renders the generated code for a single partial hub.
-/// Layout: constructor (receive registration) → connect/listen → payload helpers →
+/// Layout: constructor (session wiring) → inbound handler registration → connect/listen → payload helpers →
 /// outgoing stubs → incoming dispatch.
 /// </summary>
 internal static partial class RpcHubEmitter
 {
     const string SessionFactoryType =
         "global::System.Func<global::DRPC.Shared.Network.HubBase, global::Communication.Shared.Sessions.ISession>";
+
+    /// <summary>Single source of the emitted inbound-registration method name. DRPCGEN012 does not match this
+    /// spelling — it binds symbols — so the constant stays private to the emitter.</summary>
+    private const string RegisterMethodName = "RegisterRpcHandlers";
 
     /// <summary>Renders the full generated partial class source for the hub.</summary>
     public static string Emit(TypeMetadata model)
@@ -110,6 +114,7 @@ internal static partial class RpcHubEmitter
         string inner = indent + "    ";
 
         EmitConstructor(sb, model, inner);
+        EmitRegisterRpcHandlers(sb, model, inner);
 
         if (model.IsServerEndpoint)
         {
@@ -164,7 +169,7 @@ internal static partial class RpcHubEmitter
         string hub = model.Symbol.Name;
 
         // Skipped when the user declared a constructor, to avoid a collision
-        // (that constructor must accept the session factory).
+        // (that constructor must accept the session factory and call RegisterRpcHandlers — DRPCGEN012).
         if (!model.Symbol.InstanceConstructors.All(static c => c.IsImplicitlyDeclared))
         {
             return;
@@ -173,12 +178,35 @@ internal static partial class RpcHubEmitter
         sb.AppendLine($"{indent}public {hub}({SessionFactoryType} sessionFactory)");
         sb.AppendLine($"{indent}    : base(sessionFactory)");
         sb.AppendLine($"{indent}{{");
-        foreach (MethodMetadata method in model.Incoming)
+        sb.AppendLine($"{indent}    {RegisterMethodName}();");
+        sb.AppendLine($"{indent}}}");
+        sb.AppendLine();
+    }
+
+    /// <summary>
+    /// Emits the inbound handler registration. Emitted unconditionally — also with zero contract methods and also
+    /// when the user declared a constructor — because a hand-written constructor must be able to call it; the
+    /// build itself fails there instead (DRPCGEN012) if that call is missing.
+    /// </summary>
+    static void EmitRegisterRpcHandlers(StringBuilder sb, TypeMetadata model, string indent)
+    {
+        MethodMetadata[] incoming = model.Incoming;
+
+        sb.AppendLine($"{indent}/// <summary>Registers the generated inbound RPC handlers. The generated constructor calls this; a");
+        sb.AppendLine($"{indent}/// hand-written constructor must call it too, otherwise every inbound call fails with UnknownMethod.</summary>");
+        sb.AppendLine($"{indent}protected void {RegisterMethodName}()");
+        sb.AppendLine($"{indent}{{");
+        sb.AppendLine($"{indent}    var __actions = new global::System.Collections.Generic.Dictionary<int, global::System.Func<byte[], global::System.Threading.Tasks.Task<byte[]>>>({incoming.Length});");
+        sb.AppendLine($"{indent}    var __modes = new global::System.Collections.Generic.Dictionary<int, global::DRPC.RpcDeliveryMode>({incoming.Length});");
+
+        foreach (MethodMetadata method in incoming)
         {
-            sb.AppendLine($"{indent}    MethodCallActions.Add({method.MethodId}, {method.MethodName}_Requested);");
-            sb.AppendLine($"{indent}    MethodDeliveryModes[{method.MethodId}] = {method.ModeExpression};");
+            sb.AppendLine($"{indent}    __actions.Add({method.MethodId}, {method.MethodName}_Requested);");
+            sb.AppendLine($"{indent}    __modes[{method.MethodId}] = {method.ModeExpression};");
         }
 
+        // One publication step: the receive path never sees a table that is still being filled.
+        sb.AppendLine($"{indent}    SetMethodTable(__actions, __modes);");
         sb.AppendLine($"{indent}}}");
         sb.AppendLine();
     }

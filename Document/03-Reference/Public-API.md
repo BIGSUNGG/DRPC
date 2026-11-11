@@ -115,6 +115,7 @@ public abstract class ServerHub<TSPD, TCPD> : HubBase<TSPD, TCPD> { /* 위와 �
 | `bool SendErrorDetails { get; set; } = true` | `Unhandled` 오류의 원격 응답에 예외 상세 실을지(기본 true·기존 동작). false면 고정 문구 전송 — 인터넷 노출 엔드포인트 권장. 서버측 Trace 기록은 항상 유지 |
 | `protected virtual Task<bool> AuthorizeRequestAsync(int methodId)` | 호출 권한 검증 훯(기본 전부 허용). 서버 허브 override 로 메서드별 권한 검사 — 거부 시 non-one-way 는 `PermissionDenied` 오류, one-way 는 drop. 등록표 조회 전에 판정(메서드 존재 노출 없음) |
 | `protected Task ProcessRequestAsync(ProcedureCallRequestMessage message)` | 수신 요청 디스패치(예외 방화벽 포함). 테스트 이중 관측용 시임 — 사용자 코드 직접 호출 비대상(생성 스텁도 호출하지 않는다) |
+| `protected void SetMethodTable(Dictionary<int, Func<byte[], Task<byte[]>>> methodCallActions, Dictionary<int, RpcDeliveryMode> methodDeliveryModes)` | 생성된 수신 등록표(`MethodCallActions`/`MethodDeliveryModes`)를 **한 단계로 게시** — 완성된 표로 교체(병합 아님)하므로 수신 스레드가 부분 구축 상태를 관측하지 않는다. 생성 `RegisterRpcHandlers()` 가 호출. null 인자는 `ArgumentNullException` |
 | `int MaxPendingCalls { get; set; }` | 기본 0(무제한). 응답 대기 중 outgoing 호출 상한 — 도달 시 새 호출은 즉시 `InvalidOperationException`(fail-fast). 검사·등록 경쟁으로 순간적 초과 가능(근사 강제) |
 | `event Action? Disconnected` | 끊김 1회(대기 호출은 이미 실패 처리된 뒤) |
 | `void Disconnect()` | 대기 취소 + 세션 끊김 + 이벤트 |
@@ -145,6 +146,9 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
     // Incoming: 사용자가 이 partial 을 구현한다
     private partial Task<int> EchoSum_Implementation(List<float> values);
     private partial Task<T> GetConfig_Implementation<T>();    // 제네릭은 타입 파라미터까지 동일하게
+
+    // 수신 등록 — 생성 ctor 가 호출한다. 직접 생성자를 선언했다면 그 생성자도 호출해야 한다(누락 시 DRPCGEN012)
+    protected void RegisterRpcHandlers();
 }
 ```
 
@@ -194,6 +198,7 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | DRPCGEN003 | error | 지원 안 되는 타입·`ref/out`·제네릭 메서드·`Task` 반환·중복 메서드명(오버로드). **선언부 발동**: 허브 유무와 무관하게 계약을 선언한 어셈블리에서 매개변수·반환 검증(메서드 위치 진단). **엄격 규칙**: `[Message]`/`[GenericMessage]` 표시 속성이 없는 `IMessageSerializable<T>` 구현 타입도 거부. **스켈레톤**: 검증 실패 시에도 `_Implementation`/`_Validate` 정의 선언만 배출해 CS0759 후속 에러 벽 방지 |
 | DRPCGEN005 | error | 한 계약 안에서 MethodId 중복(명시 중복·이름 해시 충돌 포함) |
 | DRPCGEN006 | error | `OneWay = true` 인데 반환이 void 가 아님 |
+| DRPCGEN012 | error | 허브가 직접 선언한 생성자가 생성된 RPC 등록(`RegisterRpcHandlers()`)에 도달하지 않음 — 호출하거나 `: this(...)` 로 체인해야 한다(누락 시 등록표가 비어 모든 수신 호출이 `UnknownMethod`). 예외: 파생 허브가 `: base(<허브 ctor>)` 로 전달하는 경우(베이스 허브가 같은 닫힌 계약의 표를 게시)와 수신 메서드가 0개인 허브. 진단을 보고해도 생성 소스는 계속 방출된다 |
 
 ## 빌드·테스트
 
