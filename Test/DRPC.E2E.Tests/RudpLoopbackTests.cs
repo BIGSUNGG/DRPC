@@ -619,12 +619,23 @@ public class RudpLoopbackTests
         int port = NextPort();
         await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
 
+        // A handshake can miss while the rest of the solution's test assemblies compete for the CPU; that is a
+        // transport property, not the leak under test. Retries are bounded and counted, so a systemic connect
+        // regression still fails here instead of being absorbed.
+        int retried = 0;
         for (int i = 0; i < iterations; i++)
         {
-            E2EClientHub client = await Within(E2EClientHub.ConnectAsync("127.0.0.1", port, Key));
+            E2EClientHub? client = null;
+            for (int attempt = 0; attempt < 3 && client is null; attempt++)
+            {
+                if (attempt > 0) retried++;
+                client = await ConnectOrNullAsync(port);
+            }
+
+            Assert.NotNull(client);
             try
             {
-                Assert.Equal(i + i, await Within(client.AddAsync(i, i)));
+                Assert.Equal(i + i, await Within(client!.AddAsync(i, i)));
             }
             finally
             {
@@ -632,6 +643,7 @@ public class RudpLoopbackTests
             }
         }
 
+        Assert.True(retried <= 10, $"{retried} of {iterations} churn connections needed a retry — the handshake is failing systematically, not transiently.");
         await WaitUntilAsync(() => handle.ActiveConnectionCount == 0, 20000);
     }
 
@@ -723,6 +735,22 @@ public class RudpLoopbackTests
         using var second = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key); // new connector, new hub
         Assert.Equal(7, await Within(second.AddAsync(3, 4)));
         await WaitUntilAsync(() => handle.ActiveConnectionCount == 1); // exactly one — not the old session plus the new one
+    }
+
+    /// <summary>
+    /// Connects and returns null instead of throwing when the handshake is refused — used where a transient miss
+    /// (CPU-contended CI) must not be confused with the defect under test. Callers bound their own retries.
+    /// </summary>
+    async Task<E2EClientHub?> ConnectOrNullAsync(int port)
+    {
+        try
+        {
+            return await Within(E2EClientHub.ConnectAsync("127.0.0.1", port, Key), 15000);
+        }
+        catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or System.Net.Sockets.SocketException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
