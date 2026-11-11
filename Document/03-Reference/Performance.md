@@ -17,6 +17,7 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*" --job short
 ## 기준선 상태
 
 - **현재 기준선은 2026-11-11 측정(커밋 `394f63c`, net10.0, BenchmarkDotNet 기본 잡)이다.** 아래 표가 **회귀 판정 기준**이며, v2.9.1 표는 역사 기록으로 내려갔다.
+- **측정 이후 제품 코드는 바뀌지 않았다** — `394f63c` 이후 커밋들은 벤치·문서·테스트 주석만 건드렸고 `git diff 426ed1c..HEAD -- Source/` 는 빈 출력이다. 따라서 이 표는 현재 HEAD 의 코드에도 그대로 유효하다.
 - **CI 는 벤치를 돌리지 않는다**(시간·러너 노이즈). 할당 회귀는 `Test/DRPC.Shared.Tests/AllocationBudgetTests.cs` 의 xUnit 할당 예산 테스트가 CI 에서 잡는다. 게이트와 이 표의 수치가 다른 것은 **하네스가 달라서**다(게이트는 응답을 직접 주입해 스레드 로컬 카운터로 재고, 벤치는 실제 왕복 대기까지 포함한다 — 예: 왕복 벤치 392 B vs 게이트 352 B). 두 수치를 서로 맞추려 하지 말고, 같은 하네스 안에서의 변화만 회귀로 판정한다.
 
 ```powershell
