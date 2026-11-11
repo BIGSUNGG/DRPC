@@ -8,6 +8,19 @@ updated: 2026-11-11
 
 # Changelog
 
+## 2026-11-11 — 생성기 파이프라인을 속성 단위(선언 단위)로 재설계 + 허브 생성기 클래스 분리 — **동작·진단·생성 결과 무변화**
+
+- **① 파이프라인 재설계(형태만 변경)** — `RpcIncrementalGenerator` 의 세 파이프라인을 "선언 단위 후보 단계 + 컴파일 의존 단계"로 나눴다. 후보 단계는 그 선언이 담긴 파일이 그대로면 캐시되고, 후속 단계는 입력이 실제로 바뀔 때만 재실행된다.
+  - `[RemoteProcedure]` 선언 검증(DRPCGEN003): 구문 후보 + 수동 심볼 확인 → `SyntaxProvider.ForAttributeWithMetadataName("DRPC.RemoteProcedure")`(메타데이터 이름은 `Source/DRPC.Attribute/RemoteProcedure.cs` 의 `DRPC.RemoteProcedure`). 메타데이터 이름 매칭이므로 using 별칭(`using Rpc = DRPC.RemoteProcedure;` → `[Rpc]`)은 그대로 잡히고, 이름만 같은 외부 속성(`[Obsolete("RemoteProcedure")]`, `Legacy.RemoteProcedure`)은 후보가 되지 않으며, `DRPC.Attribute` 미참조 프로젝트는 후보 0건이다.
+  - 허브 후보: 기존 구문 후보를 유지하고 컴파일 의존 부분(선언 심볼 바인딩 + `TryResolveHub` 확인)을 별도 단계(`drpc-hub-symbols`)로 분리했다. `HubBase<,>` 파생(DRPCGEN002)은 후보 단계에서 버리지 않고 방출 단계까지 전달해 진단 시점·위치를 보존한다.
+  - `{Method}Async` 호출부(DRPCGEN008)는 구문 후보 + 계약 메타데이터 캐시 구조를 현행 유지했다(비제네릭이면 `DeclarationsMetadata` 생성 전 조기 반환 포함).
+  - 추적 이름: `drpc-hub-candidates`(구문)·`drpc-hub-symbols`(컴파일 의존)·`drpc-declaration-candidates`(속성 매칭)·`drpc-stub-calls`·`drpc-references`·`drpc-contract-metadata`.
+- **② 캐시 검증 테스트 추가** — `Test/DRPC.CodeGenerator.Tests/IncrementalPipelineCachingTests.cs` 의 `Candidate_stages_are_reused_after_an_unrelated_edit`: `GeneratorDriver` + `trackIncrementalGeneratorSteps: true` 로 2패스를 돌려 무관한 파일 1줄 변경 후 `drpc-hub-candidates`·`drpc-declaration-candidates`·`drpc-stub-calls` 의 **모든 출력이 `Cached` 또는 `Unchanged`** 임을 단언한다. 컴파일 의존 단계(`drpc-hub-symbols`·방출·payload/호출부 검사)는 컴파일이 바뀌면 재실행되는 것이 정상이므로 단언 대상이 아니며, 테스트 주석에 그 이유를 명시했다. 성능 수치는 측정하지 않았으므로 주장하지 않는다.
+- **③ 클래스 책임 분리(기계적 이동, 로직 무변경)** — `RpcHubSourceGenerator`(397줄)에서 계약·페이로드 타입 검증(`Validate`·`CheckPayloadTypes`·`UnsupportedReason`·`IsTask`)을 `ContractValidation.cs` 로, DRPCGEN012 검사(`ReportUnregisteredConstructors`·`ReachesRegistration`)를 `ConstructorRegistrationCheck.cs` 로 옮겼다. 메서드 본문·doc 주석은 그대로 복사했고 가시성만 `internal` 로 맞췄다. `RpcHubSourceGenerator` 에는 후보 판정(`TryResolveHub`)·partial/중첩 검사·오케스트레이션(`Generate`)만 남는다.
+- **동작 보존** — 진단 ID·메시지·위치, 생성 소스의 의미, hint name, 스켈레톤 경로, internal 접근성, 상속 계약, payload 헬퍼 이름 모두 불변. 기존 생성기 테스트 97건은 수정·약화 없이 그대로 통과해야 한다(정적 대조로 확인: 이동한 메서드 본문 동일, 호출 순서 동일).
+- **공개 API 무변화** — 생성기의 공개 표면은 `RpcIncrementalGenerator` 뿐이고 이동한 타입은 모두 `internal` 이다. `RoslynAnalyzerApiVersion` 4.3.0 핀 유지(`ForAttributeWithMetadataName` 은 4.3.0 에 존재).
+- **문서** — `Document/06-Troubleshooting/Known-Issues` 의 "생성기는 컴파일에 결합" 항목을 단계별 캐시/비캐시 사실로 교체, `Document/02-Architecture/Overview` 에 생성기 파이프라인 2단 구조 3줄 추가. `README.md`·`skills/drpc/SKILL.md` 는 소비자 관점 변화(공개 API·진단·생성 결과)가 없어 수정하지 않았다.
+
 ## 2026-11-11 — 유한 기본 상한 · 그레이스풀 드레인(`DrainAsync`) · 제네릭 박싱 제거 보류
 
 - **① (동작 변경, 승인) 자원 상한 3종의 기본값을 유한값으로** — `HubBase.MaxConcurrentIncoming` 0 → **32**, `HubBase.MaxPendingCalls` 0 → **256**, `RpcEndpointOptions.MaxConnections` 0 → **1024**(`RpcEndpointOptions.DefaultMaxConnections`). 무제한이 기본이던 시절 고갈 방어가 전적으로 운영자 설정에 달려 있었고, 미설정 서버는 요청 플러드에 스레드풀·메모리가 무한정 늘었다.

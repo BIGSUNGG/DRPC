@@ -35,6 +35,11 @@ DRPC.Shared  HubBase ── ISession.SendAsync(msg, RudpSendOptions) ──▶ C
         └── MessageSerializer ──┘ MessageProtocol(직렬화·생성기)
 ```
 
+생성기(`DRPC.CodeGenerator`) 파이프라인은 **선언 단위 후보 단계 + 컴파일 의존 단계**의 2단 구조다. 후보 단계는 그 선언이 담긴
+파일이 그대로면 캐시되고(`drpc-hub-candidates` 구문 후보 · `drpc-declaration-candidates` = `ForAttributeWithMetadataName("DRPC.RemoteProcedure")` ·
+`drpc-stub-calls`), 선언 심볼 바인딩·허브 방출·payload/호출부 검사는 컴파일이 바뀌면 다시 돈다(심볼·semantic model 종속).
+진단·생성 결과는 파이프라인 형태와 무관하게 동일하다([[../06-Troubleshooting/Known-Issues|Known-Issues]]).
+
 ## 왕복 흐름
 
 **Outgoing** `await hub.AddAsync(2, 3)`

@@ -65,14 +65,19 @@ methodId 만 지정하려면 **명명 인자**를 쓴다: `[RemoteProcedure(meth
   (처리 예외는 `Trace` 로만 남는다). 전달이 필요하면 one-way 를 쓰지 말 것.
 - **페이로드 와이어 포맷은 버전 간 호환을 보장하지 않는다.** DRPC 고유 flat 인코딩(ADR-0002 결정 4). 양쪽을 같은 버전으로 빌드한다.
 
-### 생성기는 컴파일에 결합되어 있어 파일 1줄 수정에도 후보별 의미 분석이 다시 돈다
+### 생성기의 컴파일 의존 단계는 무관한 파일 1줄 수정에도 다시 돈다
 
-세 파이프라인(허브 후보·`{Method}Async` 호출부·선언 검증)이 모두 `Combine(context.CompilationProvider)` 구조라,
-컴파일이 바뀌면(파일 1줄 수정 포함) 후보마다 semantic model·심볼 확인이 다시 실행된다. 비용은 후보 수에 비례할 뿐
-정확성 문제는 아니다(진단·생성 결과는 동일). 컴파일당 `AttributeReferences` 1회와 DRPC 미참조 프로젝트의 조기 반환으로
-의미 분석 횟수를 줄였다. 선언 파이프라인은 여전히 속성이 붙은 모든 메서드를 후보로 방문한다(비용이며 정확성 문제는 아니다).
-속성 단위 파이프라인(`ForAttributeWithMetadataName`) 전환은 **API 부재 때문이 아니라**(Roslyn 4.3.0 에 존재한다)
-파이프라인 형태·동작 검증 비용 때문에 이번 범위 밖이며 별도 결정 사항이다.
+각 파이프라인은 **선언 단위 후보 단계 + 컴파일 의존 단계**로 나뉜다. 후보 단계는 그 선언이 담긴 파일이 그대로면
+캐시된다 — `drpc-hub-candidates`(허브 구문 후보)·`drpc-declaration-candidates`(`ForAttributeWithMetadataName("DRPC.RemoteProcedure")`
+속성 매칭)·`drpc-stub-calls`(`{Method}Async` 구문 후보). `Test/DRPC.CodeGenerator.Tests/IncrementalPipelineCachingTests` 가
+무관한 파일 1줄 수정 후 이 단계들의 출력이 `Cached` 또는 `Unchanged` 임을 단언한다.
+
+반면 **컴파일이 바뀌면 항상 다시 도는 단계**가 남는다: 선언 심볼 바인딩·`TryResolveHub` 확인(`drpc-hub-symbols`),
+허브 방출(`DeclarationsMetadata` 재구성 + 소스 생성), 선언 payload 검사(DRPCGEN003), `{Method}Async` 호출부 검사
+(DRPCGEN008). 심볼·semantic model 을 읽으므로 컴파일에 종속되며, 비용은 후보 수에 비례할 뿐 정확성 문제는 아니다
+(진단·생성 결과는 동일). 컴파일당 `AttributeReferences` 1회(`drpc-references`)와 `DRPC.Attribute` 미참조 프로젝트의
+조기 반환은 그대로다. 선언 후보는 `ForAttributeWithMetadataName` 덕분에 이제 **속성이 붙은 선언만** 방문한다(과거에는
+속성이 붙은 모든 메서드를 방문해 심볼을 확인했다).
 
 ## 빌드·환경
 

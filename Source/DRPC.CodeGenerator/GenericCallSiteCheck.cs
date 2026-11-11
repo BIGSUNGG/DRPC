@@ -19,6 +19,9 @@ namespace DRPC.CodeGenerator;
 internal static class GenericCallSiteCheck
 {
     /// <summary>Returns a diagnostic when the call site binds a generic slot to an undeclared type, otherwise null.</summary>
+    /// <param name="invocation">The candidate call site.</param>
+    /// <param name="semanticModel">Model for the invocation's syntax tree.</param>
+    /// <param name="references">Resolved DRPC symbols of the current compilation.</param>
     /// <param name="cache">Contract metadata cache of the current compilation, shared by every call site checked against it.</param>
     public static Diagnostic? Check(InvocationExpressionSyntax invocation, SemanticModel semanticModel,
         AttributeReferences references, ContractMetadataCache cache)
