@@ -383,7 +383,10 @@ public abstract class HubBase : IHubBase, IDisposable
         return id;
     }
 
-    /// <summary>Hands a received request to the processing queue (does not occupy the transport callback thread).</summary>
+    /// <summary>
+    /// Fire-and-forget: each request runs as an independent task (no processing queue), so execution order is not
+    /// preserved and in-flight executions are not tracked for shutdown. Does not occupy the transport callback thread.
+    /// </summary>
     public void OnReceiveRPCRequestMessage(ProcedureCallRequestMessage message)
     {
         _ = ProcessRequestAsync(message);

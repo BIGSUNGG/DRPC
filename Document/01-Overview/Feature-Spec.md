@@ -3,7 +3,7 @@ project: DS_RPC
 type: overview
 status: stable
 tags: [scope, spec, feature]
-updated: 2026-09-14
+updated: 2026-11-10
 ---
 
 # Feature Spec — 재구축 구현 기능 명세
@@ -13,6 +13,8 @@ updated: 2026-09-14
 레거시 동작 근거는 아카이브 문서: [[../../Legacy/Document/03-Reference/Public-API|Public-API (Legacy)]], [[../../Legacy/Document/02-Architecture/Data-Flow|Data-Flow (Legacy)]], [[../../Legacy/Document/06-Troubleshooting/Known-Issues|Known-Issues (Legacy)]].
 
 ## 구현 상태 (2026-09-09)
+
+> 현행(2026-11-10): `dotnet test` **189개 통과**(생성기 90 · Shared 54 · E2E 45), 형제 스택 **MessageProtocol 3.2.1**·**Communication 2.7.1**. 아래 본문의 수치·버전은 그 시점 기록이다.
 
 F1–F9·F11 구현 완료 + **제네릭 프로시저(F12)·**패킷 암호화(F13)**·구현 전 검증 게이트(F14)** 구현 완료**(`dotnet test DRPC.slnx` 141개 통과) — 형제 NuGet **MessageProtocol 3.1.0**(2026-09-14 채택 — KI-43 게이트 완결·CodeGenerator 의존성 전파, 와이어·공개 API 무변화; 3.0.0 파괴 변경 마이그레이션 이력·카테고리 배분표는 [[../03-Reference/Public-API|Public-API]]), **Communication.Network.RUDP.*/Communication.Shared 2.7.0**(2026-09-14 채택 — TargetHost 이름 전용 매칭 옵트인 전환[`TlsAllowNameOnlyCertificateMatch`]·2.6.0 DTLS 최적화 포함. CRC32c 무결성·흐름제어·프레임 상한·ConnectTimeout·끊김 레치 재생 + **DTLS 1.2 패킷 암호화** 채택). F10(Template)만 범위 밖.
 **`v2.1.0` 릴리스** — 태그 푸시 → run 34136624883 success, 5개 패키지 2.1.0 NuGet 업로드 확인.
@@ -79,7 +81,7 @@ RPC 호출의 실질 런타임 전부.
 - **Outgoing**: `RequestRPC`(응답 대기, TCS) / `SendRPC`(one-way, **CallId 고정 0**). `MaxPendingCalls`(0=무제한) 상한 도달 시 새 호출은 fail-fast `InvalidOperationException` — 응답 불능 피어에 대한 대기 테이블 무한 적체(메모리 고갈) 방어.
 - **CallId**: `Interlocked` 단조 증가, **비재사용**. 0은 one-way 예약.
 - **타임아웃·취소**: `RpcTimeout`(기본 30s, `<= Zero`/Infinite면 무제한), Hub 공용 타이머 스캔(per-call CTS 없음). **호출별 타임아웃 정책(v2.10.0)**: `[RemoteProcedure(TimeoutMs = N)]`(양수 ms) 이 그 호출에만 예산을 적용 — 허브 기본은 그대로 두고 느린 배치 호출에만 넉넉한 상한(DRPCGEN010: 0/음수 거부, DRPCGEN011: OneWay+TimeoutMs 경고). 런타임 직접 호출은 `RequestRPC(…, TimeSpan? timeout, …)` 오버로드(null=허브 기본, 해석 동일). 왕복 호출은 선택 `CancellationToken` 수용 — 취소 시 대기 즉시 취소 완료·슬롯 반납, 늦은 응답·오류는 무시, 송신된 요청은 회수 안 함(수신측 구현은 끝까지 실행됨).
-- **Incoming**: 수신 → 비블로킹 처리 → 응답. `MaxConcurrentIncoming`(0=무제한) 세마포어; 초과 시 요청은 `Overloaded` 오류, one-way는 drop. 호출 권한은 `AuthorizeRequestAsync` 훅(기본 전부 허용) — 거부 시 non-one-way 는 `PermissionDenied`, one-way 는 drop, 등록표 조회 전 판정으로 메서드 존재 미노출.
+- **Incoming**: 수신 → 비블로킹 처리 → 응답. `MaxConcurrentIncoming`(0=무제한) 세마포어; 초과 시 요청은 `Overloaded` 오류, one-way는 drop. 호출 권한은 `AuthorizeRequestAsync` 훅(기본 전부 허용) — 거부 시 non-one-way 는 `PermissionDenied`, one-way 는 drop, 등록표 조회 전 판정으로 메서드 존재 미노출. **보장하지 않는 것**: 디스패치는 요청마다 독립 Task(fire-and-forget)라 전송이 순서를 지켜도 **실행·완료 순서를 보장하지 않는다**(순차가 필요하면 응용 계층에서 직렬화; `MaxConcurrentIncoming = 1` 은 초과분을 큐잉하지 않고 거부한다). 또 in-flight 목록이 없어 `Disconnect()`·`RpcListenHandle` 정지가 진행 중 구현의 종료를 기다리지 않는다([[../06-Troubleshooting/Known-Issues|Known-Issues]]).
 - **수명**: `Disconnected` 이벤트, `Disconnect()`, `IDisposable`; 끊김 시 `CancelPendingCalls`로 pending TCS 예외 완료.
 
 ### 수용 기준

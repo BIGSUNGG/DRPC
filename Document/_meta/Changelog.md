@@ -8,6 +8,16 @@ updated: 2026-11-10
 
 # Changelog
 
+## 2026-11-10 — 문서 드리프트 정정 (코드 동작 변경 없음 — 문서·주석만)
+
+- **공개 API 레퍼런스 보강(`Document/03-Reference/Public-API.md`)** — `RpcEndpointOptions.DisconnectTimeoutMs`(양수 적용·0 = 전송 기본 5000 ms·음수 거부, 전송 `RudpTransportOptions.DisconnectTimeout` 로 전달)와 `HubSessionFactory.CreateTransportOptions(..., int disconnectTimeoutMs = 0)`(마지막 선택 인자 — 기존 호출처 호환)를 표에 추가.
+- **형제 스택 버전 표기 정정(`Document/02-Architecture/Overview.md`)** — Communication 2.7.0 · MessageProtocol 3.1.0 → **2.7.1 · 3.2.1**(`Directory.Build.props` 의 `CommunicationPackageVersion`/`MessageProtocolPackageVersion` 과 일치, 버전 권위는 CONTEXT 라는 기존 문장 구조 유지).
+- **제네릭 서술 모순 정정(`Document/06-Troubleshooting/Known-Issues.md`)** — "미지원: 제네릭 메서드"는 F12 와 모순이었다. **선언 없는 일반 제네릭 RPC 는 불가**이지만 `[GenericProcedure]`/`[GenericMessage]` 로 타입 슬롯을 사전 선언한 제네릭 프로시저는 지원된다는 사실을 명확히 하고(미선언 타입 인자는 DRPCGEN008/런타임 throw, `where` 미지원은 DRPCGEN009), `ref/out`·`List<T>` 이외 컬렉션·`Span` 등 나머지 제약은 그대로 유지.
+- **잔여 리스크 2건 해소 표시(`Document/03-Reference/Production-Readiness-Review.md`)** — "타임아웃 메시지 오표기"(v3.2.0 상용 하드닝(유효 예산 보고)에서 `PendingCall.EffectiveTimeout` 이 그 호출의 실제 예산을 보고 — `HubBase.ScanTimeouts`)와 "`MaxConcurrentIncoming` 실행 중 변경 시 unobserved 예외"(`finally` 의 `catch (ObjectDisposedException)` + `ProcessRequestAsync` 방화벽)를 **해소(v3.x)** 로 표시하고 근거 코드 위치를 적었다. CallId 2^32 순환·one-way 무음 실패는 여전히 사실이라 유지. 문서 머리말에 "현행(2026-11-10): 테스트 189건(생성기 90 · Shared 54 · E2E 45)" 1줄만 추가 — 본문의 v2.10.0 시점 수치(119)는 역사 기록으로 보존.
+- **수신 실행 순서·종료 대기 미문서화 보강(`Document/06-Troubleshooting/Known-Issues.md`·`Document/01-Overview/Feature-Spec.md`)** — 수신 디스패치가 fire-and-forget(`HubBase.OnReceiveRPCRequestMessage` → `_ = ProcessRequestAsync(...)`, 처리 큐 없음)이라 (a) ReliableOrdered 배달에도 두 요청이 핸들러 `await` 지점에서 인터리브 실행되어 완료 순서가 뒤집힐 수 있고(`MaxConcurrentIncoming = 1` 은 순서를 복구하지만 초과분을 큐잉하지 않고 `Overloaded`/drop 으로 거부), (b) in-flight 목록이 없어 `RpcListenHandle.Dispose()`/`ListenTask` 완료가 진행 중 `_Implementation` 의 종료를 기다리지 않는다는 사실을 "동작상 알려진 한계"와 F2 Incoming 절에 명시(스펙 수용 기준은 불변).
+- **코드 주석 1곳 정정** — `HubBase.OnReceiveRPCRequestMessage` 의 XML 요약이 "processing queue 로 넘긴다"는 오해를 주던 것을 사실(fire-and-forget·순서/종료 보장 없음)에 맞게 2줄로 교정. **로직·시그니처 무변경**.
+- **동작 변경 없음** — 코드 로직·공개 API·와이어 포맷·버전 전부 그대로(문서와 주석만 수정). 빌드·테스트 재실행 없음.
+
 ## 2026-11-10 — 발신 상한 판정 O(n) 제거(`ConcurrentDictionary.Count` → `Interlocked` 근사 카운터)
 
 - **결함** — `HubBase.RequestRPC` 의 상한 판정이 `_pendingCalls.Count >= pendingCap` 이었다. `ConcurrentDictionary.Count` 는 O(1) 이 아니라 **전체 버킷 순회 + 내부 락**이라, `MaxPendingCalls` 를 켜면(`Document/04-Guides/Production-Hardening.md` 권장 256 — 상용 필수 설정) **모든 발신 RPC 마다** 그 비용을 지불했고 동시에 응답 완료 경로(`TryRemove`)도 같은 버킷 락 대기로 지연될 수 있었다. 기본값 0 에서는 조건 단락으로 회피되어 기존 벤치에 잡히지 않았다.

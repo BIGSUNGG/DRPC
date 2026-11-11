@@ -3,7 +3,7 @@ project: DS_RPC
 type: reference
 status: stable
 tags: [reference, api, packages, nuget]
-updated: 2026-09-14
+updated: 2026-11-10
 ---
 
 # Public-API — 재구축 3.5.0
@@ -16,11 +16,11 @@ updated: 2026-09-14
 
 | 프로퍼티 | 값 | 패키지 |
 | --------- | ----- | -------- |
-| `MessageProtocolPackageVersion` | `3.1.0` | `MessageProtocol`(런타임, GenericMessage 포함 — `MessageProtocol.CodeGenerator` 는 nuspec 의존성 전파로 동반 설치, analyzers/dotnet/cs 동봉은 3.1.0 부터 폐지) |
-| `CommunicationPackageVersion` | `2.7.0` | `Communication.Shared`, `Communication.Network.RUDP.{Shared,Client,Server}` |
+| `MessageProtocolPackageVersion` | `3.2.1` | `MessageProtocol`(런타임, GenericMessage 포함 — `MessageProtocol.CodeGenerator` 는 nuspec 의존성 전파로 동반 설치, analyzers/dotnet/cs 동봉은 3.1.0 부터 폐지) |
+| `CommunicationPackageVersion` | `2.7.1` | `Communication.Shared`, `Communication.Network.RUDP.{Shared,Client,Server}` |
 
 저장소 자체는 어떤 형제 프로젝트 경로도 참조하지 않는다(`Source/Sandbox/Test`의 csproj에서 `ProjectReference` 가
-`../../DS_…` 로 가는 경우 없음 — 계약 확인 항목). DRPC 패키지 자체 버전은 릴리스 태그(`v*`)가 권위 — 현재 **3.5.0**(유니티 메인라인 통합 — 생성기 Roslyn 4.3 참조 전환·Unity 6 직접 소비, minor).
+`../../DS_…` 로 가는 경우 없음 — 계약 확인 항목). DRPC 패키지 자체 버전은 릴리스 태그(`v*`)가 권위 — 현재 **3.6.0**(형제 스택 MP 3.2.1·Communication 2.7.1 채택, minor; 직전 3.5.0 은 생성기 Roslyn 4.3 참조 전환·Unity 6 직접 소비).
 
 ### MessageCategory 니블 배분표 (MessageProtocol 3.0.0 마이그레이션, 2026-09-11)
 
@@ -161,8 +161,8 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | ------ | ------ |
 | `DRPC.Client.Network.RpcClient` | `Task<THub> ConnectAsync<THub>(string host, int port, string? connectionKey, Func<IMessageChannel, THub> hubFactory, CancellationToken ct = default)`, 오버로드 `ConnectAsync<THub>(host, port, connectionKey, int connectTimeoutMs, hubFactory, ct = default)` — 침묵 호스트 연결 실패를 상한 이내로 확정(Communication 2.0.1 `ConnectTimeout` 채택, 0=기본 약 5초, 음수는 `ArgumentOutOfRangeException`), `ConnectWithOptionsAsync<THub>(host, port, RpcEndpointOptions, hubFactory, ct)` — 옵션 일괄 지정(키·타임아웃·상한·CRC32c·DTLS) |
 | `DRPC.Server.Network.RpcHost` | `Task<RpcListenHandle> ListenAsync<THub>(int port, string? connectionKey, Func<IMessageChannel, THub> hubFactory, Func<THub, Task>? onConnected, CancellationToken ct = default)`, 오버로드 `ListenAsync<THub>(port, int maxConnections, connectionKey, hubFactory, onConnected, ct = default)` — 동시 수락 연결 상한(연결 고갈 공격 방어, 0=무제한·음수 거부), `ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — 옵션 일괄 지정 |
-| `DRPC.Shared.Network.RpcEndpointOptions` | `ConnectionKey`·`ConnectTimeoutMs`(0=기본)·`MaxConnections`(0=무제한)·`EnableCrc32c`(양단 일치 필수 — 와이어 비호환, 검출 전용)·`ServerCertificate`(DTLS 서버 인증서)·`TlsTargetHost`(클라 검증 — SAN/CN 일치, Communication 2.7.0 부터 `TlsAllowNameOnlyCertificateMatch` 옵트인 필요 — 미설정 시 거부·옵트인 시 만료 인증서도 거부)·`TlsAllowNameOnlyCertificateMatch`(이름 전용 매칭 옵트인, 기본 false — fail-closed)·`TlsCertificateValidation`(클라 검증 — 핀닝 콜백, `RudpTlsOptions.GetSha256Fingerprint` 권장; 검증 수단 없으면 기본 거부 — F13, Communication 2.5.0 위임·[[../05-Decisions/0003-dtls-delegation-and-flat-options | ADR-0003]]) + `ToTransportOptions()` |
-| `DRPC.Shared.Network.HubSessionFactory` | `IMessageConverter Converter`, `ISession CreateRudpSession(IMessageChannel, IHubBase)`, 오버로드 `CreateRudpSession(IMessageChannel, IHubBase, MessageQueueOptions?)`(FrameTimeout·MaxFrameLength 등 세션 큐 정책 — 형제 제안 P3), `RudpTransportOptions CreateTransportOptions(string? connectionKey, int connectTimeoutMs = 0, int maxConnections = 0, bool enableCrc32c = false, RudpTlsOptions? tls = null)`(각 0/false/null=미설정·음수 거부) |
+| `DRPC.Shared.Network.RpcEndpointOptions` | `ConnectionKey`·`ConnectTimeoutMs`(0=기본)·`DisconnectTimeoutMs`(끊김 검출 창 — 이 시간 동안 피어 패킷이 없으면 끊긴 것으로 판정, 전송 `RudpTransportOptions.DisconnectTimeout` 로 전달; 양수 적용·0=전송 기본 5000ms·음수 거부 — 스트림 종료 신호가 없는 UDP 에서 하프오픈을 아는 유일한 신호이고 앱 계층 하트비트와는 별개)·`MaxConnections`(0=무제한)·`EnableCrc32c`(양단 일치 필수 — 와이어 비호환, 검출 전용)·`ServerCertificate`(DTLS 서버 인증서)·`TlsTargetHost`(클라 검증 — SAN/CN 일치, Communication 2.7.0 부터 `TlsAllowNameOnlyCertificateMatch` 옵트인 필요 — 미설정 시 거부·옵트인 시 만료 인증서도 거부)·`TlsAllowNameOnlyCertificateMatch`(이름 전용 매칭 옵트인, 기본 false — fail-closed)·`TlsCertificateValidation`(클라 검증 — 핀닝 콜백, `RudpTlsOptions.GetSha256Fingerprint` 권장; 검증 수단 없으면 기본 거부 — F13, Communication 2.5.0 위임·[[../05-Decisions/0003-dtls-delegation-and-flat-options | ADR-0003]]) + `ToTransportOptions()` |
+| `DRPC.Shared.Network.HubSessionFactory` | `IMessageConverter Converter`, `ISession CreateRudpSession(IMessageChannel, IHubBase)`, 오버로드 `CreateRudpSession(IMessageChannel, IHubBase, MessageQueueOptions?)`(FrameTimeout·MaxFrameLength 등 세션 큐 정책 — 형제 제안 P3), `RudpTransportOptions CreateTransportOptions(string? connectionKey, int connectTimeoutMs = 0, int maxConnections = 0, bool enableCrc32c = false, RudpTlsOptions? tls = null, int disconnectTimeoutMs = 0)`(각 0/false/null=미설정·음수 거부; `disconnectTimeoutMs` 는 **마지막 선택 인자**라 기존 호출처는 무변경 호환) |
 | `DRPC.Shared.Network.RpcDeliveryMap` | `RudpSendOptions ToSendOptions(this RpcDeliveryMode)` — DRPC↔RUDP 열거형 유일한 대응 지점 |
 
 ## 오류 모델
@@ -207,7 +207,7 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 
 ```powershell
 dotnet build DRPC.slnx -c Release        # 5 라이브러리 + Sandbox 3 + Test 3
-dotnet test  DRPC.slnx -c Release        # 144개 통과 (52 생성기 / 52 단위 / 40 E2E RUDP 루프백)
+dotnet test  DRPC.slnx -c Release        # 189개 통과 (90 생성기 / 54 단위 / 45 E2E RUDP 루프백)
 ```
 
 `Debug` 로 CLI 빌드하면 Roslyn 언어 서버가 `DRPC.CodeGenerator.dll`(bin/Debug) 을 점유해 복사가 실패할 수 있다 —

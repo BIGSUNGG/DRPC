@@ -3,10 +3,12 @@ project: DS_RPC
 type: reference
 status: stable
 tags: [reference, production, review, security]
-updated: 2026-09-09
+updated: 2026-11-10
 ---
 
 # Production-Readiness Review — v2.10.0 상용 투입 평가 (2026-09-09)
+
+> **현행(2026-11-10): 테스트 189건(생성기 90 · Shared 54 · E2E 45)** — 이 문서의 수치·평가는 v2.10.0 시점 기록이다(이력 보존 목적).
 
 Unity 서버 상용 서비스 라이브러리 관점 전수 검토 기록. 코드 감사(HubBase·RpcHost·RpcClient·메시지·팩토리) +
 형제 스택 검증(Communication 2.4.0 · MessageProtocol 2.3.7 로컬 소스) + `dotnet test -c Release` 119/119 통과 기준.
@@ -49,8 +51,8 @@ Unity 서버 상용 서비스 라이브러리 관점 전수 검토 기록. 코�
 | 항목 | 등급 | 내용 |
 | ------ | ------ | ------ |
 | CallId 2^32 순환 | 낮음 | 누적 ~43억 호출 후 극히 오래된 지연 응답이 신규 호출과 충돌 이론 가능. 게임 서버 수명에서 사실상 무시. |
-| 타임아웃 메시지 오표기 | 낮음 | `ScanTimeouts` 예외 문구가 호출별 타임아웃과 무관하게 `RpcTimeout` 표기(코스메틱). |
-| `MaxConcurrentIncoming` 실행 중 변경 | 낮음 | 문서화된 제약. 위반 시 폐기된 세마포어 `Release` 로 unobserved 예외 1건 가능. |
+| ~~타임아웃 메시지 오표기~~ | **해소(v3.x)** | v3.2.0 상용 하드닝(유효 예산 보고)에서 `PendingCall.EffectiveTimeout`(그 호출에 실제 적용된 예산 — 허브 기본 또는 `TimeoutMs`/`RequestRPC(…, TimeSpan?)` 오버라이드)이 도입되어, `ScanTimeouts` 예외 문구가 `RpcTimeout` 이 아니라 **그 호출의 예산**을 보고한다(`HubBase.cs`: `PendingCall.EffectiveTimeout` → `RPC call <CallId> timed out after <EffectiveTimeout>.`). |
+| ~~`MaxConcurrentIncoming` 실행 중 변경~~ | **해소(v3.x)** | 폐기된 세마포어 `Release` 는 `finally` 에서 `catch (ObjectDisposedException)` 로 삼켜지고(정상 종료 경합으로 해설), 디스패치는 `ProcessRequestAsync` 방화벽(모든 탈출 예외 → `Trace.TraceError`, unobserved Task 예외 없음)으로 이중 보호된다(`HubBase.cs`: `ProcessRequestCoreAsync` finally · `ProcessRequestAsync`). 설정 제약(연결 직후·유휴 시만)은 여전히 유효하다. |
 | `RpcHost.Accepted` 내 hubFactory 예외 | 낮음 | 미보호 — 팩토리가 순수 조립이라 실질 위험 낮으나, throw 시 수락 경로 동작은 전송 계층 의존. |
 | one-way 무음 실패 | 수용 | 대기표 없음 — 문서화된 설계. |
 | 문서 경고 2건 | 미미 | CS0419(HubBase cref 모호), CS1574(RpcEndpointOptions cref). |
