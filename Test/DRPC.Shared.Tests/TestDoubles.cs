@@ -66,6 +66,9 @@ internal sealed class TestHub : HubBase
         MethodDeliveryModes[methodId] = mode;
     }
 
+    /// <summary>Number of inbound handlers this instance has registered — used to prove hubs do not share a table.</summary>
+    public int RegisteredHandlerCount => MethodCallActions.Count;
+
     /// <summary>Authorization hook injection — when unset, the default (allow all) applies.</summary>
     public Func<int, Task<bool>>? AuthorizeHandler { get; set; }
 

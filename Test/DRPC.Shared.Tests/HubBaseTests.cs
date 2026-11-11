@@ -641,6 +641,26 @@ public class HubBaseTests
     }
 
     [Fact]
+    public void Hubs_registering_directly_do_not_share_one_table()
+    {
+        // Regression: the empty inbound table was a process-wide static, so two hubs that register through the
+        // protected surfaces (the documented path for hand-built hubs) ended up writing into ONE dictionary — hub A's
+        // handler then served hub B's requests. Every hub must start from its own empty pair.
+        var sessionA = new FakeSession();
+        var sessionB = new FakeSession();
+        var hubA = new TestHub(sessionA);
+        var hubB = new TestHub(sessionB);
+
+        hubA.Register(1, static _ => Task.FromResult(Array.Empty<byte>()));
+
+        Assert.Equal(1, hubA.RegisteredHandlerCount);
+        Assert.Equal(0, hubB.RegisteredHandlerCount);
+
+        hubA.Dispose();
+        hubB.Dispose();
+    }
+
+    [Fact]
     public void NotifyDisconnected_through_IHubBase_records_the_reason()
     {
         // DRPCMessageHandler holds the hub as IHubBase, so HubBase must implement the interface's non-nullable

@@ -32,14 +32,15 @@ public abstract class HubBase : IHubBase, IDisposable
 {
     readonly ISession _session;
 
-    /// <summary>One immutable pair of inbound tables — both are replaced together, so a reader that takes the holder
-    /// once always sees a matching action/mode pair (two separate reference writes could mix a new table with the
-    /// previous one under a weak memory model).</summary>
+    /// <summary>One pair of inbound tables, replaced as a unit so a reader that takes the holder once always sees a
+    /// matching action/mode pair (two separate reference writes could mix a new table with the previous one under a
+    /// weak memory model). The holder is immutable; the dictionaries inside stay mutable because hand-built hubs
+    /// register through the protected surfaces — which is exactly why every hub needs its OWN empty pair: a shared
+    /// static one would let one hub's direct registration serve another hub's inbound requests.</summary>
     sealed class MethodTable
     {
-        public static readonly MethodTable Empty = new(
-            new Dictionary<int, Func<byte[], Task<byte[]>>>(),
-            new Dictionary<int, RpcDeliveryMode>());
+        public static MethodTable CreateEmpty()
+            => new(new Dictionary<int, Func<byte[], Task<byte[]>>>(), new Dictionary<int, RpcDeliveryMode>());
 
         public MethodTable(Dictionary<int, Func<byte[], Task<byte[]>>> actions, Dictionary<int, RpcDeliveryMode> modes)
         {
@@ -51,7 +52,7 @@ public abstract class HubBase : IHubBase, IDisposable
         public Dictionary<int, RpcDeliveryMode> Modes { get; }
     }
 
-    MethodTable _methodTable = MethodTable.Empty;
+    MethodTable _methodTable = MethodTable.CreateEmpty();
 
     /// <summary>MethodId → handler delegate (payload bytes → response payload bytes).</summary>
     protected Dictionary<int, Func<byte[], Task<byte[]>>> MethodCallActions => Volatile.Read(ref _methodTable).Actions;
@@ -263,9 +264,9 @@ public abstract class HubBase : IHubBase, IDisposable
     /// completes as cancelled and the slot is released (the already-sent request is not recalled; a late
     /// response is ignored because no wait entry remains).
     /// </summary>
-    protected async Task<byte[]> RequestRPC(int methodId, byte[] parameterData, RpcDeliveryMode mode,
+    protected Task<byte[]> RequestRPC(int methodId, byte[] parameterData, RpcDeliveryMode mode,
         CancellationToken cancellationToken = default)
-        => await RequestRPC(methodId, parameterData, mode, null, cancellationToken).ConfigureAwait(false);
+        => RequestRPC(methodId, parameterData, mode, null, cancellationToken);
 
     /// <summary>
     /// Per-call timeout variant. When <paramref name="timeout"/> is null, the hub default
@@ -521,6 +522,10 @@ public abstract class HubBase : IHubBase, IDisposable
         // Lock-free reference read: the setter publishes the new gate before disposing the previous one, so the
         // captured reference is either live or disposed (the rare case handled in the wait below).
         SemaphoreSlim? gate = Volatile.Read(ref _incomingGate);
+        // One holder snapshot for the whole request: the handler, the response mode and every error answer — including
+        // the capacity rejection below — come from the same publication.
+        MethodTable table = InboundMethodTable;
+
         bool slotHeld = false;
         bool gateSkipped = false;
 
@@ -544,7 +549,7 @@ public abstract class HubBase : IHubBase, IDisposable
                 if (!oneWay)
                 {
                     await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
-                        "Hub is at MaxConcurrentIncoming capacity.", ResolveMode(message.MethodId)).ConfigureAwait(false);
+                        "Hub is at MaxConcurrentIncoming capacity.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
                 }
 
                 return;
@@ -560,20 +565,20 @@ public abstract class HubBase : IHubBase, IDisposable
                 {
                     await SendErrorAsync(message.CallId, RpcErrorCode.PermissionDenied,
                         $"The call to method {message.MethodId} is not authorized for this peer.",
-                        ResolveMode(message.MethodId)).ConfigureAwait(false);
+                        ResolveMode(table, message.MethodId)).ConfigureAwait(false);
                 }
 
                 return;
             }
 
             // One holder snapshot per request: the action and the response mode always come from the same publication.
-            MethodTable table = InboundMethodTable;
+            // (table snapshot is taken before the try)
             if (!table.Actions.TryGetValue(message.MethodId, out Func<byte[], Task<byte[]>>? action) || action is null)
             {
                 if (!oneWay)
                 {
                     await SendErrorAsync(message.CallId, RpcErrorCode.UnknownMethod,
-                        $"The method {message.MethodId} does not exist.", ResolveMode(message.MethodId)).ConfigureAwait(false);
+                        $"The method {message.MethodId} does not exist.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
                 }
 
                 return;
@@ -593,7 +598,7 @@ public abstract class HubBase : IHubBase, IDisposable
             // Validation rejection is an expected outcome (not an implementation bug) — error response only. One-way has no response channel, so it is skipped.
             if (!oneWay)
             {
-                await SendErrorAsync(message.CallId, RpcErrorCode.ValidationFailed, ex.Message, ResolveMode(message.MethodId)).ConfigureAwait(false);
+                await SendErrorAsync(message.CallId, RpcErrorCode.ValidationFailed, ex.Message, ResolveMode(table, message.MethodId)).ConfigureAwait(false);
             }
         }
         catch (Exception ex)
@@ -611,7 +616,7 @@ public abstract class HubBase : IHubBase, IDisposable
                 string detail = SendErrorDetails
                     ? ex.Message
                     : "An unhandled error occurred on the remote hub.";
-                await SendErrorAsync(message.CallId, RpcErrorCode.Unhandled, detail, ResolveMode(message.MethodId))
+                await SendErrorAsync(message.CallId, RpcErrorCode.Unhandled, detail, ResolveMode(table, message.MethodId))
                     .ConfigureAwait(false);
             }
             catch
@@ -644,9 +649,6 @@ public abstract class HubBase : IHubBase, IDisposable
     static bool IsOneWay(ProcedureCallRequestMessage message) => message.CallId == 0;
 
     /// <summary>The delivery mode registered for the request's MethodId. ReliableOrdered when unregistered.</summary>
-    RpcDeliveryMode ResolveMode(int methodId)
-        => ResolveMode(InboundMethodTable, methodId);
-
     static RpcDeliveryMode ResolveMode(MethodTable table, int methodId)
         => table.Modes.TryGetValue(methodId, out var mode) ? mode : RpcDeliveryMode.ReliableOrdered;
 

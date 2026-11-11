@@ -8,6 +8,16 @@ updated: 2026-11-10
 
 # Changelog
 
+## 2026-11-11 — 수신 등록표를 단일 홀더 스냅샷으로 게시
+
+- **왜** — `SetMethodTable` 이 액션 표와 모드 표를 `Volatile.Write` 두 번으로 게시했는데, 주석은 "새 표 참조와 이전 다른 표 값이 섞여 보이지 않는다"고 단정했다. 두 release 쓰기는 그 보장을 주지 않는다 — 수신 경로가 `MethodCallActions` 와 응답 모드를 따로 읽었기 때문이다(재게시가 지원 경로이고 손수 만든 허브·`RegisterRpcHandlers()` 재호출이 그 문서화된 사용법이다).
+- **무엇** — 두 표를 하나의 홀더(`MethodTable`)에 담아 **참조 1회 `Volatile.Write`** 로 게시하고, 수신 경로는 요청당 **홀더 스냅샷 1회**를 잡아 핸들러·응답 모드·오류 응답 모드를 모두 그 스냅샷에서 해석한다(용량 거부 포함). `MethodCallActions`/`MethodDeliveryModes` 표면과 `Add`/인덱서 직접 등록은 그대로다. 홀더는 **허브 인스턴스마다** 새로 만든다 — 정적 빈 표를 공유하면 직접 등록 경로가 허브 간에 표를 공유해 A 허브의 핸들러가 B 허브의 요청을 처리하게 된다(회귀 테스트로 고정).
+- **부수 정리** — 4인자 `RequestRPC` 의 `async`/`await` 전달 래퍼를 제거해 서스펜션 시 상태머신 박싱을 1회 줄였다(동작·예외·취소 동일). `ResolveMode(int)` 는 삭제하고 스냅샷 오버로드만 남았다.
+- **폐기** — 2026-11-10 항목의 "액션 표를 먼저 대입하는 순서는 안전하다"는 근거는 위 이유로 **폐기**되었다(그 두 쓰기 자체가 쌍 일관성을 주지 않는다).
+- **문서 정정** — `README.md` 테스트 수치 132 → 211, `Document/00-AI/CONTEXT.md` 144 → 211, 할당 예산 주석·`Performance.md` 의 "잠정/측정 예정" 표기를 실측 근거로 교체.
+- **검증** — `dotnet build` 0오류, `dotnet test` 211/211. 테스트 1건 추가(직접 등록 허브 2개가 표를 공유하지 않음).
+- **공개 API·와이어·기본값 무변화**.
+
 ## 2026-11-10 — 벤치 측정 품질(수신 디스패치 하네스 할당 제거) + 할당 예산 게이트 커버리지 확장 (테스트·문서만 — 제품 코드 무변경)
 
 - **① (MEDIUM) `IncomingDispatch` 벤치가 측정 구간에서 하네스를 할당** — `Test/DRPC.Benchmarks/HubBenchmarks.cs` 의 `IncomingDispatch` 는 `[Benchmark]` 본문에서 `TaskCompletionSource`·라우팅 클로저를 매 op 만들고 `_session.Route` 를 재대입했다. 루프백 디스패치는 동기 완료라 이 벤치가 재는 것은 수신 경로(디스패치+응답 송신)뿐인데, 역사 기준선의 "Incoming dispatch 312 B" 중 상당분이 **하네스 자신의 할당**이어서 수신 경로 할당 회귀를 그 수치로 판정할 수 없었다.
@@ -28,7 +38,7 @@ updated: 2026-11-10
 - **①-b 계약 메타데이터 패스당 1회 캐시** — `GenericCallSiteCheck.ContractMetadataCache`(중첩 타입)를 신설하고, 파이프라인에서 `context.CompilationProvider.Select(static (_, _) => new ...)` 로 **컴파일 값당 1개** 인스턴스를 만들어 stub-call 콜백에 넘긴다. 캐시 키는 문자열 FQN 이 아니라 `SymbolEqualityComparer.Default` 로 비교하는 **심볼**이다(동명·동 FQN 타입이 다른 어셈블리에 있을 수 있고, 심볼 동일성은 한 컴파일 안에서만 의미가 있다). **정적 가변 캐시는 쓰지 않았다** — 정적 필드는 편집 후 이전 컴파일의 심볼을 계속 물고 도메인 리로드·동시 실행(같은 어셈블리를 두 호스트가 로드)에 공유되므로 증분성·동시성 안전이 깨진다. 대신 파이프라인 값(컴파일이 바뀌면 새 인스턴스)으로 두고, 인스턴스 락 하나로 계약당 1회만 물질화한다(컴파일당 서로 다른 계약 수 = 허브 수 × 2 라 선형 탐색으로 충분 — 심볼 키 사전용 컴퍼러 어댑터가 필요 없다). `DeclarationsMetadata`/`MethodMetadata` 자체는 손대지 않았다(지연 생성보다 캐시가 단순하고, 다른 파이프라인의 메타데이터 사용처에 영향이 없다).
 - **①-c 시그니처 유지** — 공개 `Check(invocation, semanticModel, references)` 는 그대로 두고 캐시를 받는 오버로드를 추가했다(단일 호출부 진입점은 자기 캐시를 만들어 쓴다). 내부만 정리.
 - **② (LOW) payload 헬퍼 이름 충돌 → CS0111** — `Source/DRPC.CodeGenerator/Emitter/RpcHubEmitter.cs` 의 헬퍼 이름은 `__WriteParams_{선언 인터페이스 짧은 이름}_{메서드명}` 이었다. 한 허브의 두 계약 폐포에 **같은 인터페이스**가 들어오면(`ServerHub<T,T>`, 공유 베이스 계약) 같은 이름·같은 시그니처 헬퍼가 두 번 방출되어 CS0111 이었고, 다른 네임스페이스의 동명 계약 + 동명 메서드도 같은 결과였다. 수정: 이름 스코프를 **네임스페이스·포함 타입을 모두 포함한 FQN**(`ToDisplayString(RpcPayload.Qualified)`)을 식별자 문자로 치환한 토큰으로 바꿨다(`HelperScope`/`FlattenIdentifier`) — 선두 `global::` 는 제거하므로 전역 네임스페이스 계약의 기존 이름은 바이트 그대로다. 그리고 `EmitPartialClass` 에서 Concat **전에** (인터페이스 FQN, 메서드명) 기준 `HashSet` 으로 중복을 제거한다(헬퍼 이름이 곧 그 키이므로 첫 선언이 이긴다 — 같은 심볼이라 본문도 동일). **스텁·구현 hook·등록 메서드 등 다른 방출 이름은 무변경** — 충돌하는 것은 payload 헬퍼뿐이었다.
-- **③ 문서 드리프트 정정 4건** — (i) `README.md` 계약 문단: "methodId 선언 순서 추론 + DRPCGEN004 경고" → **FNV-1a 이름 해시**(인터페이스 FQN+메서드명+매개변수 타입)로 정정, 재배치에도 id 불변·암시 id 경고 없음(DRPCGEN004 폐기)·해시 충돌은 DRPCGEN005 명시. 진단 표의 DRPCGEN004 행 **삭제**. (ii) `Document/01-Overview/Feature-Spec.md` 수용 기준의 DRPCGEN004 경고 서술 → "이름 해시로 안정 할당(폐기 — 경고 없음), 재배치에도 와이어 id 불변". (iii) `Document/03-Reference/Public-API.md` 진단 표에 **빠져 있던 DRPCGEN007·008·009·010·011 행 추가** + 012→013→014 순 정렬(표에 없던 DRPCGEN010 을 참조하던 013 행의 서술이 이제 실제 행과 맞는다). (iv) 테스트 수치 `189(90/54/45)` → **`210(97/63/50)`** — `Public-API.md`(빌드·테스트 블록) · `Feature-Spec.md`(현행 1줄) · `Production-Readiness-Review.md`(현행 1줄).
+- **③ 문서 드리프트 정정 4건** — (i) `README.md` 계약 문단: "methodId 선언 순서 추론 + DRPCGEN004 경고" → **FNV-1a 이름 해시**(인터페이스 FQN+메서드명+매개변수 타입)로 정정, 재배치에도 id 불변·암시 id 경고 없음(DRPCGEN004 폐기)·해시 충돌은 DRPCGEN005 명시. 진단 표의 DRPCGEN004 행 **삭제**. (ii) `Document/01-Overview/Feature-Spec.md` 수용 기준의 DRPCGEN004 경고 서술 → "이름 해시로 안정 할당(폐기 — 경고 없음), 재배치에도 와이어 id 불변". (iii) `Document/03-Reference/Public-API.md` 진단 표에 **빠져 있던 DRPCGEN007·008·009·010·011 행 추가** + 012→013→014 순 정렬(표에 없던 DRPCGEN010 을 참조하던 013 행의 서술이 이제 실제 행과 맞는다). (iv) 테스트 수치 `189(90/54/45)` → **`211(97/64/50)`** — `Public-API.md`(빌드·테스트 블록) · `Feature-Spec.md`(현행 1줄) · `Production-Readiness-Review.md`(현행 1줄).
 - **공개 API·와이어·생성 코드 동작 무변화** — 공개 시그니처 삭제·변경 없음, 와이어 포맷·MethodId·방출 코드 동작 불변(바뀐 것은 생성 내부 이름과 생성기 비용뿐). 성능 수치는 이번 작업에서 **측정하지 않았다**(최적화는 작업량 제거이지 수치 주장이 아니다).
 - **테스트(추가만 — 삭제·약화 없음)** — 생성기 `Non_generic_stub_call_reports_nothing_and_leaves_generation_unchanged`(제네릭 절차 없는 계약에 `AddAsync(2, 3)` 호출 → 진단 0건 + 호출부 유무에 따른 생성 소스 완전 일치 — ①-a 의 조기 반환이 진단·생성을 바꾸지 않음을 고정), `Shared_contract_emits_payload_helpers_once`(`ClientHub<ISharedProcedures, ISharedProcedures>` 생성 → 진단 0건·헬퍼 선언 각 1회·`CompileErrors()` 비어 있음 — 수정 전에는 CS0111). 기존 DRPCGEN008/009/007 테스트는 그대로 통과.
 - `skills/drpc/SKILL.md` **무변경** — 소비자 관점 변화가 없다(공개 API·와이어·진단 동작 불변, payload 헬퍼는 생성 내부 이름으로 소비자가 쓰지 않는다). 스킬의 진단 표는 이미 007–014 를 모두 담고 있어 Public-API 표 이식의 원본이 됐다.
