@@ -8,6 +8,15 @@ updated: 2026-11-11
 
 # Changelog
 
+## 2026-11-11 — `IHubBase` DIM IL2CPP 검증을 레퍼런스 문서로 승격 — **제품 코드 변경 0**
+
+같은 날 ① 항목으로 기록했던 Unity 6 IL2CPP 실측을, 다음 목표("DIM 을 IL2CPP 실기에서 검증하고 미지원이면 major 에서 추상 선언으로 전환")의 종결 기록으로 정리했다. **판정은 그대로 — DIM 은 동작하며 추상 선언 전환은 불필요하다.**
+
+- **새 레퍼런스 문서**: [[../03-Reference/IL2CPP-Verification|IL2CPP-Verification]] — 환경 표, 프로브 3검사(`METADATA`/`BARE`/`HUB`), 빌드·플레이어 로그 발췌와 파일:줄, 판정, **재검증 트리거 3개**(Unity 메이저 업그레이드 · High stripping 릴리스 · 일반 플레이어 IL2CPP 모듈 설치), 미검증 한계.
+- **프로브 소스를 저장소에 커밋**: `Test/Manual/Il2CppDimProbe/`(`DimProbe.cs`·`BuildIl2Cpp.cs`·`README.md`). 지금까지 프로브는 `.gitignore` 대상인 `artifacts/` 안에만 있어 재현이 그 환경에 묶여 있었다 — 이제 저장소에서 재실행 절차를 따라갈 수 있다. CI 에는 포함되지 않는다(Unity 에디터 필요).
+- **연결**: `Public-API.md` 의 `NotifyDisconnected` 계약 행과 `00-AI/CONTEXT.md` 현 상태에 포인터를 넣고, `00-AI/PENDING.md` 에 "[검증] `IHubBase` DIM" 항목으로 판정·남은 후속(일반 플레이어 IL2CPP 모듈 재실행, 릴리스 체크리스트에 `Managed Stripping Level` 명시)을 남겼다.
+- **미검증으로 남긴 것**: 일반 Windows x64 플레이어 IL2CPP(Dedicated Server subtarget 으로 대체 실측), High/Low stripping, 6000.3/6000.5 에디터, ARM64·Android.
+
 ## 2026-11-11 — 감사 후속 3건 실측·결정 + 성능 기준선 재측정 — **제품 코드 변경 0**
 
 지난 감사에서 후속 대기열로 넘긴 3건을 "**측정 → 근거 있는 결정 → 기록**" 으로 종결하고, 미뤄 두었던 기준선 재측정까지 마쳤다. 결론적으로 **제품 코드는 바뀌지 않았다** — 세 건 모두 측정 결과가 "현행 유지"를 지지했다. 상세 원문은 `artifacts/production-audit/list-followups/`(저장소 ignore 경로), 벤치 코드는 `394f63c`, 기록 커밋은 `8d05559`·`86c87d2`, 할당 축 보강은 `476e38a`.

@@ -21,6 +21,12 @@ updated: 2026-09-08
 - ~~**무엇**: `ActiveConnectionCount`(TCP·RUDP)·`DisconnectReason.FlowControl` 노출해 앱이 백프레셔·포화 지표로 쓰게 한다.~~
 - **채택 완료 (2026-09-09, v2.9.0)**: `RpcListenHandle.ActiveConnectionCount` + `HubBase.LastDisconnectReason`(사유 전달 `NotifyDisconnected` 오버로드 — 인터페이스는 DIM 기본 구현으로 호환 유지).
 
+## [검증] `IHubBase` DIM — Unity 6 IL2CPP 실기 확인 (2026-11-11)
+
+- **무엇**: 위 DIM 을 유지하려면 IL2CPP 가 netstandard2.1 DIM 을 지원해야 한다 — 감사 구조 검토 항목 9 가 "확인 필요" 로 남겨둔 항목.
+- **결과**: Unity `6000.0.83f1` IL2CPP 빌드·실행 모두 성공(`DIM_PROBE_RESULT: DIM_IMPLEMENTED=True BARE_DIM_FORWARDED=True HUBBASE_CAUSE_RECORDED=True`) → **추상 선언 전환 불필요**. 근거·한계·재검증 트리거: [[../03-Reference/IL2CPP-Verification|IL2CPP-Verification]].
+- **남은 후속(비차단)**: (a) 일반 Windows x64 플레이어 IL2CPP 모듈 설치 후 같은 프로브 재실행(`Test/Manual/Il2CppDimProbe/`) — 현재는 Dedicated Server subtarget 으로만 실측. (b) 릴리스 체크리스트에 `Managed Stripping Level` 명시(High 조합 미검증).
+
 ## [관측] pi-lens LSP CS1061·CS0117·CS1503 — 패키지 버전업 후 메타데이터 캐시 (2026-09-08)
 
 - **무엇**: Communication 2.0.0→2.0.1 버전업 이후 pi-lens LSP 뷰에서만 존재하지 않는 멤버·변환 오류(예: `RudpTransportOptions.ConnectTimeout` 부재, `FakeSession`→`ISession` 변환 불가 — 후자는 버전업 전부터 통과하던 테스트). 언어 서버 재시작 후에도 잔존.
