@@ -69,7 +69,7 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*HubBenchmarks
 
 상한은 2026-11-10 로컬 실측값(net10.0, 루프백 fake session)에 50% 여유를 둔 것이다 — 경로가 2배가 되는 회귀는 잡고, 런타임 쪽 상수 변화로는 깨지지 않는 선. 실측값은 각 테스트가 `ITestOutputHelper` 로 출력하므로 상한을 다시 유도할 수 있다.
 
-수신 디스패치는 `OnReceiveRPCRequestMessage` → `ProcessRequestCoreAsync` → 구현 → 응답 송신의 모든 `await` 가 완료된 태스크(권한 기본 허용·`Task.FromResult` 구현·`Task.CompletedTask` fake session)를 만나므로 호출 스레드에서 동기 완료된다 — 이 조건이 성립하지 않는 경로(실제 전송 스택·비동기 구현·타임아웃 스캔)는 게이트에 넣지 않았다.
+수신 디스패치는 `OnReceiveRPCRequestMessage` → `ProcessRequestAsync`(방화벽+디스패치 한 메서드) → 구현 → 응답 송신의 모든 `await` 가 완료된 태스크(권한 기본 허용·`Task.FromResult` 구현·`Task.CompletedTask` fake session)를 만나므로 호출 스레드에서 동기 완료된다 — 이 조건이 성립하지 않는 경로(실제 전송 스택·비동기 구현·타임아웃 스캔)는 게이트에 넣지 않았다.
 
 ## 벤치 항목 (`Test/DRPC.Benchmarks/HubBenchmarks.cs`)
 
@@ -90,6 +90,19 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*HubBenchmarks
 ## 변경 이력
 
 - 2026-11-11 **기준선 재측정 완료**(v2.9.1 역사 표 → `394f63c` 실측 기준선). 남아 있던 "기준선 ns 재측정은 별도 작업" 두 건을 이 커밋이 해소한다. 벤치 2종 추가 — `TimeoutScanBenchmarks`(1 Hz 스캔 본문과 허브당 타이머 wakeup 분리)와 `FirewallWrapperBenchmarks`(동기 완료 vs await 구현의 요청당 할당). 결과: 스캔 1k 3.536 µs·5k 17.827 µs·할당 0 B, wakeup 20.31 µs/허브/초(1k), 방화벽 래퍼는 두 구현 모두 104 B → **전역 스캐너 전환 보류**([[../05-Decisions/0006-timeout-scan-per-hub-timer|ADR-0006]]), **래퍼 병합 불필요**.
+  (그 "둘 다 104 B"는 **중단이 없는** 구현 두 가지로 잰 값이다 — 아래 2026-11-11 후속 항목이 진짜 중단 경로를 재서 정정했다.)
+
+- 2026-11-11 **수신 방화벽 래퍼의 async 경로 실측 → 두 메서드 병합**(−119 B/요청). `FirewallWrapperBenchmarks` 에 **실제로 중단되는** 세 번째 구현(`await Task.Yield()`)을 추가해, 기존 표가 보지 못하던 경로를 쟀다. 상태머신이 힙에 남는 조건은 "await 하는 구현"이 아니라 "await 가 **완료되지 않은** 구현"이다 — `await Task.CompletedTask` 는 인라인 재개라 박싱이 없다.
+
+  | 등록 구현 | 병합 전 | 병합 후 | 비고 |
+  | --- | ---: | ---: | --- |
+  | `Task.FromResult` (동기 완료) | 104 B | **104 B** | 무변화 |
+  | `async` + `await Task.CompletedTask` (완료된 await) | 104 B | **104 B** | 무변화 |
+  | `async` + `await Task.Yield()` (**실제 중단**) | 438 B | **319 B** | **−119 B (−27 %)** |
+
+  - **정적 검산**(컴파일러 생성 상태머신 크기, `Unsafe.SizeOf` + 박스 정렬): 수신 경로의 박싱은 병합 전 **192 B**(래퍼 48 B 구조체→64 B 박스 + 디스패치 112 B→128 B 박스), 병합 후 **128 B**(디스패치 박스 하나) → 박스만 **−64 B**. 나머지 ≈55 B 는 별도 `Task` 를 await 할 때 그 task 에 등록되는 continuation 레코드로, 박스 계산에는 잡히지 않는다.
+  - 결정: **병합한다**(목표의 "유의미하면 병합" 조건 충족). 방화벽은 사라지지 않는다 — 인라인된 본문 전체를 감싸는 **바깥 catch** 로 남아 있고(모든 탈출 예외 → `Trace.TraceError`), 게이트 획득·해제도 같은 `finally` 안에 있다. 무중단 경로는 104 B 그대로라 핫패스 비용 변화는 0.
+  - 게이트: `AllocationBudgetTests.IncomingDispatchOfSuspendingImplementation_StaysWithinAllocationBudget`(중단 경로 요청당 할당 ≤ 900 B — 이 하니스 실측 649–698 B 의 ±26 B 변동 위) + `HubBaseTests.Incoming_SuspendingImplementationThrows_SendsUnhandledError_AndHubKeepsServing`(중단 후 예외가 응답으로 나가고 슬롯이 반납되는지). **한계 명시**: 900 B 예산은 119 B 차이를 잡지 못한다(하니스 변동이 더 크다) — 그 차이는 BDN 벤치가 담당한다.
 
 - 2026-11-10 `IncomingDispatch` 벤치의 하네스 할당을 측정 구간 밖으로 이동(TCS·라우팅 델리게이트·수신 메시지를 `[GlobalSetup]` 필드로, 전용 세션·허브 사용 — 수신 벤치가 재는 것은 디스패치 경로뿐) + 할당 게이트에 수신 디스패치·`MaxPendingCalls` 상한 판정 2경로 추가(상한은 2026-11-10 실측 104 B·424 B + 50% 여유).
 - 2026-11-10 할당 예산 CI 게이트 신설(one-way·왕복·취소 토큰 3경로, `AllocationBudgetTests`) + 벤치 확장(생성 스텁 payload 3종·취소 토큰). 기준선 재측정은 별도 작업.

@@ -340,6 +340,38 @@ public class HubBaseTests
         Assert.Contains("boom", error.Message);
     }
 
+    /// <summary>
+    /// A suspending implementation that faults after it resumes. The dispatch and its firewall are one async method, so
+    /// this exercises the inner catch from a thread-pool continuation (the earlier faulted-task test throws inline) and
+    /// proves the hub keeps serving afterwards — an escaped exception would surface as an unobserved task exception and
+    /// leave the MaxConcurrentIncoming slot held.
+    /// </summary>
+    [Fact]
+    public async Task Incoming_SuspendingImplementationThrows_SendsUnhandledError_AndHubKeepsServing()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        hub.Register(3, async _ =>
+        {
+            await Task.Yield();
+            throw new InvalidOperationException("boom after resume");
+        });
+
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(1u, 3, Payload));
+
+        await WaitUntilAsync(() => session.Sent.Count > 0);
+        var error = First<ProcedureCallErrorMessage>(session);
+        Assert.Equal(RpcErrorCode.Unhandled, error.ErrorCode);
+        Assert.Contains("boom after resume", error.Message);
+
+        // The slot came back: a healthy handler on the same hub still answers.
+        session.Clear();
+        hub.Register(4, _ => Task.FromResult(new byte[] { 9 }));
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(2u, 4, Payload));
+        await WaitUntilAsync(() => session.Sent.Count > 0);
+        Assert.Equal(new byte[] { 9 }, First<ProcedureCallResponseMessage>(session).ReturnData);
+    }
+
     [Fact]
     public async Task Incoming_OneWay_IsNotAnswered()
     {

@@ -8,6 +8,28 @@ updated: 2026-11-11
 
 # Changelog
 
+## 2026-11-11 — 수신 방화벽 래퍼의 async(중단) 경로 실측 → 두 메서드 병합 — **−119 B/요청**
+
+같은 날 ③ 항목은 "방화벽 래퍼가 async 구현에서 상태머신을 하나 더 만든다"는 우려를 **기각**했다. 그 측정은 `await Task.CompletedTask` — 즉 **완료된** task 만 await 하는 구현으로 재서, 중단이 한 번도 일어나지 않는 경로만 봤다. 이번 항목은 그 빈 곳을 메운다: `await` 가 **완료되지 않은** task 를 만나면 래퍼의 상태머신이 실제로 박싱되고, 그 값이 요청당 얼마인지 재서 유의미하면 병합하기로 한 목표를 그대로 수행했다.
+
+- **벤치 확장** (`Test/DRPC.Benchmarks/FirewallWrapperBenchmarks.cs`) — `AsyncImplementation` 불리언을 3값 열거형으로 교체: `SyncResult`(`Task.FromResult`) · `AwaitCompleted`(`await Task.CompletedTask`) · `AwaitSuspend`(`await Task.Yield()`). 세 번째만 진짜 중단하며, 응답이 다른 스레드에서 오므로 벤치 본문이 스핀으로 기다린다(스핀은 할당 0, 10초 타임아웃으로 하니스 고장을 즉시 드러낸다).
+- **측정**(BenchmarkDotNet 기본 잡, `--iterationCount 5`, 원문 `artifacts/production-audit/firewall-wrapper-{before,after}-5it.log`):
+
+  | 등록 구현 | 병합 전 | 병합 후 |
+  | --- | ---: | ---: |
+  | `Task.FromResult` | 104 B | **104 B** |
+  | `await Task.CompletedTask` | 104 B | **104 B** |
+  | `await Task.Yield()` (중단) | 438 B | **319 B** |
+
+  중단 경로만 **−119 B/요청(−27 %)**, 중단 없는 두 경로는 무변화 → 병합이 핫패스에 비용을 추가하지 않는다.
+- **정적 검산** — 컴파일러 생성 상태머신 크기를 직접 읽어(`Unsafe.SizeOf` + 박스 정렬) 박스 몫을 분리했다: 수신 경로 박싱은 병합 전 **192 B**(래퍼 48 B 구조체 → 64 B 박스 + 디스패치 112 B → 128 B 박스), 병합 후 **128 B**(디스패치 박스 하나) = **−64 B**. 나머지 ≈55 B 는 별도 `Task` 를 await 할 때 그 task 에 등록되는 continuation 레코드로, 박스 계산에 잡히지 않는 몫이다. 즉 "−119 B" 는 박스 + continuation 등록이 함께 사라진 값이다.
+- **병합**(`Source/DRPC.Shared/Network/HubBase.cs`) — `ProcessRequestCoreAsync` 를 `ProcessRequestAsync` 안으로 인라인하고 두 번째 async 메서드를 제거했다. 방화벽은 없어지지 않는다: 인라인된 본문 전체를 감싸는 **바깥 catch**(모든 탈출 예외 → `Trace.TraceError`)로 남고, 게이트 획득·해제는 같은 `finally` 안에 있다. 의미 보존을 위해 catch 중첩 구조를 그대로 유지했다(안쪽 `Unhandled`/`ValidationFailed` 응답, 바깥 추적).
+- **회귀 테스트 2건 상주**:
+  - `AllocationBudgetTests.IncomingDispatchOfSuspendingImplementation_StaysWithinAllocationBudget` — 중단 경로 요청당 할당 ≤ **900 B**(같은 하니스 6회 실측 649–698 B 의 ±26 B 변동 위). **한계를 테스트 주석에 명시**: 119 B 차이는 이 하니스 변동보다 작아 이 예산이 잡지 못하며, 그 축은 BDN 벤치가 담당한다.
+  - `HubBaseTests.Incoming_SuspendingImplementationThrows_SendsUnhandledError_AndHubKeepsServing` — 중단 후 예외가 `Unhandled` 오류 응답으로 나가고, 같은 허브가 다음 요청을 정상 처리(=슬롯 반납)하는지.
+- **문서**: `03-Reference/Performance.md` 에 3행 비교표·정적 검산·병합 근거·게이트와 한계를 추가하고, 같은 파일의 이전 "둘 다 104 B" 문장에 **중단 없는 구현으로 잰 값**이라는 각주를 달았다. `Production-Readiness-Review.md` 의 방화벽 위치 설명도 병합된 메서드명으로 정정.
+- **미검증으로 남긴 것**: 실제 전송 스택(I/O) 위에서의 중단 경로, 다중 동시 요청에서의 boxing·continuation 상호작용.
+
 ## 2026-11-11 — `IHubBase` DIM IL2CPP 검증을 레퍼런스 문서로 승격 — **제품 코드 변경 0**
 
 같은 날 ① 항목으로 기록했던 Unity 6 IL2CPP 실측을, 다음 목표("DIM 을 IL2CPP 실기에서 검증하고 미지원이면 major 에서 추상 선언으로 전환")의 종결 기록으로 정리했다. **판정은 그대로 — DIM 은 동작하며 추상 선언 전환은 불필요하다.**
@@ -35,6 +57,7 @@ updated: 2026-11-11
   - 같은 수신 요청을 `Task.FromResult` 구현과 `await` 하는 구현으로 각각 디스패치: **둘 다 104 B/요청**, 시간 87.86 → 94.38 ns.
   - 완료된 task 를 await 하면 async 상태머신이 힙에 남지 않으므로 "래퍼가 async 구현에서 상태머신을 하나 더 만든다"는 우려는 **기각**. 병합은 0 B 를 얻기 위해 방화벽·실행 코어 분리를 깨는 거래라 하지 않는다.
   - **한계**: 진짜 I/O await(스레드풀 hop)는 할당이 측정 구간 밖 continuation 에서 발생해 이 방법으로 잡히지 않는다.
+  - **정정(같은 날 후속)**: 위 결론은 **중단이 없는** 구현에만 유효하다. `await Task.CompletedTask` 는 인라인 재개라 박싱이 없었을 뿐이고, `await` 가 **완료되지 않은** task 를 만나면 래퍼의 상태머신도 힙에 남는다 — 아래 항목이 그 경로를 재서 두 메서드를 병합했다.
 - **④ 성능 기준선 재측정** — `Performance.md` 의 v2.9.1 역사 표를 `394f63c`·2026-11-11·기본 잡 실측 13 벤치로 교체하고 "재측정 예정" 표기를 제거했다. 대표 변화: 수신 디스패치 할당 **312 B → 104 B**, 현재 왕복 215.74 ns/392 B. `Converter serialize` 는 역사값 58 ns 대비 114 ns 로 느리게 나왔으나 잡·런타임 차이가 섞여 있어 **회귀로 단정하지 않고** 같은 잡 A/B 재측정이 필요하다고 문서에 적었다(숨기지 않음).
 - **할당 예산 게이트 대조** — 실측(one-way 32 B·왕복 352 B·취소 토큰 416 B·수신 디스패치 104 B·상한 판정 352 B)이 문서 기재값과 **일치해 재조정 불필요**. 벤치 표와 게이트 수치가 다른 이유(하네스 차이)도 `Performance.md` 에 명시했다.
 

@@ -1,17 +1,36 @@
+using System.Diagnostics;
 using BenchmarkDotNet.Attributes;
 using DRPC.Shared.Message;
 
 namespace DRPC.Benchmarks;
 
+/// <summary>How the registered implementation completes, which decides whether the wrapper's state machine is boxed.</summary>
+public enum WrapperImplementation
+{
+    /// <summary><c>Task.FromResult</c> — nothing suspends anywhere on the path.</summary>
+    SyncResult,
+
+    /// <summary>An <c>async</c> implementation whose single await sees a completed task: a state machine is built but never suspends.</summary>
+    AwaitCompleted,
+
+    /// <summary>An <c>async</c> implementation that awaits an incomplete task (<c>Task.Yield</c>): it suspends, and so does every await above it.</summary>
+    AwaitSuspend,
+}
+
 /// <summary>
-/// Cost of the receive firewall wrapper when the registered implementation is async. <c>HubBase.ProcessRequestAsync</c>
-/// awaits <c>ProcessRequestCoreAsync</c>, so every inbound request pays the wrapper's state machine; an implementation
-/// that awaits adds its own on top. The measured operation is one inbound dispatch through the full gate path
-/// (default <c>MaxConcurrentIncoming</c>), with the response captured by a route installed in setup.
+/// Cost of the receive firewall wrapper. <c>HubBase.ProcessRequestAsync</c> awaits <c>ProcessRequestCoreAsync</c>, so each
+/// of the two is its own async method; a request that never suspends allocates neither state machine (both awaits see
+/// completed tasks), while one that does pays a heap box for <em>each</em> of them. The measured operation is one inbound
+/// dispatch through the full gate path (default <c>MaxConcurrentIncoming</c>).
 ///
-/// The async implementation awaits an <em>already completed</em> task on purpose: the state machine is built and the
-/// await is real, but nothing hops threads, so the allocation lands inside the measured operation instead of a
-/// thread-pool continuation that the operation may never observe.
+/// <para>
+/// <see cref="WrapperImplementation.AwaitSuspend"/> is the case the earlier <c>AwaitCompleted</c> parameter could not see:
+/// <c>await Task.CompletedTask</c> resumes inline, so the wrapper reported the same 104 B as the sync implementation and
+/// the boxed state machine stayed unmeasured. Here the implementation awaits <c>Task.Yield</c>, which is genuinely
+/// incomplete, so the box is allocated on the dispatching thread inside the measured region. The continuation runs on a
+/// thread-pool thread, so the response send is allocated off this thread in every variant — between before/after runs of
+/// this benchmark that off-thread part is identical, which is why the delta is the number under test.
+/// </para>
 /// </summary>
 [MemoryDiagnoser]
 public class FirewallWrapperBenchmarks
@@ -21,10 +40,10 @@ public class FirewallWrapperBenchmarks
     BenchSession _session = null!;
     BenchHub _hub = null!;
     ProcedureCallRequestMessage _request = null!;
+    int _answered;
 
-    /// <summary>false: <c>Task.FromResult</c> implementation. true: async implementation that awaits once.</summary>
-    [Params(false, true)]
-    public bool AsyncImplementation { get; set; }
+    [Params(WrapperImplementation.SyncResult, WrapperImplementation.AwaitCompleted, WrapperImplementation.AwaitSuspend)]
+    public WrapperImplementation Implementation { get; set; }
 
     [GlobalSetup]
     public void Setup()
@@ -33,26 +52,58 @@ public class FirewallWrapperBenchmarks
         _session = new BenchSession();
         _hub = new BenchHub(_ => _session);
 
-        // Both routes only record that a response left the hub; nothing per-operation is allocated here.
-        _session.Route = _ => { };
+        // The route only records that a response left the hub; nothing per-operation is allocated here.
+        _session.Route = _ => Volatile.Write(ref _answered, 1);
 
-        if (AsyncImplementation)
+        switch (Implementation)
         {
-            _hub.RegisterAction(1, async _ =>
-            {
-                await Task.CompletedTask.ConfigureAwait(false);
-                return _response;
-            });
-        }
-        else
-        {
-            _hub.RegisterAction(1, _ => Task.FromResult(_response));
+            case WrapperImplementation.SyncResult:
+                _hub.RegisterAction(1, _ => Task.FromResult(_response));
+                break;
+            case WrapperImplementation.AwaitCompleted:
+                _hub.RegisterAction(1, async _ =>
+                {
+                    await Task.CompletedTask.ConfigureAwait(false);
+                    return _response;
+                });
+                break;
+            default:
+                _hub.RegisterAction(1, async _ =>
+                {
+                    await Task.Yield();
+                    return _response;
+                });
+                break;
         }
     }
 
     [GlobalCleanup]
     public void Cleanup() => _hub.Dispose();
 
-    [Benchmark(Description = "Inbound dispatch — implementation sync vs async (await once)")]
-    public void Dispatch() => _hub.OnReceiveRPCRequestMessage(_request);
+    [Benchmark(Description = "Inbound dispatch — wrapper state machine by implementation kind")]
+    public void Dispatch()
+    {
+        if (Implementation != WrapperImplementation.AwaitSuspend)
+        {
+            _hub.OnReceiveRPCRequestMessage(_request);
+            return;
+        }
+
+        // Suspending path: wait for the off-thread completion so the next operation does not overlap this one. The spin
+        // allocates nothing; without it the boxed continuations would pile up across iterations and the measured
+        // thread's allocation would still be right but the run would drift into a queue benchmark.
+        Volatile.Write(ref _answered, 0);
+        _hub.OnReceiveRPCRequestMessage(_request);
+
+        long started = Stopwatch.GetTimestamp();
+        SpinWait spin = new();
+        while (Volatile.Read(ref _answered) == 0)
+        {
+            spin.SpinOnce();
+            if (Stopwatch.GetElapsedTime(started) > TimeSpan.FromSeconds(10))
+            {
+                throw new TimeoutException("The suspended dispatch never answered — the benchmark harness is broken, not the hub.");
+            }
+        }
+    }
 }

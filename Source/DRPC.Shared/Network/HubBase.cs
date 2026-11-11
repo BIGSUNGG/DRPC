@@ -187,7 +187,7 @@ public abstract class HubBase : IHubBase, IDisposable
             {
                 // Publish the new gate before disposing the previous one: the receive path reads the reference
                 // without the lock, so publishing first keeps the disposed-reference window as short as possible
-                // (the receive path tolerates it either way — see ProcessRequestCoreAsync).
+                // (the receive path tolerates it either way — see ProcessRequestAsync).
                 SemaphoreSlim? previous = _incomingGate;
                 Volatile.Write(ref _incomingGate, next);
                 Volatile.Write(ref _maxConcurrentIncoming, value);
@@ -522,87 +522,43 @@ public abstract class HubBase : IHubBase, IDisposable
     }
 
     /// <summary>
-    /// Fire-and-forget firewall — any exception escaping the core below becomes an unobserved task
-    /// exception (gate disposal racing server shutdown or session teardown, Overloaded error sends onto
-    /// a dead session, etc.). It also catches residual exceptions on the normal shutdown path, leaving
-    /// only a Trace entry. Exposes the dispatch task as observable via protected (for dual observation in
-    /// tests — generated stubs do not use it either; not intended for direct user calls).
+    /// Fire-and-forget dispatch and the request firewall in one method. Any exception escaping the body below becomes an
+    /// unobserved task exception (gate disposal racing server shutdown or session teardown, Overloaded error sends onto
+    /// a dead session, etc.); this catch turns it into a Trace entry, including residual exceptions on the normal
+    /// shutdown path. Exposes the dispatch task as observable via protected (for dual observation in tests — generated
+    /// stubs do not use it either; not intended for direct user calls).
+    /// <para>
+    /// The dispatch body is inlined here instead of living in a second async method. Every await that is not completed
+    /// synchronously pays for its enclosing async method twice — a boxed state machine and a continuation record on the
+    /// awaited task — so a wrapper awaiting a separate core charged that twice per suspended request: 438 B measured
+    /// before this merge, 319 B after (BenchmarkDotNet, <c>Document/03-Reference/Performance.md</c>). One method, one
+    /// suspension point. A request that never suspends allocates neither, so the fast path is unchanged at 104 B.
+    /// </para>
     /// </summary>
     protected async Task ProcessRequestAsync(ProcedureCallRequestMessage message)
     {
         try
         {
-            await ProcessRequestCoreAsync(message).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Trace.TraceError(
-                $"RPC request {message.MethodId} (call {message.CallId}) dispatch failed: {ex}");
-        }
-    }
+            bool oneWay = IsOneWay(message);
+            // One holder snapshot for the whole request: the handler, the response mode and every error answer — including
+            // the drain/capacity rejections below — come from the same publication.
+            MethodTable table = InboundMethodTable;
 
-    async Task ProcessRequestCoreAsync(ProcedureCallRequestMessage message)
-    {
-        bool oneWay = IsOneWay(message);
-        // One holder snapshot for the whole request: the handler, the response mode and every error answer — including
-        // the drain/capacity rejections below — come from the same publication.
-        MethodTable table = InboundMethodTable;
+            // Counted BEFORE the drain latch is read: a drain that observes a zero count can then never complete while
+            // this request is still about to run — the request either sees the latch and answers Overloaded, or the drain
+            // sees a non-zero count and waits for it. A request that runs during normal operation only pays these two
+            // Interlocked operations (no allocation).
+            Interlocked.Increment(ref _inFlightIncoming);
 
-        // Counted BEFORE the drain latch is read: a drain that observes a zero count can then never complete while
-        // this request is still about to run — the request either sees the latch and answers Overloaded, or the drain
-        // sees a non-zero count and waits for it. A request that runs during normal operation only pays these two
-        // Interlocked operations (no allocation).
-        Interlocked.Increment(ref _inFlightIncoming);
-
-        if (Volatile.Read(ref _draining) != 0)
-        {
-            try
-            {
-                // Draining refuses new work: a one-way request has no response channel, so it is dropped.
-                if (!oneWay)
-                {
-                    await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
-                        "The hub is draining — no new requests are accepted.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                EndInFlightRequest();
-            }
-
-            return;
-        }
-
-        // Lock-free reference read: the setter publishes the new gate before disposing the previous one, so the
-        // captured reference is either live or disposed (the rare case handled in the wait below).
-        SemaphoreSlim? gate = Volatile.Read(ref _incomingGate);
-
-        bool slotHeld = false;
-        bool gateSkipped = false;
-
-        if (gate is not null)
-        {
-            try
-            {
-                slotHeld = await gate.WaitAsync(0).ConfigureAwait(false);
-            }
-            catch (ObjectDisposedException)
-            {
-                // A MaxConcurrentIncoming reset disposed this gate between the read above and the wait. Answering
-                // the caller outranks the cap: run this request without a slot (the new setting applies from the
-                // next request). Letting the exception escape would drop the response — the caller would wait for
-                // its own timeout and a one-way request would vanish silently.
-                gateSkipped = true;
-            }
-
-            if (!slotHeld && !gateSkipped)
+            if (Volatile.Read(ref _draining) != 0)
             {
                 try
                 {
+                    // Draining refuses new work: a one-way request has no response channel, so it is dropped.
                     if (!oneWay)
                     {
                         await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
-                            "Hub is at MaxConcurrentIncoming capacity.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                            "The hub is draining — no new requests are accepted.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
                     }
                 }
                 finally
@@ -612,91 +568,137 @@ public abstract class HubBase : IHubBase, IDisposable
 
                 return;
             }
-        }
 
-        try
-        {
-            // Authorization — decided before the method lookup so even the existence of a rejected method is not revealed.
-            if (!await AuthorizeRequestAsync(message.MethodId).ConfigureAwait(false))
+            // Lock-free reference read: the setter publishes the new gate before disposing the previous one, so the
+            // captured reference is either live or disposed (the rare case handled in the wait below).
+            SemaphoreSlim? gate = Volatile.Read(ref _incomingGate);
+
+            bool slotHeld = false;
+            bool gateSkipped = false;
+
+            if (gate is not null)
             {
-                if (!oneWay)
+                try
                 {
-                    await SendErrorAsync(message.CallId, RpcErrorCode.PermissionDenied,
-                        $"The call to method {message.MethodId} is not authorized for this peer.",
-                        ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                    slotHeld = await gate.WaitAsync(0).ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException)
+                {
+                    // A MaxConcurrentIncoming reset disposed this gate between the read above and the wait. Answering
+                    // the caller outranks the cap: run this request without a slot (the new setting applies from the
+                    // next request). Letting the exception escape would drop the response — the caller would wait for
+                    // its own timeout and a one-way request would vanish silently.
+                    gateSkipped = true;
                 }
 
-                return;
-            }
-
-            // One holder snapshot per request: the action and the response mode always come from the same publication.
-            // (the snapshot was taken at the top, before the gate wait)
-            if (!table.Actions.TryGetValue(message.MethodId, out Func<byte[], Task<byte[]>>? action) || action is null)
-            {
-                if (!oneWay)
+                if (!slotHeld && !gateSkipped)
                 {
-                    await SendErrorAsync(message.CallId, RpcErrorCode.UnknownMethod,
-                        $"The method {message.MethodId} does not exist.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                    try
+                    {
+                        if (!oneWay)
+                        {
+                            await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
+                                "Hub is at MaxConcurrentIncoming capacity.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        EndInFlightRequest();
+                    }
+
+                    return;
                 }
-
-                return;
-            }
-
-            RpcDeliveryMode mode = ResolveMode(table, message.MethodId);
-            byte[] result = await action(message.ParameterData).ConfigureAwait(false);
-
-            if (!oneWay)
-            {
-                await _session.SendAsync(new ProcedureCallResponseMessage(message.CallId, result), mode.ToSendOptions())
-                    .ConfigureAwait(false);
-            }
-        }
-        catch (RpcValidationFailedException ex)
-        {
-            // Validation rejection is an expected outcome (not an implementation bug) — error response only. One-way has no response channel, so it is skipped.
-            if (!oneWay)
-            {
-                await SendErrorAsync(message.CallId, RpcErrorCode.ValidationFailed, ex.Message, ResolveMode(table, message.MethodId)).ConfigureAwait(false);
-            }
-        }
-        catch (Exception ex)
-        {
-            // Server-side observation — always logged regardless of whether/how it is sent remotely (no console dependency — Trace only).
-            System.Diagnostics.Trace.TraceError($"RPC method {message.MethodId} (call {message.CallId}) unhandled: {ex}");
-
-            if (oneWay)
-            {
-                return;
             }
 
             try
             {
-                string detail = SendErrorDetails
-                    ? ex.Message
-                    : "An unhandled error occurred on the remote hub.";
-                await SendErrorAsync(message.CallId, RpcErrorCode.Unhandled, detail, ResolveMode(table, message.MethodId))
-                    .ConfigureAwait(false);
-            }
-            catch
-            {
-                // A failure to report the error must not mask the original failure.
-            }
-        }
-        finally
-        {
-            EndInFlightRequest();
+                // Authorization — decided before the method lookup so even the existence of a rejected method is not revealed.
+                if (!await AuthorizeRequestAsync(message.MethodId).ConfigureAwait(false))
+                {
+                    if (!oneWay)
+                    {
+                        await SendErrorAsync(message.CallId, RpcErrorCode.PermissionDenied,
+                            $"The call to method {message.MethodId} is not authorized for this peer.",
+                            ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                    }
 
-            if (slotHeld)
+                    return;
+                }
+
+                // One holder snapshot per request: the action and the response mode always come from the same publication.
+                // (the snapshot was taken at the top, before the gate wait)
+                if (!table.Actions.TryGetValue(message.MethodId, out Func<byte[], Task<byte[]>>? action) || action is null)
+                {
+                    if (!oneWay)
+                    {
+                        await SendErrorAsync(message.CallId, RpcErrorCode.UnknownMethod,
+                            $"The method {message.MethodId} does not exist.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                    }
+
+                    return;
+                }
+
+                RpcDeliveryMode mode = ResolveMode(table, message.MethodId);
+                byte[] result = await action(message.ParameterData).ConfigureAwait(false);
+
+                if (!oneWay)
+                {
+                    await _session.SendAsync(new ProcedureCallResponseMessage(message.CallId, result), mode.ToSendOptions())
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (RpcValidationFailedException ex)
             {
+                // Validation rejection is an expected outcome (not an implementation bug) — error response only. One-way has no response channel, so it is skipped.
+                if (!oneWay)
+                {
+                    await SendErrorAsync(message.CallId, RpcErrorCode.ValidationFailed, ex.Message, ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                // Server-side observation — always logged regardless of whether/how it is sent remotely (no console dependency — Trace only).
+                System.Diagnostics.Trace.TraceError($"RPC method {message.MethodId} (call {message.CallId}) unhandled: {ex}");
+
+                if (oneWay)
+                {
+                    return;
+                }
+
                 try
                 {
-                    gate!.Release();
+                    string detail = SendErrorDetails
+                        ? ex.Message
+                        : "An unhandled error occurred on the remote hub.";
+                    await SendErrorAsync(message.CallId, RpcErrorCode.Unhandled, detail, ResolveMode(table, message.MethodId))
+                        .ConfigureAwait(false);
                 }
-                catch (ObjectDisposedException)
+                catch
                 {
-                    // Hub Dispose or a MaxConcurrentIncoming reset disposed the gate while a slot was held — normal shutdown race.
+                    // A failure to report the error must not mask the original failure.
                 }
             }
+            finally
+            {
+                EndInFlightRequest();
+
+                if (slotHeld)
+                {
+                    try
+                    {
+                        gate!.Release();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Hub Dispose or a MaxConcurrentIncoming reset disposed the gate while a slot was held — normal shutdown race.
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError(
+                $"RPC request {message.MethodId} (call {message.CallId}) dispatch failed: {ex}");
         }
     }
 

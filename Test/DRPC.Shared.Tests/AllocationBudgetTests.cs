@@ -31,6 +31,14 @@ public class AllocationBudgetTests
 
     const long PendingCappedRoundtripBudgetBytes = 528;
 
+    // Suspending receive path (implementation awaits Task.Yield, so the dispatch suspends and the response is sent from
+    // the continuation). This harness measured 649-698 B across six runs on 2026-11-11, so the budget sits ~30% above the
+    // worst run: it catches a doubled path, an added payload copy or a per-request options object. It deliberately does
+    // NOT try to catch the wrapper/dispatch merge itself — that difference is 119 B, inside this harness's run-to-run
+    // spread (±26 B, measured), while it is unambiguous in BenchmarkDotNet (438 -> 319 B). The exact figures live in
+    // Document/03-Reference/Performance.md; a tighter budget here would only produce flakes.
+    const long SuspendingDispatchBudgetBytes = 900;
+
     const int WarmupCalls = 100;
     const int MeasuredCalls = 100;
 
@@ -210,6 +218,75 @@ public class AllocationBudgetTests
         Assert.Equal(ResponsePayload, await answer);
         Assert.True(perCall <= PendingCappedRoundtripBudgetBytes,
             $"Roundtrip at the pending cap allocated {perCall} B/call, over the {PendingCappedRoundtripBudgetBytes} B budget — the cap check must stay allocation-free.");
+    }
+
+    /// <summary>
+    /// Receive path where the implementation genuinely suspends: the dispatch boxes its state machine and the response
+    /// is sent from a thread-pool continuation. The measured thread therefore has to wait for that continuation, which
+    /// is what the spin does — it allocates nothing, so the budget still measures hub allocation only.
+    /// </summary>
+    [Fact]
+    public void IncomingDispatchOfSuspendingImplementation_StaysWithinAllocationBudget()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        hub.Register(1, async _ =>
+        {
+            await Task.Yield();
+            return ResponsePayload;
+        });
+
+        int answered = 0;
+        session.OnSend = message =>
+        {
+            if (message is ProcedureCallResponseMessage)
+            {
+                Volatile.Write(ref answered, 1);
+            }
+
+            return true;
+        };
+
+        var request = new ProcedureCallRequestMessage(7u, 1, Payload);
+
+        long perCall = MeasurePerCall("incoming dispatch with a suspending implementation", SuspendingDispatchBudgetBytes, () =>
+        {
+            // xUnit runs this test under its own ExecutionContext, and every await that suspends captures it — that
+            // capture would be charged to the hub (measured: 663 B with the flow, 319 B without, while the hub itself is
+            // identical). Suppressing the flow for the measured window makes the number describe the hub, which is what
+            // this gate is for. Nothing on this path reads AsyncLocal.
+            using (ExecutionContext.SuppressFlow())
+            {
+                Volatile.Write(ref answered, 0);
+                hub.OnReceiveRPCRequestMessage(request);
+
+                long started = Environment.TickCount64;
+                SpinWait spin = default;
+                while (Volatile.Read(ref answered) == 0)
+                {
+                    spin.SpinOnce();
+                    Assert.True(Environment.TickCount64 - started < 10_000,
+                        "The suspended dispatch never answered — the receive path is stuck, not merely allocating.");
+                }
+            }
+        });
+
+        Assert.Equal(7u, FirstResponseCallId(session));
+        Assert.True(perCall <= SuspendingDispatchBudgetBytes,
+            $"Suspending dispatch allocated {perCall} B/call, over the {SuspendingDispatchBudgetBytes} B budget — a per-request box or continuation regression on the receive path.");
+    }
+
+    static uint FirstResponseCallId(FakeSession session)
+    {
+        foreach (object message in session.Sent)
+        {
+            if (message is ProcedureCallResponseMessage response)
+            {
+                return response.CallId;
+            }
+        }
+
+        return 0;
     }
 
     /// <summary>
