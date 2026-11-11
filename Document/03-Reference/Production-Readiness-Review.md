@@ -8,7 +8,7 @@ updated: 2026-11-10
 
 # Production-Readiness Review — v2.10.0 상용 투입 평가 (2026-09-09)
 
-> **현행(2026-11-10): 테스트 189건(생성기 90 · Shared 54 · E2E 45)** — 이 문서의 수치·평가는 v2.10.0 시점 기록이다(이력 보존 목적).
+> **현행(2026-11-10): 테스트 208건(생성기 97 · Shared 61 · E2E 50)** — 이 문서의 수치·평가는 v2.10.0 시점 기록이다(이력 보존 목적).
 
 Unity 서버 상용 서비스 라이브러리 관점 전수 검토 기록. 코드 감사(HubBase·RpcHost·RpcClient·메시지·팩토리) +
 형제 스택 검증(Communication 2.4.0 · MessageProtocol 2.3.7 로컬 소스) + `dotnet test -c Release` 119/119 통과 기준.

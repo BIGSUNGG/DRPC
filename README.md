@@ -170,7 +170,7 @@ Runtime packages target `netstandard2.1` and run on Unity and other `netstandard
 int Add(int value1, int value2);
 ```
 
-- `[RemoteProcedure]` with no arguments means `ReliableOrdered` and `methodId` inferred from declaration order (the generator warns with `DRPCGEN004` — prefer explicit IDs).
+- `[RemoteProcedure]` with no arguments means `ReliableOrdered` with the `methodId` derived from a **name hash** (FNV-1a over the interface FQN, the method name and the parameter types). The id is therefore stable when you reorder declarations — it only changes if you rename the method, change its parameters, or move the contract interface. No warning is reported for an implicit id (`DRPCGEN004` was retired); a hash that collides with another id in the same contract is a compile error (`DRPCGEN005`).
 - **Trap:** the first positional argument is the *mode*, not the method ID. `[RemoteProcedure(0)]` means `Unreliable`, not method ID 0. To set only the ID, write `[RemoteProcedure(methodId: 3)]`.
 - Duplicate method IDs in one contract are a compile error (`DRPCGEN005`).
 - Contract methods use plain return types, cannot return `Task`, cannot use `ref`/`out`, cannot be overloaded, and cannot be generic without `[GenericProcedure]` (all rejected as `DRPCGEN003`).
@@ -381,7 +381,6 @@ The source generator rejects invalid hubs at compile time:
 | `DRPCGEN001` | error | Hub class is not `partial`. |
 | `DRPCGEN002` | error | Class does not inherit `ClientHub<,>`/`ServerHub<,>` with contract type arguments. |
 | `DRPCGEN003` | error | Unsupported member: unsupported types, `ref`/`out`, generic method without `[GenericProcedure]`, `Task` return, or overloads. |
-| `DRPCGEN004` | warning | Method ID inferred from declaration order — prefer explicit `methodId`. |
 | `DRPCGEN005` | error | Duplicate method ID within one contract. |
 | `DRPCGEN006` | error | `OneWay = true` but return type is not `void`. |
 | `DRPCGEN007`–`009` | error | Invalid generic-procedure declarations or undeclared type arguments at call sites. |

@@ -44,6 +44,16 @@ public sealed class RpcIncrementalGenerator : IIncrementalGenerator
                 static (ctx, _) => (InvocationExpressionSyntax)ctx.Node)
                 .WithTrackingName("drpc-stub-calls");
 
+        // Contract metadata cache for the stub-call pipeline below. That callback runs once per {Method}Async call site,
+        // and the call sites name the same few contract interfaces, so the per-contract metadata (one MethodMetadata per
+        // [RemoteProcedure]) is memoised instead of rebuilt per call site. Owned by the pipeline — one instance per
+        // compilation value, never a static field: symbols are only valid inside their own compilation and a static
+        // cache would survive an edit and a domain reload.
+        IncrementalValueProvider<GenericCallSiteCheck.ContractMetadataCache> contractMetadata =
+            context.CompilationProvider
+                .Select(static (_, _) => new GenericCallSiteCheck.ContractMetadataCache())
+                .WithTrackingName("drpc-contract-metadata");
+
         // Declaration type validation (DRPCGEN003): [RemoteProcedure] methods get
         // parameter/return type validation in their declaring assembly regardless of any hub —
         // the diagnostic appears right at the method declaration. Every attributed method is a candidate;
@@ -76,10 +86,11 @@ public sealed class RpcIncrementalGenerator : IIncrementalGenerator
                 spc.ReportDiagnostic, syntax.Identifier.GetLocation());
         });
 
-        context.RegisterSourceOutput(stubCalls.Combine(attributeReferences).Combine(context.CompilationProvider), static (spc, pair) =>
+        context.RegisterSourceOutput(stubCalls.Combine(attributeReferences).Combine(contractMetadata).Combine(context.CompilationProvider), static (spc, pair) =>
         {
             var (call, compilation) = pair;
-            var (invocation, references) = call;
+            var (callWithCache, cache) = call;
+            var (invocation, references) = callWithCache;
 
             // Checked before GetSemanticModel: a project without DRPC.Attribute must not build a semantic model
             // per call site — this used to be the most expensive no-op path in unrelated builds.
@@ -89,7 +100,7 @@ public sealed class RpcIncrementalGenerator : IIncrementalGenerator
             }
 
             SemanticModel semanticModel = compilation.GetSemanticModel(invocation.SyntaxTree);
-            Diagnostic? diagnostic = GenericCallSiteCheck.Check(invocation, semanticModel, references);
+            Diagnostic? diagnostic = GenericCallSiteCheck.Check(invocation, semanticModel, references, cache);
             if (diagnostic != null)
             {
                 spc.ReportDiagnostic(diagnostic);

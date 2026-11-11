@@ -317,4 +317,27 @@ public class GenericProcedureGeneratorTests
 
         Assert.False(result.HasDiagnostic("DRPCGEN008"));
     }
+
+    [Fact]
+    public void Non_generic_stub_call_reports_nothing_and_leaves_generation_unchanged()
+    {
+        // A non-generic {Method}Async call cannot bind a slot, so the call-site check returns before building the
+        // contract metadata. Pinned from the outside: such a call is silent (no diagnostic at all) and does not change
+        // one character of the generated hub.
+        string contract = "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 3)] int Add(int a, int b);";
+
+        var withoutCall = GeneratorHarness.Run(GeneratorHarness.ClientHub(contract));
+        var withCall = GeneratorHarness.Run(GeneratorHarness.ClientHub(contract)
+            + """
+              public static class Caller
+              {
+                  public static async System.Threading.Tasks.Task<int> Call(TestClientHub hub)
+                      => await hub.AddAsync(2, 3);
+              }
+              """);
+
+        Assert.Empty(withoutCall.Diagnostics);
+        Assert.Empty(withCall.Diagnostics);
+        Assert.Equal(withoutCall.GeneratedSource, withCall.GeneratedSource);
+    }
 }

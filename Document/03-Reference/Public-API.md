@@ -200,15 +200,20 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | DRPCGEN003 | error | 지원 안 되는 타입·`ref/out`·제네릭 메서드·`Task` 반환·중복 메서드명(오버로드). **선언부 발동**: 허브 유무와 무관하게 계약을 선언한 어셈블리에서 매개변수·반환 검증(메서드 위치 진단). **엄격 규칙**: `[Message]`/`[GenericMessage]` 표시 속성이 없는 `IMessageSerializable<T>` 구현 타입도 거부. **스켈레톤**: 검증 실패 시에도 `_Implementation`/`_Validate` 정의 선언만 배출해 CS0759 후속 에러 벽 방지 |
 | DRPCGEN005 | error | 한 계약 안에서 MethodId 중복(명시 중복·이름 해시 충돌 포함) |
 | DRPCGEN006 | error | `OneWay = true` 인데 반환이 void 가 아님 |
+| DRPCGEN007 | error | 제네릭 타입 파라미터에 허용 타입 선언(`[GenericProcedure]`/`[GenericMessage]` 상속)이 없음 |
+| DRPCGEN008 | error | 호출부의 제네릭 타입 인자가 그 슬롯에 선언되지 않음 |
+| DRPCGEN009 | error | 제네릭 프로시저 선언 자체가 잘못됨(슬롯 범위 밖·중복 선언·제약(`where`)·비제네릭 메서드의 `[GenericProcedure]`·`[GenericMessage]` 슬롯에 메시지 아닌 타입) |
+| DRPCGEN010 | error | `TimeoutMs` 가 양수도 -1(상속)도 아님 |
+| DRPCGEN011 | warning | `TimeoutMs` 와 `OneWay` 동시 지정 — 응답을 기다리지 않으므로 타임아웃이 무시됨 |
 | DRPCGEN012 | error | 허브가 직접 선언한 생성자가 생성된 RPC 등록(`RegisterRpcHandlers()`)에 도달하지 않음 — 호출하거나 `: this(...)` 로 체인해야 한다(누락 시 등록표가 비어 모든 수신 호출이 `UnknownMethod`). 예외: 수신 메서드가 0개인 허브. `: base(<DRPC 허브 ctor>)` 전달은 예외가 **아니다** — 등록표는 인스턴스 메서드를 가리키므로 베이스 허브의 등록표는 베이스 구현을 실행한다(파생 허브도 `RegisterRpcHandlers()`/`: this(...)` 필요). 진단을 보고해도 생성 소스는 계속 방출된다 |
-| DRPCGEN014 | error | 허브가 다른 타입 안에 중첩됨 — 생성기는 네임스페이스 범위 partial 로 허브를 확장하므로 중첩 허브는 완성될 수 없다. 톱레벨 타입으로 선언해야 한다 |
 | DRPCGEN013 | error | 명시한 `[RemoteProcedure(...)]` `methodId` 가 -1(자동) 도 0 이상도 아님 — `methodId must be -1 (auto) or a non-negative id`. 이전에는 조용히 이름 해시로 폴백했다. 검증 실패이므로 DRPCGEN010 과 같이 스켈레톤만 방출된다 |
+| DRPCGEN014 | error | 허브가 다른 타입 안에 중첩됨 — 생성기는 네임스페이스 범위 partial 로 허브를 확장하므로 중첩 허브는 완성될 수 없다. 톱레벨 타입으로 선언해야 한다 |
 
 ## 빌드·테스트
 
 ```powershell
 dotnet build DRPC.slnx -c Release        # 5 라이브러리 + Sandbox 3 + Test 3
-dotnet test  DRPC.slnx -c Release        # 189개 통과 (90 생성기 / 54 단위 / 45 E2E RUDP 루프백)
+dotnet test  DRPC.slnx -c Release        # 208개 통과 (97 생성기 / 61 단위 / 50 E2E RUDP 루프백)
 ```
 
 `Debug` 로 CLI 빌드하면 Roslyn 언어 서버가 `DRPC.CodeGenerator.dll`(bin/Debug) 을 점유해 복사가 실패할 수 있다 —

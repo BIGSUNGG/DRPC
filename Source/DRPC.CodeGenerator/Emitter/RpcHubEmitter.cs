@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using DRPC.CodeGenerator.Metadata;
@@ -133,8 +134,20 @@ internal static partial class RpcHubEmitter
             EmitConnectAsync(sb, hub, inner);
         }
 
+        // The payload helper of a contract method is named after the contract interface and the method only, and one
+        // interface can sit on both sides of a hub (ServerHub<T, T>, a shared base contract — the same method then
+        // arrives as both a server and a client declaration). Emitting its helpers twice is CS0111, so the pair is
+        // deduplicated here, before the Concat. The key is the method SYMBOL, not the flattened helper name: two
+        // different interfaces can flatten to the same identifier token (NS.A.B and NS.A_B), and dropping the second
+        // helper would break its caller instead of failing loudly.
+        var payloadHelpers = new HashSet<Microsoft.CodeAnalysis.ISymbol>(Microsoft.CodeAnalysis.SymbolEqualityComparer.Default);
         foreach (MethodMetadata method in model.ServerDeclarations.Methods.Concat(model.ClientDeclarations.Methods))
         {
+            if (!payloadHelpers.Add(method.Symbol))
+            {
+                continue;
+            }
+
             if (method.IsGeneric)
             {
                 EmitGenericPayloadHelpers(sb, method, inner);
@@ -371,11 +384,46 @@ internal static partial class RpcHubEmitter
 
     // ── Payload helper names ─────────────────────────────────────────────
 
-    static string WriteParams(MethodMetadata m) => $"__WriteParams_{m.DeclarationName}_{m.MethodName}";
+    static string WriteParams(MethodMetadata m) => $"__WriteParams_{HelperScope(m)}_{m.MethodName}";
 
-    static string ReadParams(MethodMetadata m) => $"__ReadParams_{m.DeclarationName}_{m.MethodName}";
+    static string ReadParams(MethodMetadata m) => $"__ReadParams_{HelperScope(m)}_{m.MethodName}";
 
-    static string WriteReturn(MethodMetadata m) => $"__WriteReturn_{m.DeclarationName}_{m.MethodName}";
+    static string WriteReturn(MethodMetadata m) => $"__WriteReturn_{HelperScope(m)}_{m.MethodName}";
 
-    static string ReadReturn(MethodMetadata m) => $"__ReadReturn_{m.DeclarationName}_{m.MethodName}";
+    static string ReadReturn(MethodMetadata m) => $"__ReadReturn_{HelperScope(m)}_{m.MethodName}";
+
+    /// <summary>
+    /// Scope token of the payload helper names: the contract interface's fully qualified name (namespace and containing
+    /// types included) flattened to identifier characters. The simple name alone collides whenever one hub's two
+    /// contracts reach the same interface — <c>ServerHub&lt;T, T&gt;</c>, a contract pair sharing a base contract — and
+    /// whenever two same-named contracts come from different namespaces; either way the helper is emitted twice and the
+    /// partial hub fails with CS0111. No other emitted name depends on this token.
+    /// </summary>
+    static string HelperScope(MethodMetadata method)
+        => method.Symbol.ContainingType is { } contract
+            ? FlattenIdentifier(contract.ToDisplayString(RpcPayload.Qualified))
+            : method.DeclarationName;
+
+    /// <summary>
+    /// Turns a qualified type name into an identifier fragment: every character that cannot appear in an identifier
+    /// becomes '_'. The leading <c>global::</c> is dropped so a contract in the global namespace keeps its bare name —
+    /// generated code for such a contract keeps the names it had before this scope token existed.
+    /// </summary>
+    static string FlattenIdentifier(string qualifiedName)
+    {
+        const string GlobalPrefix = "global::";
+
+        if (qualifiedName.StartsWith(GlobalPrefix, System.StringComparison.Ordinal))
+        {
+            qualifiedName = qualifiedName.Substring(GlobalPrefix.Length);
+        }
+
+        var sb = new StringBuilder(qualifiedName.Length);
+        foreach (char c in qualifiedName)
+        {
+            sb.Append(char.IsLetterOrDigit(c) ? c : '_');
+        }
+
+        return sb.ToString();
+    }
 }

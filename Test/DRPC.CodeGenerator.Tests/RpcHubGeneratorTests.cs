@@ -1372,5 +1372,34 @@ public class RpcHubGeneratorTests
         Assert.Contains("Aliased", diagnostic.GetMessage());
     }
 
+    [Fact]
+    public void Shared_contract_emits_payload_helpers_once()
+    {
+        // One interface on both sides of the hub (ServerHub<T, T>, or a contract pair sharing a base contract) is reached
+        // twice from the contract closure. The payload helpers are named after (interface FQN, method name) only, so they
+        // used to be emitted once per side and the generated partial failed with CS0111.
+        var result = GeneratorHarness.Run("""
+            using DRPC;
+            using DRPC.Client.Network;
+            using DRPC.Shared.Interface;
+            using System.Threading.Tasks;
+
+            public interface ISharedProcedures : IServerProcedureDeclarations, IClientProcedureDeclarations
+            {
+                [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 21)] int Echo(int value);
+            }
+
+            public partial class SharedHub : ClientHub<ISharedProcedures, ISharedProcedures>
+            {
+                private partial Task<int> Echo_Implementation(int value) => Task.FromResult(value);
+            }
+            """);
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Equal(1, CountTokens(result.GeneratedSource, "static byte[] __WriteParams_ISharedProcedures_Echo("));
+        Assert.Equal(1, CountTokens(result.GeneratedSource, "static byte[] __WriteReturn_ISharedProcedures_Echo("));
+        Assert.Empty(result.CompileErrors());
+    }
+
     static int CountTokens(string source, string token) => source.Split(token).Length - 1;
 }
