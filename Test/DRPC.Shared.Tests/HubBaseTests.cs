@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using Communication.Network.RUDP;
 using DRPC.Shared;
 using DRPC.Shared.Interface;
@@ -1183,6 +1183,10 @@ public class HubBaseTests
         Assert.Equal(RpcErrorCode.Overloaded, First<ProcedureCallErrorMessage>(session).ErrorCode);
 
         release.TrySetResult();
+
+        // Let the released handler finish and send its response before the using block disposes the hub: ending the test
+        // with that send still in flight races the dispose (harmless today, a flaky failure the moment dispose gets stricter).
+        await WaitUntilAsync(() => session.Sent.Count > 1);
     }
 
     /// <summary>
