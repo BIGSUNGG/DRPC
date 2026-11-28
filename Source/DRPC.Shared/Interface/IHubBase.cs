@@ -16,6 +16,16 @@ public interface IHubBase
     /// <summary>Handles an inbound RPC error message.</summary>
     void OnReceiveRPCErrorMessage(ProcedureCallErrorMessage message);
 
+    /// <summary>Handles a request in the cancellable layout (default: ignored — only negotiating hubs see it).</summary>
+    void OnReceiveRPCRequestMessage(ProcedureCallRequestMessageV2 message)
+    {
+    }
+
+    /// <summary>Handles a cancel for an in-flight call (default: ignored).</summary>
+    void OnReceiveProcedureCallCancelMessage(ProcedureCallCancelMessage message)
+    {
+    }
+
     /// <summary>Handles the peer's contract/feature hello (default: ignored, so an implementation without negotiation keeps working).</summary>
     void OnReceivePeerHelloMessage(RpcPeerHelloMessage message)
     {

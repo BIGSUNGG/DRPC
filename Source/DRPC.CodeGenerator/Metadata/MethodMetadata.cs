@@ -56,8 +56,8 @@ internal sealed class MethodMetadata
         {
             string typeParams = IsGeneric ? $"<{string.Join(", ", Generic!.TypeParameterNames)}>" : string.Empty;
             return IsVoidReturn
-                ? $"global::System.Threading.Tasks.Task {MethodName}_Implementation{typeParams}({ParameterDeclarationList()})"
-                : $"global::System.Threading.Tasks.Task<{ReturnTypeDisplay}> {MethodName}_Implementation{typeParams}({ParameterDeclarationList()})";
+                ? $"global::System.Threading.Tasks.Task {MethodName}_Implementation{typeParams}({ImplementationParameterList()})"
+                : $"global::System.Threading.Tasks.Task<{ReturnTypeDisplay}> {MethodName}_Implementation{typeParams}({ImplementationParameterList()})";
         }
     }
 
@@ -98,8 +98,35 @@ internal sealed class MethodMetadata
         OneWay = ResolveNamedFlag(attribute, nameof(OneWay));
         TimeoutMs = ResolveNamedInt(attribute, nameof(TimeoutMs), -1);
         Validation = ResolveNamedFlag(attribute, nameof(Validation));
+        CallContext = ResolveNamedFlag(attribute, nameof(CallContext));
         Generic = methodSymbol.IsGenericMethod ? GenericMethodMetadata.Build(methodSymbol, references) : null;
     }
+
+    /// <summary>
+    /// Parameter list of the emitted <c>_Implementation</c> declaration. The call-context parameter is appended here
+    /// only — never in <see cref="ParameterDeclarationList"/> — so payload serialization, validation, MethodId and the
+    /// contract hash all stay derived from the wire signature alone.
+    /// </summary>
+    string ImplementationParameterList()
+    {
+        string payload = ParameterDeclarationList();
+        if (!CallContext)
+        {
+            return payload;
+        }
+
+        string context = $"{RpcCallContextType} rpcCallContext";
+        return payload.Length == 0 ? context : payload + ", " + context;
+    }
+
+    /// <summary>The fully qualified call-context parameter type emitted into _Implementation declarations.</summary>
+    public const string RpcCallContextType = "global::DRPC.Shared.Network.RpcCallContext";
+
+    /// <summary>Argument passed for the call-context parameter, or an empty string when the method has none.</summary>
+    public string CallContextArgument => CallContext ? ", CurrentCallContext" : string.Empty;
+
+    /// <summary>True when the generated handler needs a trailing <c>RpcCallContext</c> parameter.</summary>
+    public bool CallContext { get; }
 
     public string ParameterDeclarationList() => string.Join(", ", Parameters.Select(p =>
         $"{p.Type.ToDisplayString(RpcPayload.Qualified)} {p.Name}"));

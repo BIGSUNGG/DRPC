@@ -39,6 +39,10 @@ public interface IServerProcedures : IServerProcedureDeclarations
     [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 6)]
     int Slow(int delayMs);
 
+    /// <summary>Long call that publishes its cancellation token through <c>RpcCallContext</c> (F02).</summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 23, CallContext = true)]
+    int WaitForCancel(int delayMs);
+
     /// <summary>Per-call timeout (TimeoutMs=400): expires quickly for this call only, regardless of the hub default (30s).</summary>
     [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 11, TimeoutMs = 400)]
     int SlowWithPerCallTimeout(int delayMs);
@@ -194,6 +198,10 @@ public partial class E2EServerHub : ServerHub<IServerProcedures, IClientProcedur
     /// pin "the request is being served" / "the abandoned dispatch reached its response" deterministically instead of
     /// sleeping for it.</summary>
     public static readonly System.Collections.Concurrent.ConcurrentQueue<int> SlowStarted = new();
+
+    /// <summary>Delay values whose <see cref="WaitForCancel_Implementation"/> started and whose token actually fired.</summary>
+    public static readonly System.Collections.Concurrent.ConcurrentQueue<int> CancelStarted = new();
+    public static readonly System.Collections.Concurrent.ConcurrentQueue<int> CancelObserved = new();
     public static readonly System.Collections.Concurrent.ConcurrentQueue<int> SlowFinished = new();
 
     private partial Task<int> Add_Implementation(int value1, int value2) => Task.FromResult(value1 + value2);
@@ -228,6 +236,23 @@ public partial class E2EServerHub : ServerHub<IServerProcedures, IClientProcedur
     private partial async Task<int> SlowWithPerCallTimeout_Implementation(int delayMs)
     {
         await Task.Delay(delayMs).ConfigureAwait(false);
+        return delayMs;
+    }
+
+    private partial async Task<int> WaitForCancel_Implementation(int delayMs, DRPC.Shared.Network.RpcCallContext rpcCallContext)
+    {
+        CancelStarted.Enqueue(delayMs);
+        try
+        {
+            await Task.Delay(delayMs, rpcCallContext.CancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Proves the cancel travelled: only the peer's cancel (or the deadline) can fire this token.
+            CancelObserved.Enqueue(delayMs);
+            throw;
+        }
+
         return delayMs;
     }
 

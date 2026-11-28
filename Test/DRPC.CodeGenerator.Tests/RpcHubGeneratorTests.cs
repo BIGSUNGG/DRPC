@@ -151,6 +151,31 @@ public class RpcHubGeneratorTests
         Assert.Contains(";", serverDescriptor);
     }
 
+    [Fact]
+    public void CallContext_opt_in_adds_the_context_parameter_and_publishes_the_flag()
+    {
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1, CallContext = true)] int Watch(int delayMs);",
+            hubBody: "private partial Task<int> Watch_Implementation(int delayMs, global::DRPC.Shared.Network.RpcCallContext rpcCallContext) => Task.FromResult(delayMs);"));
+
+        Assert.Contains("private partial global::System.Threading.Tasks.Task<global::System.Int32> Watch_Implementation(global::System.Int32 delayMs, global::DRPC.Shared.Network.RpcCallContext rpcCallContext);", result.GeneratedSource);
+        Assert.Contains("await Watch_Implementation(delayMs, CurrentCallContext).ConfigureAwait(false);", result.GeneratedSource);
+        Assert.Contains("PublishMethodTable(__actions, __modes, __names, true);", result.GeneratedSource);
+    }
+
+    [Fact]
+    public void CallContext_is_absent_unless_the_contract_opts_in()
+    {
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);",
+            hubBody: "private partial Task<int> Add_Implementation(int value) => Task.FromResult(value);"));
+
+        // The hot path must stay allocation- and ambient-free for the hubs that never asked for a context.
+        Assert.DoesNotContain("RpcCallContext", result.GeneratedSource);
+        Assert.DoesNotContain("CurrentCallContext", result.GeneratedSource);
+        Assert.Contains("PublishMethodTable(__actions, __modes, __names, false);", result.GeneratedSource);
+    }
+
     static string ContractDescriptorOf(GeneratorHarness.GeneratorResult result)
     {
         const string Call = "PublishContract(\"";

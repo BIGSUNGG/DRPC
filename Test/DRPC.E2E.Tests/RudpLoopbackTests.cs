@@ -989,6 +989,30 @@ public class RudpLoopbackTests
     static int[] ExpectedAdds(int peerIndex, int calls)
         => Enumerable.Range(0, calls).Select(i => peerIndex * 1000 + i + i).ToArray();
 
+    [Fact]
+    public async Task Cancelling_a_call_over_the_wire_cancels_the_server_handler_and_answers_once()
+    {
+        (E2EServerHub server, E2EClientHub client, RpcListenHandle handle) = await PairAsync();
+        using (server)
+        using (client)
+        using (handle)
+        {
+            await WaitUntilAsync(() => client.PeerFeatures.HasFlag(RpcPeerFeatures.Cancellation));
+
+            using var cts = new CancellationTokenSource();
+            Task<int> call = client.WaitForCancelAsync(30_000, cts.Token);
+            await WaitUntilAsync(() => E2EServerHub.CancelStarted.Contains(30_000));
+            cts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+
+            // The handler observed its token firing — the cancel reached the far end, it is not just a local wait abort.
+            await WaitUntilAsync(() => E2EServerHub.CancelObserved.Contains(30_000));
+            await WaitUntilAsync(() => client.PendingCallCount == 0 && server.InFlightRequestCount == 0);
+            Assert.False(E2EServerHub.CancelStarted.Count(x => x == 30_000) > 1);
+        }
+    }
+
     static async Task<(E2EServerHub Server, E2EClientHub Client, RpcListenHandle Handle)> PairAsync()
     {
         int port = NextPort();

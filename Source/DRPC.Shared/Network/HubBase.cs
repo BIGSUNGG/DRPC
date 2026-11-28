@@ -268,6 +268,12 @@ public abstract class HubBase : IHubBase, IDisposable
     /// </summary>
     public bool IsDisconnected => Volatile.Read(ref _disconnectRaised) != 0;
 
+    /// <summary>Outgoing calls currently waiting for a response (the same counter the pending-call cap checks).</summary>
+    public int PendingCallCount => Volatile.Read(ref _pendingCount);
+
+    /// <summary>Inbound requests currently executing, including their response send.</summary>
+    public int InFlightRequestCount => Volatile.Read(ref _inFlightIncoming);
+
     /// <summary>Initializes the hub by opening its session through the factory.</summary>
     protected HubBase(Func<HubBase, ISession> sessionFactory)
     {
@@ -507,6 +513,154 @@ public abstract class HubBase : IHubBase, IDisposable
         }
     }
 
+    // ---- cancellation, deadline budget & ambient call context (F02) ----
+
+    static readonly AsyncLocal<RpcCallContext> _callContext = new();
+
+    /// <summary>In-flight cancellable calls by wire call id (V2 requests only).</summary>
+    readonly ConcurrentDictionary<long, CallState> _inFlightCalls = new();
+
+    /// <summary>Per-call cancellation state; <see cref="Expired"/> marks a call whose budget was gone on arrival.</summary>
+    sealed class CallState
+    {
+        public CallState(long callId)
+        {
+            CallId = callId;
+            Source = new CancellationTokenSource();
+        }
+
+        public long CallId { get; }
+
+        public CancellationTokenSource Source { get; }
+
+        /// <summary>True only for <see cref="ExpiredCall"/>: the handler must not run at all.</summary>
+        public bool Expired { get; init; }
+
+        /// <summary>1 once the peer asked to cancel — distinguishes <c>Cancelled</c> from a deadline <c>Timeout</c>.</summary>
+        public int RemoteCancelled;
+
+        public static CallState ExpiredCall() => new(0) { Expired = true };
+    }
+
+    /// <summary>
+    /// Everything the dispatch core needs, independent of which request message carried it — one core means the
+    /// cancellable layout cannot drift from the original one, and the struct costs nothing on the heap.
+    /// </summary>
+    public readonly struct RequestEnvelope
+    {
+        /// <summary>Describes one inbound request.</summary>
+        public RequestEnvelope(long callId, int methodId, byte[] parameterData, long deadlineUnixMs, bool cancellable)
+        {
+            CallId = callId;
+            MethodId = methodId;
+            ParameterData = parameterData;
+            DeadlineUnixMs = deadlineUnixMs;
+            Cancellable = cancellable;
+        }
+
+        /// <summary>Wire call id; 0 means one-way.</summary>
+        public long CallId { get; }
+
+        /// <summary>The <c>[RemoteProcedure]</c> MethodId.</summary>
+        public int MethodId { get; }
+
+        /// <summary>Serialized parameters.</summary>
+        public byte[] ParameterData { get; }
+
+        /// <summary>Deadline as Unix milliseconds; 0 = none.</summary>
+        public long DeadlineUnixMs { get; }
+
+        /// <summary>Whether this request takes part in cancellation/deadline tracking.</summary>
+        public bool Cancellable { get; }
+
+        /// <summary>Responses carry a 32-bit call id; our ids come from a 32-bit counter, so this is exact.</summary>
+        public uint ResponseCallId => (uint)CallId;
+    }
+
+    /// <summary>The ambient context of the inbound call running on this logical flow.</summary>
+    protected RpcCallContext CurrentCallContext => _callContext.Value;
+
+    /// <summary>Remaining budget in ms; 0 when the deadline already passed, -1 when the call has none.</summary>
+    static long RemainingBudgetMs(long deadlineUnixMs)
+    {
+        if (deadlineUnixMs <= 0)
+        {
+            return -1;
+        }
+
+        long remaining = deadlineUnixMs - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        return remaining > 0 ? remaining : 0;
+    }
+
+    /// <summary>Registers the call for cancellation/deadline tracking, or reports that it must not run at all.</summary>
+    CallState? BeginInboundCall(RequestEnvelope envelope)
+    {
+        if (!envelope.Cancellable)
+        {
+            return null;
+        }
+
+        long remaining = RemainingBudgetMs(envelope.DeadlineUnixMs);
+        if (remaining == 0)
+        {
+            return CallState.ExpiredCall();
+        }
+
+        var state = new CallState(envelope.CallId);
+        if (remaining > 0)
+        {
+            state.Source.CancelAfter(TimeSpan.FromMilliseconds(remaining));
+        }
+
+        _inFlightCalls[envelope.CallId] = state;
+        return state;
+    }
+
+    void EndInboundCall(long callId, CallState? state)
+    {
+        if (state is null || state.Expired)
+        {
+            return;
+        }
+
+        _inFlightCalls.TryRemove(callId, out _);
+        state.Source.Dispose();
+    }
+
+    /// <summary>
+    /// Wire deadline for the <see cref="RpcPeerFeatures.DeadlineBudget"/> feature. Only an explicit per-call timeout
+    /// travels — the hub default <see cref="RpcTimeout"/> stays a local limit, so the default send keeps its old shape.
+    /// </summary>
+    long ComputeWireDeadline(TimeSpan? explicitTimeout)
+    {
+        if ((PeerFeatures & RpcPeerFeatures.DeadlineBudget) == 0 ||
+            explicitTimeout is not { } budget ||
+            budget == Timeout.InfiniteTimeSpan ||
+            budget <= TimeSpan.Zero)
+        {
+            return 0;
+        }
+
+        return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)budget.TotalMilliseconds;
+    }
+
+    /// <summary>Best effort: the local wait is already over, so nothing waits on this send. Coalesced by the caller.</summary>
+    void SendCallCancel(uint callId)
+    {
+        try
+        {
+            Task send = _session.SendAsync(new ProcedureCallCancelMessage(callId), RpcDeliveryMode.ReliableOrdered.ToSendOptions());
+            if (!send.IsCompletedSuccessfully)
+            {
+                _ = ObserveSendAsync(send);
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning($"RPC cancel message could not be sent: {ex.Message}");
+        }
+    }
+
     /// <summary>Sends a one-way request. CallId is fixed at 0 (no wait-table entry).</summary>
     protected async Task SendRPC(int methodId, byte[] parameterData, RpcDeliveryMode mode)
     {
@@ -581,6 +735,13 @@ public abstract class HubBase : IHubBase, IDisposable
                     {
                         ReleasePendingCounters(cancelled);
                         cancelled.Tcs.TrySetCanceled(cancellationToken);
+
+                        // Coalesced by the removal above: at most one cancel message per call, and only when both ends
+                        // negotiated the feature (an old peer never sees a message it does not know).
+                        if ((PeerFeatures & RpcPeerFeatures.Cancellation) != 0)
+                        {
+                            SendCallCancel(callId);
+                        }
                     }
                 });
             }
@@ -590,8 +751,19 @@ public abstract class HubBase : IHubBase, IDisposable
                 EnsureTimeoutTimer();
             }
 
-            var request = new ProcedureCallRequestMessage(callId, methodId, parameterData);
-            await _session.SendAsync(request, mode.ToSendOptions()).ConfigureAwait(false);
+            if (PeerFeatures != RpcPeerFeatures.None)
+            {
+                // Negotiated: the V2 layout carries the id the peer can cancel and the deadline it must respect.
+                await _session.SendAsync(
+                    new ProcedureCallRequestMessageV2(callId, methodId, parameterData, ComputeWireDeadline(timeout)),
+                    mode.ToSendOptions()).ConfigureAwait(false);
+            }
+            else
+            {
+                var request = new ProcedureCallRequestMessage(callId, methodId, parameterData);
+                await _session.SendAsync(request, mode.ToSendOptions()).ConfigureAwait(false);
+            }
+
             return await waitResponse.Task.ConfigureAwait(false);
         }
         finally
@@ -762,6 +934,40 @@ public abstract class HubBase : IHubBase, IDisposable
     }
 
     /// <summary>
+    /// Receives a request in the negotiated layout (cancellable, carrying a deadline).
+    /// Overloads <see cref="IHubBase.OnReceiveRPCRequestMessage(ProcedureCallRequestMessageV2)"/> on purpose: the
+    /// interface member has a default (empty) body so third-party hubs keep compiling, and a differently named
+    /// member would leave that default in place — the message would then be dropped without any error.
+    /// </summary>
+    public void OnReceiveRPCRequestMessage(ProcedureCallRequestMessageV2 message)
+    {
+        _ = ProcessRequestAsync(new RequestEnvelope(message.CallId, message.MethodId, message.ParameterData,
+            message.DeadlineUnixMs, cancellable: true));
+    }
+
+    /// <summary>
+    /// Cancels an in-flight call. Unknown ids are ignored: the call may have finished a moment ago, and a peer that
+    /// never negotiated the feature keeps sending requests without this message.
+    /// </summary>
+    public void OnReceiveProcedureCallCancelMessage(ProcedureCallCancelMessage message)
+    {
+        if (!_inFlightCalls.TryGetValue(message.CallId, out CallState? state))
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref state.RemoteCancelled, 1);
+        try
+        {
+            state.Source.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The call completed between the lookup and the cancel — normal race, nothing left to stop.
+        }
+    }
+
+    /// <summary>
     /// Fire-and-forget dispatch and the request firewall in one method. Any exception escaping the body below becomes an
     /// unobserved task exception (gate disposal racing server shutdown or session teardown, Overloaded error sends onto
     /// a dead session, etc.); this catch turns it into a Trace entry, including residual exceptions on the normal
@@ -775,11 +981,16 @@ public abstract class HubBase : IHubBase, IDisposable
     /// suspension point. A request that never suspends allocates neither, so the fast path is unchanged at 104 B.
     /// </para>
     /// </summary>
-    protected async Task ProcessRequestAsync(ProcedureCallRequestMessage message)
+    protected Task ProcessRequestAsync(ProcedureCallRequestMessage message)
+        => ProcessRequestAsync(new RequestEnvelope(message.CallId, message.MethodId, message.ParameterData, 0, cancellable: false));
+
+    /// <summary>Dispatch core shared by both request layouts (see <see cref="RequestEnvelope"/>).</summary>
+    protected async Task ProcessRequestAsync(RequestEnvelope envelope)
     {
+        CallState? callState = null;
         try
         {
-            bool oneWay = IsOneWay(message);
+            bool oneWay = envelope.CallId == 0;
             // Readiness is sampled BEFORE the holder snapshot: SetMethodTable publishes the table first and the flag second, so
             // "ready" observed here guarantees the snapshot below is the published table, never the pre-registration empty one.
             bool tableReady = IsInboundTableReady(Volatile.Read(ref _methodTable));
@@ -800,8 +1011,8 @@ public abstract class HubBase : IHubBase, IDisposable
                     // Draining refuses new work: a one-way request has no response channel, so it is dropped.
                     if (!oneWay)
                     {
-                        await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
-                            "The hub is draining — no new requests are accepted.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                        await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.Overloaded,
+                            "The hub is draining — no new requests are accepted.", ResolveMode(table, envelope.MethodId)).ConfigureAwait(false);
                     }
                 }
                 finally
@@ -819,8 +1030,8 @@ public abstract class HubBase : IHubBase, IDisposable
                     // Same rejection shape as the drain gate: a one-way request has no response channel, so it is dropped.
                     if (!oneWay)
                     {
-                        await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
-                            "The hub is still registering its RPC handlers — retry the call.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                        await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.Overloaded,
+                            "The hub is still registering its RPC handlers — retry the call.", ResolveMode(table, envelope.MethodId)).ConfigureAwait(false);
                     }
                 }
                 finally
@@ -859,8 +1070,8 @@ public abstract class HubBase : IHubBase, IDisposable
                     {
                         if (!oneWay)
                         {
-                            await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
-                                "Hub is at MaxConcurrentIncoming capacity.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                            await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.Overloaded,
+                                "Hub is at MaxConcurrentIncoming capacity.", ResolveMode(table, envelope.MethodId)).ConfigureAwait(false);
                         }
                     }
                     finally
@@ -875,13 +1086,13 @@ public abstract class HubBase : IHubBase, IDisposable
             try
             {
                 // Authorization — decided before the method lookup so even the existence of a rejected method is not revealed.
-                if (!await AuthorizeRequestAsync(message.MethodId).ConfigureAwait(false))
+                if (!await AuthorizeRequestAsync(envelope.MethodId).ConfigureAwait(false))
                 {
                     if (!oneWay)
                     {
-                        await SendErrorAsync(message.CallId, RpcErrorCode.PermissionDenied,
-                            $"The call to method {message.MethodId} is not authorized for this peer.",
-                            ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                        await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.PermissionDenied,
+                            $"The call to method {envelope.MethodId} is not authorized for this peer.",
+                            ResolveMode(table, envelope.MethodId)).ConfigureAwait(false);
                     }
 
                     return;
@@ -889,23 +1100,72 @@ public abstract class HubBase : IHubBase, IDisposable
 
                 // One holder snapshot per request: the action and the response mode always come from the same publication.
                 // (the snapshot was taken at the top, before the gate wait)
-                if (!table.Actions.TryGetValue(message.MethodId, out Func<byte[], Task<byte[]>>? action) || action is null)
+                if (!table.Actions.TryGetValue(envelope.MethodId, out Func<byte[], Task<byte[]>>? action) || action is null)
                 {
                     if (!oneWay)
                     {
-                        await SendErrorAsync(message.CallId, RpcErrorCode.UnknownMethod,
-                            $"The method {message.MethodId} does not exist.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                        await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.UnknownMethod,
+                            $"The method {envelope.MethodId} does not exist.", ResolveMode(table, envelope.MethodId)).ConfigureAwait(false);
                     }
 
                     return;
                 }
 
-                RpcDeliveryMode mode = ResolveMode(table, message.MethodId);
-                byte[] result = await action(message.ParameterData).ConfigureAwait(false);
+                RpcDeliveryMode mode = ResolveMode(table, envelope.MethodId);
+                callState = BeginInboundCall(envelope);
+
+                if (callState is { Expired: true })
+                {
+                    // The budget was already gone on arrival: the handler never runs, the call is answered once.
+                    if (!oneWay)
+                    {
+                        await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.Timeout,
+                            "The call's deadline had already passed when it arrived.", mode).ConfigureAwait(false);
+                    }
+
+                    return;
+                }
+
+                byte[] result;
+                try
+                {
+                    if (table.UsesCallContext)
+                    {
+                        // Only hubs that declare an RpcCallContext parameter pay for the ambient write.
+                        _callContext.Value = new RpcCallContext(
+                            envelope.CallId,
+                            callState?.Source.Token ?? CancellationToken.None,
+                            RpcCallContext.DeadlineFromUnixMs(envelope.DeadlineUnixMs));
+                    }
+
+                    result = await action(envelope.ParameterData).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (table.UsesCallContext)
+                    {
+                        _callContext.Value = default;
+                    }
+
+                    EndInboundCall(envelope.CallId, callState);
+                }
 
                 if (!oneWay)
                 {
-                    await _session.SendAsync(new ProcedureCallResponseMessage(message.CallId, result), mode.ToSendOptions())
+                    await _session.SendAsync(new ProcedureCallResponseMessage(envelope.ResponseCallId, result), mode.ToSendOptions())
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (callState is { } cancelled && cancelled.Source.IsCancellationRequested)
+            {
+                // Exactly one answer either way — it usually arrives after the caller already gave up waiting.
+                if (!oneWay)
+                {
+                    int code = Volatile.Read(ref cancelled.RemoteCancelled) != 0 ? RpcErrorCode.Cancelled : RpcErrorCode.Timeout;
+                    string text = code == RpcErrorCode.Cancelled
+                        ? "The call was cancelled by the caller."
+                        : "The call exceeded its deadline.";
+                    await SendErrorAsync(envelope.ResponseCallId, code, text, ResolveMode(table, envelope.MethodId))
                         .ConfigureAwait(false);
                 }
             }
@@ -914,13 +1174,13 @@ public abstract class HubBase : IHubBase, IDisposable
                 // Validation rejection is an expected outcome (not an implementation bug) — error response only. One-way has no response channel, so it is skipped.
                 if (!oneWay)
                 {
-                    await SendErrorAsync(message.CallId, RpcErrorCode.ValidationFailed, ex.Message, ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                    await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.ValidationFailed, ex.Message, ResolveMode(table, envelope.MethodId)).ConfigureAwait(false);
                 }
             }
             catch (Exception ex)
             {
                 // Server-side observation — always logged regardless of whether/how it is sent remotely (no console dependency — Trace only).
-                System.Diagnostics.Trace.TraceError($"RPC method {message.MethodId} (call {message.CallId}) unhandled: {ex}");
+                System.Diagnostics.Trace.TraceError($"RPC method {envelope.MethodId} (call {envelope.ResponseCallId}) unhandled: {ex}");
 
                 if (oneWay)
                 {
@@ -932,7 +1192,7 @@ public abstract class HubBase : IHubBase, IDisposable
                     string detail = SendErrorDetails
                         ? ex.Message
                         : "An unhandled error occurred on the remote hub.";
-                    await SendErrorAsync(message.CallId, RpcErrorCode.Unhandled, detail, ResolveMode(table, message.MethodId))
+                    await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.Unhandled, detail, ResolveMode(table, envelope.MethodId))
                         .ConfigureAwait(false);
                 }
                 catch
@@ -960,7 +1220,7 @@ public abstract class HubBase : IHubBase, IDisposable
         catch (Exception ex)
         {
             System.Diagnostics.Trace.TraceError(
-                $"RPC request {message.MethodId} (call {message.CallId}) dispatch failed: {ex}");
+                $"RPC request {envelope.MethodId} (call {envelope.ResponseCallId}) dispatch failed: {ex}");
         }
     }
 

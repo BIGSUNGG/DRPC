@@ -21,6 +21,8 @@ public sealed class DRPCMessageHandler : MessageHandler
 
         Register<ProcedureCallRequestMessage>(message => _hub.OnReceiveRPCRequestMessage(message));
         Register<ProcedureCallResponseMessage>(message => _hub.OnReceiveRPCResponseMessage(message));
+        Register<ProcedureCallRequestMessageV2>(message => _hub.OnReceiveRPCRequestMessage(message));
+        Register<ProcedureCallCancelMessage>(message => _hub.OnReceiveProcedureCallCancelMessage(message));
         Register<ProcedureCallErrorMessage>(message => _hub.OnReceiveRPCErrorMessage(message));
         Register<RpcPeerHelloMessage>(message => _hub.OnReceivePeerHelloMessage(message));
         Register<RpcPeerHelloAckMessage>(message => _hub.OnReceivePeerHelloAckMessage(message));

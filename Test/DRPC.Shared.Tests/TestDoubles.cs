@@ -122,4 +122,13 @@ internal sealed class TestHub : HubBase
 
     /// <summary>Observes the fire-and-forget dispatch task — for verifying firewall absorption.</summary>
     public Task DispatchForTest(ProcedureCallRequestMessage message) => ProcessRequestAsync(message);
+
+    public Task DispatchForTest(HubBase.RequestEnvelope envelope) => ProcessRequestAsync(envelope);
+
+    /// <summary>Publishes a table that opts into the ambient call context, mirroring a generated hub with CallContext=true.</summary>
+    public void PublishWithCallContextForTest(Dictionary<int, Func<byte[], Task<byte[]>>> actions,
+        Dictionary<int, RpcDeliveryMode> modes)
+        => PublishMethodTable(actions, modes, null, usesCallContext: true);
+
+    public RpcCallContext CurrentCallContextForTest => CurrentCallContext;
 }

@@ -112,7 +112,7 @@ internal static partial class RpcHubEmitter
                         closed.Parameters[j].Name, declare: false, method.References, depth: j + 2);
                 }
 
-                args = string.Join(", ", closed.Parameters.Select(static p => p.Name));
+                args = string.Join(", ", closed.Parameters.Select(static p => p.Name)) + method.CallContextArgument;
             }
 
             EmitValidationGate(sb, method, args, indent + "            ", $"<{ClosedTypeArgumentList(generic.Instantiations[i])}>");

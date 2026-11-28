@@ -24,4 +24,8 @@ public static class RpcErrorCode
 
     /// <summary><c>_Validate</c> returned false, rejecting the <c>_Implementation</c> call.</summary>
     public const int ValidationFailed = 7;
+
+    /// <summary>The caller cancelled the call and the handler stopped on the cancellation token (negotiated feature).
+    /// The call is answered exactly once; the answer usually arrives after the caller already gave up.</summary>
+    public const int Cancelled = 8;
 }

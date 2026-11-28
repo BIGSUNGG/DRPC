@@ -55,6 +55,15 @@ public sealed class RemoteProcedure : System.Attribute
     /// </summary>
     public int TimeoutMs { get; set; } = -1;
 
+    /// <summary>
+    /// When true, the generated <c>_Implementation</c> declaration takes one trailing
+    /// <c>global::DRPC.Shared.Network.RpcCallContext rpcCallContext</c> parameter (call id, cancellation token,
+    /// deadline), read from <c>HubBase.CurrentCallContext</c> while the handler runs. The context is a local
+    /// dispatch detail and never travels on the wire, so it is excluded from the contract hash and MethodId
+    /// assignment — the interface method signature itself stays unchanged.
+    /// </summary>
+    public bool CallContext { get; set; }
+
     /// <summary>Initializes the attribute with an optional delivery mode and wire method id.</summary>
     public RemoteProcedure(
         RpcDeliveryMode mode = RpcDeliveryMode.ReliableOrdered,

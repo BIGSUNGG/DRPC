@@ -212,7 +212,9 @@ internal static partial class RpcHubEmitter
     static void EmitRegisterRpcHandlers(StringBuilder sb, TypeMetadata model, string indent)
     {
         MethodMetadata[] incoming = model.Incoming;
-        string usesCallContext = "false";
+
+        // Only a hub whose contract opts into the call context pays the ambient-context write per request.
+        string usesCallContext = incoming.Any(static m => m.CallContext) ? "true" : "false";
 
         sb.AppendLine($"{indent}/// <summary>Registers the generated inbound RPC handlers. The generated constructor calls this; a");
         sb.AppendLine($"{indent}/// hand-written constructor must call it too, otherwise the hub never registers and every inbound call");
@@ -386,6 +388,8 @@ internal static partial class RpcHubEmitter
             sb.AppendLine($"{indent}    {ReadParams(method)}(__parameterData, {outs});");
             args = string.Join(", ", method.Parameters.Select(static p => p.Name));
         }
+
+        args += method.CallContextArgument;
 
         EmitValidationGate(sb, method, args, indent + "    ");
 
