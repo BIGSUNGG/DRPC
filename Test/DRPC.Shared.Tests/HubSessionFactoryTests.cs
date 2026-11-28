@@ -86,6 +86,15 @@ public class HubSessionFactoryTests
     }
 
     [Fact]
+    public void Transport_options_plaintext_default_flag_is_forwarded()
+    {
+        // RPC-ARCH-001: the transport is fail-closed by default (2.8.0), DRPC is not. The flag has to reach the transport
+        // in both directions — an opt-out that never arrives would leave the listener serving on the public default key.
+        Assert.True(HubSessionFactory.CreateTransportOptions(null).AllowInsecurePlaintextDefaults);
+        Assert.False(HubSessionFactory.CreateTransportOptions(null, allowInsecurePlaintextDefaults: false).AllowInsecurePlaintextDefaults);
+    }
+
+    [Fact]
     public void Converter_roundtrips_rpc_messages_without_intermediate_copy()
     {
         // Send hot-path contract — byte-exact roundtrips must hold even after removing the intermediate array (single copy).

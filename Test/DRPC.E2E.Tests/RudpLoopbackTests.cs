@@ -315,6 +315,23 @@ public class RudpLoopbackTests
     }
 
     [Fact]
+    public async Task Plaintext_fail_closed_listener_refuses_the_public_default_key()
+    {
+        // AllowInsecurePlaintextDefaults = false surfaces the 2.8.0 fail-closed default as an opt-out: with no key and no
+        // TLS the listener must refuse to start instead of serving on the published default key.
+        int port = NextPort();
+        var options = new RpcEndpointOptions { AllowInsecurePlaintextDefaults = false };
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => RpcHost.ListenWithOptionsAsync(port, options,
+            channel => new E2EServerHub(hub => HubSessionFactory.CreateRudpSession(channel, hub)),
+            _ => Task.CompletedTask));
+
+        // The message has to point at the actual fault: the public default key, not a generic start failure.
+        Assert.Contains("Refusing to start a plaintext RUDP listener with the public default connection key", failure.Message);
+        Assert.Contains("AllowInsecurePlaintextDefaults = true", failure.Message);
+    }
+
+    [Fact]
     public async Task Crc32c_both_endpoints_roundtrip_and_mismatch_cannot_connect()
     {
         int port = NextPort();
