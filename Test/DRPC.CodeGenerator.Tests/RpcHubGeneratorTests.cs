@@ -745,7 +745,7 @@ public class RpcHubGeneratorTests
             "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 7)] int Opt(int? maybe);"));
 
         Assert.Contains("__buf.WriteBoolean(maybe.HasValue);", result.GeneratedSource);
-        Assert.Contains("if (maybe.HasValue)", result.GeneratedSource);
+        Assert.Contains("if (maybe is { } __value1)", result.GeneratedSource);
         Assert.Contains("if (__rd.ReadBoolean())", result.GeneratedSource);
     }
 

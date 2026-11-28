@@ -153,7 +153,8 @@ sealed class BenchSession : ISession
         System.Threading.CancellationToken cancellationToken = default)
         => SendAsync(message, options);
 
-    public void Disconnect() { }
+    public void Disconnect()
+        => Disconnected?.Invoke(this, new DisconnectedEventArgs(DisconnectReason.Local));
 
     public bool IsConnected() => true;
 

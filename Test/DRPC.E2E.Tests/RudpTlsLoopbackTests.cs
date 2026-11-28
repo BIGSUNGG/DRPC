@@ -35,9 +35,9 @@ public class RudpTlsLoopbackTests
         using X509Certificate2 ephemeral = request.CreateSelfSigned(
             DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddMinutes(30));
         // Re-import as PFX so the private key works regardless of the platform key store.
-        return new X509Certificate2(
+        return X509CertificateLoader.LoadPkcs12(
             ephemeral.Export(X509ContentType.Pfx),
-            (string?)null,
+            password: null,
             X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.PersistKeySet | X509KeyStorageFlags.Exportable);
     }
 

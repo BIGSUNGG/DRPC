@@ -133,11 +133,11 @@ internal static class RpcPayload
 
         if (type is INamedTypeSymbol nullable && nullable.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
         {
-            string inner = nullable.TypeArguments[0].ToDisplayString(Qualified);
             sb.AppendLine($"{indent}{Buf}.WriteBoolean({valueExpression}.HasValue);");
-            sb.AppendLine($"{indent}if ({valueExpression}.HasValue)");
+            // Pattern, not `.Value`: a list/array element is re-evaluated through a call/indexer, so the compiler
+            // cannot carry the HasValue check into the following `.Value` and emits CS8629 (RPC-warn).
+            sb.AppendLine($"{indent}if ({valueExpression} is {{ }} __value{depth})");
             sb.AppendLine($"{indent}{{");
-            sb.AppendLine($"{indent}    {inner} __value{depth} = {valueExpression}.Value;");
             EmitWrite(sb, indent + "    ", nullable.TypeArguments[0], $"__value{depth}", references, depth + 1);
             sb.AppendLine($"{indent}}}");
             return;

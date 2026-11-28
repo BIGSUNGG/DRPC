@@ -53,8 +53,8 @@ static X509Certificate2 CreateSelfSignedCertificate()
     using X509Certificate2 ephemeral = request.CreateSelfSigned(
         DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(30));
     // Re-import as PFX so the private key works regardless of the platform key store (same pattern as the tests and Communication).
-    return new X509Certificate2(
+    return X509CertificateLoader.LoadPkcs12(
         ephemeral.Export(X509ContentType.Pfx),
-        (string?)null,
+        password: null,
         X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.PersistKeySet | X509KeyStorageFlags.Exportable);
 }

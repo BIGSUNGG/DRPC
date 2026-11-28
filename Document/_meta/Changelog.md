@@ -3,10 +3,23 @@ project: DS_RPC
 type: meta
 status: stable
 tags: [meta, changelog]
-updated: 2026-11-11
+updated: 2026-11-28
 ---
 
 # Changelog
+
+## 2026-11-28 — Round 1 보완: ARCH-001 핀 상향·평문 기본 경로 옵션 + Release 경고 6→0
+
+라운드 1에서 선행 게시 미충족으로 블록됐던 **RPC-ARCH-001** 을 닫고, Release 빌드에 남아 있던 경고 6건을 0으로 만들었다. 브랜치 `audit/round1`, 핀 상향/옵션과 xUnit2017 은 `7964979`(같은 E2E 테스트 파일), 나머지 경고 수정은 이 커밋.
+
+| 항목 | 등급 | 커밋 | 근거 |
+| --- | --- | --- | --- |
+| RPC-ARCH-001 | S2 | `7964979` | E2E `RudpLoopbackTests.Default_plaintext_listener_starts_and_serves_without_a_key_or_tls` + `dotnet list package --include-transitive` |
+| Release 경고 6→0 | — | `7964979`·이 커밋 | `dotnet build DRPC.slnx -c Release` 경고 0 / 오류 0 |
+
+- **RPC-ARCH-001 (S2)** — `Directory.Build.props` 핀을 MessageProtocol **3.2.2**·Communication **2.8.0** 으로 올렸다. 핀 상향 직후 키/TLS 없는 `ListenAsync` 가 Communication 2.8.0 의 fail-closed 가드에서 `InvalidOperationException`(`Refusing to start a plaintext RUDP listener with the public default connection key ...`)으로 죽는 것을 E2E 로 먼저 재현했다. 2.8.0 어셈블리(ilspycmd)에서 실제 옵션 `RudpTransportOptions.AllowInsecurePlaintextDefaults`(기본 `false`)를 확인하고, `RpcEndpointOptions.AllowInsecurePlaintextDefaults` 로 동일 이름을 노출하되 **기본 `true`** 로 기존 동작(키 없는 로컬/사설망 연결)을 유지했다. `false` 는 전송의 fail-closed 기본을 따른다([[../03-Reference/Configuration|Configuration]]). 2.8.0 의 `MaxConnections` 기본 1000 변경은 `0 = 무제한` 계약을 지키도록 `null` 을 명시해 기존 테스트 2건 회귀를 복구했다.
+- **Release 경고 6→0** — (1) Benchmarks `CS0067`: `BenchSession.Disconnect()` 가 `Disconnected` 를 실제로 발생시키도록 수정. (2) Sandbox.Server·E2E `SYSLIB0057`: `new X509Certificate2(pfx, ...)` → `X509CertificateLoader.LoadPkcs12(...)`. (3) 생성 허브 `CS8629` ×2: `RpcPayload.EmitWrite` 의 nullable 분기가 `if (x.HasValue) { T v = x.Value; }` 로 리스트 인덱서를 두 번 평가하던 것을 `if (x is { } __value)` 로 바꿔 흐름 분석이 값을 증명하게 했다(생성 결과는 동일 의미, 생성기 테스트 기대 문자열 갱신). (4) `xUnit2017`: `Assert.True(list.Contains(x))` → `Assert.Contains(x, list)`. 전역 `NoWarn`·`#pragma` 억제는 추가하지 않았다.
+- **게이트** — `dotnet build DRPC.slnx -c Release` **경고 0 / 오류 0**, `dotnet test DRPC.slnx -c Release --no-build` **238 통과 / 0 실패**(생성기 100·Shared 83·E2E 55). 회귀 테스트는 수정 전 실패를 실측했다.
 
 ## 2026-11-28 — Round 1 감사 개선: 수신 준비 창·단조 시계·원자적 Dispose·널 문자열·제네릭 상한 — 6건 종결 / 1건 블록
 
