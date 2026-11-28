@@ -100,6 +100,9 @@ internal sealed class TestHub : HubBase
     public void PublishForTest(Dictionary<int, Func<byte[], Task<byte[]>>> actions, Dictionary<int, RpcDeliveryMode> modes)
         => SetMethodTable(actions, modes);
 
+    /// <summary>Publishes a contract descriptor the way a generated RegisterRpcHandlers does (PublishContract path, which also sends the hello).</summary>
+    public void PublishContractForTest(string contractDescriptor) => PublishContract(contractDescriptor);
+
     /// <summary>Authorization hook injection — when unset, the default (allow all) applies.</summary>
     public Func<int, Task<bool>>? AuthorizeHandler { get; set; }
 

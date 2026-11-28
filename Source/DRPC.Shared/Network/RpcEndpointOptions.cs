@@ -97,6 +97,20 @@ public sealed class RpcEndpointOptions
     public RudpRemoteCertificateValidation? TlsCertificateValidation { get; set; }
 
     /// <summary>
+    /// Optional features negotiated with the peer through the RPC hello — the intersection of both ends' support.
+    /// <see cref="RpcPeerFeatures.None"/> until a hello arrives, and permanently <c>None</c> when the peer is an older
+    /// build that sends no hello (its calls keep the pre-negotiation wire path). Read-only: the hub writes it.
+    /// </summary>
+    public RpcPeerFeatures PeerFeatures { get; internal set; }
+
+    /// <summary>
+    /// When true, a peer whose contract version or hash disagrees with this endpoint's is disconnected instead of merely
+    /// counted (<c>rpc.peer.contract_mismatch</c>) and logged. Default <c>false</c> — calls are allowed through, so a mixed
+    /// deployment keeps working while the mismatch stays visible. Applied the moment the peer's hello is processed.
+    /// </summary>
+    public bool RejectContractMismatch { get; set; }
+
+    /// <summary>
     /// Converts to transport-stack options — per-field contracts (negative rejected, 0 = unset) match the
     /// parameterized version of <see cref="HubSessionFactory.CreateTransportOptions"/> except
     /// <see cref="MaxConnections"/>, whose default is the finite <see cref="DefaultMaxConnections"/> and whose

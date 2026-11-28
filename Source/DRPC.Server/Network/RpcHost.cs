@@ -98,7 +98,7 @@ public static class RpcHost
         }
 
         return ListenCoreAsync(port, endpointOptions.ToTransportOptions(),
-            hubFactory, onConnected, cancellationToken);
+            hubFactory, onConnected, cancellationToken, endpointOptions);
     }
 
     static Task<RpcListenHandle> ListenCoreAsync<THub>(
@@ -106,7 +106,8 @@ public static class RpcHost
         RudpTransportOptions transportOptions,
         Func<IMessageChannel, THub> hubFactory,
         Func<THub, Task>? onConnected,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RpcEndpointOptions? endpointOptions = null)
         where THub : Shared.Network.HubBase
     {
         var listener = new RudpListener(System.Net.IPAddress.Any, port);
@@ -128,6 +129,14 @@ public static class RpcHost
             }
 
             THub hub = hubFactory(channel);
+
+            // Attached before the peer is published so the hub's very first hello response already carries the
+            // options' contract policy (RejectContractMismatch).
+            if (endpointOptions is not null)
+            {
+                hub.AttachEndpointOptions(endpointOptions);
+            }
+
             peers.TryAdd(hub, 0);
             hub.Disconnected += () => peers.TryRemove(hub, out _);
 

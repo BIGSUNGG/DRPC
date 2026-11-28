@@ -91,7 +91,7 @@ public static class RpcClient
         }
 
         return ConnectCoreAsync<THub>(host, port, endpointOptions.ToTransportOptions(),
-            hubFactory, cancellationToken);
+            hubFactory, cancellationToken, endpointOptions);
     }
 
     /// <summary>Single path from transport-option assembly through connect and hub assembly (deduplication — structure review finding).</summary>
@@ -100,7 +100,8 @@ public static class RpcClient
         int port,
         RudpTransportOptions transportOptions,
         Func<IMessageChannel, THub> hubFactory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RpcEndpointOptions? endpointOptions = null)
         where THub : Shared.Network.HubBase
     {
         var connector = new RudpConnector();
@@ -114,7 +115,16 @@ public static class RpcClient
         IMessageChannel channel = connector.Channel;
         try
         {
-            return hubFactory(channel);
+            THub hub = hubFactory(channel);
+
+            // The hub never constructs options itself: the surface that accepted them attaches them here, which is
+            // what makes negotiated features readable through RpcEndpointOptions.PeerFeatures.
+            if (endpointOptions is not null)
+            {
+                hub.AttachEndpointOptions(endpointOptions);
+            }
+
+            return hub;
         }
         catch
         {

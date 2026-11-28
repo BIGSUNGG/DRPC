@@ -16,6 +16,16 @@ public interface IHubBase
     /// <summary>Handles an inbound RPC error message.</summary>
     void OnReceiveRPCErrorMessage(ProcedureCallErrorMessage message);
 
+    /// <summary>Handles the peer's contract/feature hello (default: ignored, so an implementation without negotiation keeps working).</summary>
+    void OnReceivePeerHelloMessage(RpcPeerHelloMessage message)
+    {
+    }
+
+    /// <summary>Handles the peer's answer to our hello (default: ignored).</summary>
+    void OnReceivePeerHelloAckMessage(RpcPeerHelloAckMessage message)
+    {
+    }
+
     /// <summary>Fails all pending outgoing RPCs with <paramref name="reason"/>.</summary>
     void CancelPendingCalls(Exception reason);
 

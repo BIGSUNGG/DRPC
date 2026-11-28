@@ -11,6 +11,9 @@
     <PackageReference Include="MessageProtocol" Version="$(MessageProtocolPackageVersion)" />
     <PackageReference Include="Communication.Shared" Version="$(CommunicationPackageVersion)" />
     <PackageReference Include="Communication.Network.RUDP.Shared" Version="$(CommunicationPackageVersion)" />
+
+    <!-- Meter/ActivitySource (System.Diagnostics.Metrics). 리스너가 없으면 계측 지점이 즉시 반환한다. -->
+    <PackageReference Include="System.Diagnostics.DiagnosticSource" Version="$(DiagnosticSourcePackageVersion)" />
   </ItemGroup>
 
   <ItemGroup>

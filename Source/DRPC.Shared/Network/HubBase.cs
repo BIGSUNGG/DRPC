@@ -40,16 +40,31 @@ public abstract class HubBase : IHubBase, IDisposable
     sealed class MethodTable
     {
         public static MethodTable CreateEmpty()
-            => new(new Dictionary<int, Func<byte[], Task<byte[]>>>(), new Dictionary<int, RpcDeliveryMode>());
+            => new(new Dictionary<int, Func<byte[], Task<byte[]>>>(), new Dictionary<int, RpcDeliveryMode>(), null, false);
 
-        public MethodTable(Dictionary<int, Func<byte[], Task<byte[]>>> actions, Dictionary<int, RpcDeliveryMode> modes)
+        public MethodTable(
+            Dictionary<int, Func<byte[], Task<byte[]>>> actions,
+            Dictionary<int, RpcDeliveryMode> modes,
+            Dictionary<int, string>? names,
+            bool usesCallContext)
         {
             Actions = actions;
             Modes = modes;
+            Names = names;
+            UsesCallContext = usesCallContext;
         }
 
         public Dictionary<int, Func<byte[], Task<byte[]>>> Actions { get; }
         public Dictionary<int, RpcDeliveryMode> Modes { get; }
+
+        /// <summary>MethodId → contract method name, for the <c>method</c> metric tag. Null for hand-built hubs.</summary>
+        public Dictionary<int, string>? Names { get; }
+
+        /// <summary>
+        /// True when at least one inbound handler declared an <c>RpcCallContext</c> parameter. Gates the
+        /// ambient-context write on the receive path, so hubs without one pay nothing for it.
+        /// </summary>
+        public bool UsesCallContext { get; }
     }
 
     MethodTable _methodTable = MethodTable.CreateEmpty();
@@ -276,6 +291,18 @@ public abstract class HubBase : IHubBase, IDisposable
     protected void SetMethodTable(
         Dictionary<int, Func<byte[], Task<byte[]>>> methodCallActions,
         Dictionary<int, RpcDeliveryMode> methodDeliveryModes)
+        => PublishMethodTable(methodCallActions, methodDeliveryModes, null, false);
+
+    /// <summary>
+    /// Publishes the generated inbound method table together with its method names (metric tags) and the flag that says
+    /// whether any handler takes an <c>RpcCallContext</c>. Generated hubs call this overload;
+    /// <see cref="SetMethodTable"/> keeps hand-built hubs and test doubles working unchanged.
+    /// </summary>
+    protected void PublishMethodTable(
+        Dictionary<int, Func<byte[], Task<byte[]>>> methodCallActions,
+        Dictionary<int, RpcDeliveryMode> methodDeliveryModes,
+        Dictionary<int, string>? methodNames,
+        bool usesCallContext)
     {
         if (methodCallActions is null)
         {
@@ -288,10 +315,17 @@ public abstract class HubBase : IHubBase, IDisposable
         }
 
         // One reference write publishes both tables together; a reader therefore sees the new pair or the old pair.
-        Volatile.Write(ref _methodTable, new MethodTable(methodCallActions, methodDeliveryModes));
+        Volatile.Write(ref _methodTable, new MethodTable(methodCallActions, methodDeliveryModes, methodNames, usesCallContext));
 
         // Published only AFTER the table: a request that observes readiness is guaranteed to snapshot the new table.
         Volatile.Write(ref _inboundTablePublished, 1);
+    }
+
+    /// <summary>The contract method name for <paramref name="methodId"/>, or <c>#id</c> when the hub published no names.</summary>
+    static string MethodNameOf(MethodTable table, int methodId)
+    {
+        Dictionary<int, string>? names = table.Names;
+        return names is not null && names.TryGetValue(methodId, out string? name) ? name : "#" + methodId.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     /// <summary>
@@ -303,6 +337,175 @@ public abstract class HubBase : IHubBase, IDisposable
     /// </summary>
     bool IsInboundTableReady(MethodTable table)
         => Volatile.Read(ref _inboundTablePublished) != 0 || table.Actions.Count > 0;
+
+    // ---- peer contract & feature negotiation (F04) ----
+
+    /// <summary>Sentinel for "no hello received yet" — <see cref="RpcContract.Version"/> is never negative.</summary>
+    const int NoPeerHello = -1;
+
+    /// <summary>Intersection of this end's and the peer's feature bits. <see cref="RpcPeerFeatures.None"/> until a hello arrives.</summary>
+    /// <remarks>Read-only view of the negotiation result; it never changes the wire path on its own.</remarks>
+    public RpcPeerFeatures PeerFeatures => (RpcPeerFeatures)Volatile.Read(ref _negotiatedFeatures);
+
+    int _negotiatedFeatures;
+    int _helloSent;
+    int _helloAckSent;
+    int _contractEvaluated;
+    int _peerContractVersion = NoPeerHello;
+    string? _peerContractHash;
+    string? _contractHash;
+    RpcEndpointOptions? _endpointOptions;
+
+    /// <summary>
+    /// Attaches the endpoint options this hub belongs to — the connect/listen path calls it right after construction, so
+    /// the negotiation result lands on <see cref="RpcEndpointOptions.PeerFeatures"/> and
+    /// <see cref="RpcEndpointOptions.RejectContractMismatch"/> is readable here. Runtime plumbing: only call it yourself
+    /// when you build a hub without <c>RpcClient</c>/<c>RpcHost</c>.
+    /// </summary>
+    public void AttachEndpointOptions(RpcEndpointOptions endpointOptions)
+    {
+        if (endpointOptions is null)
+        {
+            throw new ArgumentNullException(nameof(endpointOptions));
+        }
+
+        _endpointOptions = endpointOptions;
+        endpointOptions.PeerFeatures = PeerFeatures;
+    }
+
+    /// <summary>
+    /// Declares this hub's contract and sends the peer hello. Generated hubs call it from <c>RegisterRpcHandlers</c> with a
+    /// descriptor covering both contracts (sorted <c>MethodId=signature-hash</c> entries), which is then aggregated into the
+    /// 16-hex hash carried on the wire. A hub that never calls this behaves like a legacy peer: no hello, no features.
+    /// </summary>
+    protected void PublishContract(string contractDescriptor)
+    {
+        _contractHash = RpcContract.ComputeHash(contractDescriptor);
+        EvaluateContract();
+        SendHello();
+    }
+
+    void SendHello()
+    {
+        if (Interlocked.Exchange(ref _helloSent, 1) != 0)
+        {
+            return;
+        }
+
+        SendNegotiationMessage(new RpcPeerHelloMessage(RpcContract.Version, (uint)RpcContract.LocalFeatures, LocalContractHash()));
+    }
+
+    void SendHelloAck()
+    {
+        if (Interlocked.Exchange(ref _helloAckSent, 1) != 0)
+        {
+            return;
+        }
+
+        SendNegotiationMessage(new RpcPeerHelloAckMessage(RpcContract.Version, (uint)RpcContract.LocalFeatures, LocalContractHash()));
+    }
+
+    string LocalContractHash() => _contractHash ?? RpcContract.UnhashedContract;
+
+    /// <summary>
+    /// Sends a negotiation message without awaiting it — the hub may still be inside its constructor, so blocking is not an
+    /// option. A failure is traced, never thrown: an unreachable peer must not stop the hub from being usable.
+    /// </summary>
+    void SendNegotiationMessage(object message)
+    {
+        try
+        {
+            Task send = _session.SendAsync(message, RpcDeliveryMode.ReliableOrdered.ToSendOptions());
+            if (!send.IsCompletedSuccessfully)
+            {
+                _ = ObserveSendAsync(send);
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning($"RPC peer negotiation message could not be sent: {ex.Message}");
+        }
+    }
+
+    static async Task ObserveSendAsync(Task send)
+    {
+        try
+        {
+            await send.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning($"RPC peer negotiation message failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>Handles the peer's hello and answers with a hello-ack.</summary>
+    public void OnReceivePeerHelloMessage(RpcPeerHelloMessage message)
+        => Negotiate(message.ContractVersion, message.FeatureFlags, message.ContractHash, replyWithAck: true);
+
+    /// <summary>Handles the peer's hello-ack (the answer side never answers again).</summary>
+    public void OnReceivePeerHelloAckMessage(RpcPeerHelloAckMessage message)
+        => Negotiate(message.ContractVersion, message.FeatureFlags, message.ContractHash, replyWithAck: false);
+
+    void Negotiate(int contractVersion, uint featureFlags, string? contractHash, bool replyWithAck)
+    {
+        // Only the intersection is enabled — a feature one end does not advertise is silently off, never an error.
+        var shared = (RpcPeerFeatures)(featureFlags & (uint)RpcContract.LocalFeatures);
+        Volatile.Write(ref _negotiatedFeatures, (int)shared);
+        _peerContractVersion = contractVersion;
+        _peerContractHash = contractHash;
+        _endpointOptions?.PeerFeatures = shared;
+
+        EvaluateContract();
+
+        if (replyWithAck)
+        {
+            SendHelloAck();
+        }
+
+        if (_contractMismatchRejected)
+        {
+            return;
+        }
+    }
+
+    bool _contractMismatchRejected;
+
+    /// <summary>
+    /// Compares version and hash once both sides are known (our contract may be published after the peer's hello arrives,
+    /// so either event can be the one that completes the comparison). A mismatch is not fatal by default: it counts on
+    /// <c>rpc.peer.contract_mismatch</c>, logs once, and lets the calls through.
+    /// </summary>
+    void EvaluateContract()
+    {
+        if (_peerContractVersion == NoPeerHello || Volatile.Read(ref _contractEvaluated) != 0)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _contractEvaluated, 1);
+
+        bool versionMismatch = _peerContractVersion != RpcContract.Version;
+        bool hashMismatch = !string.IsNullOrEmpty(_peerContractHash) &&
+                            _contractHash is not null &&
+                            !string.Equals(_peerContractHash, _contractHash, StringComparison.Ordinal);
+
+        if (!versionMismatch && !hashMismatch)
+        {
+            return;
+        }
+
+        Observability.RpcMetrics.PeerContractMismatch();
+        System.Diagnostics.Trace.TraceWarning(
+            $"RPC peer contract mismatch on {GetType().Name}: peer version {_peerContractVersion} / hash '{_peerContractHash}', " +
+            $"local version {RpcContract.Version} / hash '{_contractHash}'. Calls continue unless RpcEndpointOptions.RejectContractMismatch is set.");
+
+        if (_endpointOptions?.RejectContractMismatch == true)
+        {
+            _contractMismatchRejected = true;
+            Disconnect();
+        }
+    }
 
     /// <summary>Sends a one-way request. CallId is fixed at 0 (no wait-table entry).</summary>
     protected async Task SendRPC(int methodId, byte[] parameterData, RpcDeliveryMode mode)

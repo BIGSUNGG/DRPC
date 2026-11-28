@@ -212,6 +212,7 @@ internal static partial class RpcHubEmitter
     static void EmitRegisterRpcHandlers(StringBuilder sb, TypeMetadata model, string indent)
     {
         MethodMetadata[] incoming = model.Incoming;
+        string usesCallContext = "false";
 
         sb.AppendLine($"{indent}/// <summary>Registers the generated inbound RPC handlers. The generated constructor calls this; a");
         sb.AppendLine($"{indent}/// hand-written constructor must call it too, otherwise the hub never registers and every inbound call");
@@ -220,17 +221,65 @@ internal static partial class RpcHubEmitter
         sb.AppendLine($"{indent}{{");
         sb.AppendLine($"{indent}    var __actions = new global::System.Collections.Generic.Dictionary<int, global::System.Func<byte[], global::System.Threading.Tasks.Task<byte[]>>>({incoming.Length});");
         sb.AppendLine($"{indent}    var __modes = new global::System.Collections.Generic.Dictionary<int, global::DRPC.RpcDeliveryMode>({incoming.Length});");
+        sb.AppendLine($"{indent}    var __names = new global::System.Collections.Generic.Dictionary<int, string>({incoming.Length});");
 
         foreach (MethodMetadata method in incoming)
         {
             sb.AppendLine($"{indent}    __actions.Add({method.MethodId}, {method.MethodName}_Requested);");
             sb.AppendLine($"{indent}    __modes[{method.MethodId}] = {method.ModeExpression};");
+            sb.AppendLine($"{indent}    __names[{method.MethodId}] = \"{method.MethodName}\";");
         }
 
         // One publication step: the receive path never sees a table that is still being filled.
-        sb.AppendLine($"{indent}    SetMethodTable(__actions, __modes);");
+        sb.AppendLine($"{indent}    PublishMethodTable(__actions, __modes, __names, {usesCallContext});");
+
+        // Announces this end's contract hash and optional features. A hub that never registers keeps the legacy wire
+        // path: no hello is sent, so the peer enables no negotiated feature either.
+        sb.AppendLine($"{indent}    PublishContract(\"{ContractDescriptor(model)}\");");
         sb.AppendLine($"{indent}}}");
         sb.AppendLine();
+    }
+
+    /// <summary>
+    /// The contract descriptor hashed into the peer hello: every method of BOTH declaration interfaces, sorted by
+    /// (declaration, wire MethodId). A client hub and a server hub of one contract pair each implement only half of the
+    /// contract, so hashing only their own inbound table would make every pair disagree — the union is what both ends see.
+    /// </summary>
+    internal static string ContractDescriptor(TypeMetadata model)
+    {
+        IEnumerable<MethodMetadata> methods = model.ServerDeclarations.Methods.Concat(model.ClientDeclarations.Methods);
+        IEnumerable<string> entries = methods
+            .Select(static m => new ContractEntry(m.DeclarationName, m.MethodId, m.SignatureHash))
+            .Distinct()
+            .OrderBy(static e => e.Declaration, System.StringComparer.Ordinal)
+            .ThenBy(static e => e.MethodId)
+            .Select(static e => e.Declaration + ":" + e.MethodId.ToString(System.Globalization.CultureInfo.InvariantCulture) + "=" + e.SignatureHash);
+
+        return string.Join(";", entries);
+    }
+
+    /// <summary>One (declaration, methodId, signature hash) row of the contract descriptor.</summary>
+    internal readonly struct ContractEntry : System.IEquatable<ContractEntry>
+    {
+        public ContractEntry(string declaration, int methodId, string signatureHash)
+        {
+            Declaration = declaration;
+            MethodId = methodId;
+            SignatureHash = signatureHash;
+        }
+
+        public string Declaration { get; }
+        public int MethodId { get; }
+        public string SignatureHash { get; }
+
+        public bool Equals(ContractEntry other)
+            => MethodId == other.MethodId &&
+               string.Equals(Declaration, other.Declaration, System.StringComparison.Ordinal) &&
+               string.Equals(SignatureHash, other.SignatureHash, System.StringComparison.Ordinal);
+
+        public override bool Equals(object? obj) => obj is ContractEntry other && Equals(other);
+
+        public override int GetHashCode() => (MethodId * 397) ^ (Declaration?.GetHashCode() ?? 0);
     }
 
     static void EmitConnectAsync(StringBuilder sb, string hub, string indent)

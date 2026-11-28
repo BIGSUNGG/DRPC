@@ -135,6 +135,34 @@ public class RpcHubGeneratorTests
     }
 
     [Fact]
+    public void Client_and_server_hubs_of_one_contract_publish_the_same_peer_contract_descriptor()
+    {
+        const string ServerContract = "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 1)] int Add(int value);";
+        const string ClientContract = "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 2)] void Notify();";
+
+        string serverDescriptor = ContractDescriptorOf(GeneratorHarness.Run(GeneratorHarness.ServerHub(ServerContract, ClientContract)));
+        string clientDescriptor = ContractDescriptorOf(GeneratorHarness.Run(GeneratorHarness.ClientHub(ServerContract, ClientContract)));
+
+        // Each hub implements only half of the contract, so hashing only its own inbound table would make every pair
+        // disagree. The union is what both ends must see.
+        Assert.Equal(serverDescriptor, clientDescriptor);
+        Assert.Contains("ITestServerProcedures:1=", serverDescriptor);
+        Assert.Contains("ITestClientProcedures:2=", serverDescriptor);
+        Assert.Contains(";", serverDescriptor);
+    }
+
+    static string ContractDescriptorOf(GeneratorHarness.GeneratorResult result)
+    {
+        const string Call = "PublishContract(\"";
+        int start = result.GeneratedSource.IndexOf(Call, StringComparison.Ordinal);
+        Assert.True(start >= 0, "the hub did not publish a contract descriptor");
+        start += Call.Length;
+        int end = result.GeneratedSource.IndexOf('"', start);
+        Assert.True(end > start);
+        return result.GeneratedSource[start..end];
+    }
+
+    [Fact]
     public void Registration_is_seeded_only_from_incoming_contract()
     {
         // Server hub: Incoming = server contract. Client contracts are outgoing, so they are not registered.
@@ -161,7 +189,7 @@ public class RpcHubGeneratorTests
         // Registration moved out of the constructor body into one published table (no per-entry dictionary writes).
         Assert.Contains("RegisterRpcHandlers();", result.GeneratedSource);
         Assert.Contains("protected void RegisterRpcHandlers()", result.GeneratedSource);
-        Assert.Contains("SetMethodTable(__actions, __modes);", result.GeneratedSource);
+        Assert.Contains("PublishMethodTable(__actions, __modes, __names, false);", result.GeneratedSource);
         Assert.DoesNotContain("MethodCallActions.Add(", result.GeneratedSource);
         Assert.Empty(result.CompileErrors());
     }
@@ -446,7 +474,7 @@ public class RpcHubGeneratorTests
         Assert.True(derivedAt >= 0);
         string derivedSource = result.GeneratedSource.Substring(derivedAt);
         Assert.Contains("protected void RegisterRpcHandlers()", derivedSource);
-        Assert.Contains("SetMethodTable(__actions, __modes);", derivedSource);
+        Assert.Contains("PublishMethodTable(__actions, __modes, __names, false);", derivedSource);
         Assert.Contains("__actions.Add(1, Add_Requested);", derivedSource);
         // One registration method per hub — the derived hub is not relying on the base's.
         Assert.Equal(2, result.GeneratedSource.Split("protected void RegisterRpcHandlers()").Length - 1);
@@ -509,7 +537,7 @@ public class RpcHubGeneratorTests
 
         // The method is still emitted (a hand-written hub may call it) and still publishes through one step.
         Assert.Contains("protected void RegisterRpcHandlers()", result.GeneratedSource);
-        Assert.Contains("SetMethodTable(__actions, __modes);", result.GeneratedSource);
+        Assert.Contains("PublishMethodTable(__actions, __modes, __names, false);", result.GeneratedSource);
     }
 
     [Fact]

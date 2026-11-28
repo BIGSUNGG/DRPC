@@ -71,6 +71,14 @@ internal sealed class MethodMetadata
         }
     }
 
+    /// <summary>
+    /// The 8-hex signature hash of this contract method, used to build the peer-contract descriptor that both ends
+    /// aggregate into <c>RpcContract</c>'s hash. Derived from the same wire identity that assigns an automatic
+    /// MethodId, so it is stable across processes and declaration order.
+    /// </summary>
+    public string SignatureHash
+        => StableHash(BuildWireIdentity(Symbol)).ToString("x8", System.Globalization.CultureInfo.InvariantCulture);
+
     /// <summary>Return type display used inside generated code (always fully qualified, safe across namespace differences).</summary>
     public string ReturnTypeDisplay => ReturnType.ToDisplayString(RpcPayload.Qualified);
 

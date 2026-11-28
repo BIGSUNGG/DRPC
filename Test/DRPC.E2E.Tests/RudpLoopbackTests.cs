@@ -28,6 +28,35 @@ public class RudpLoopbackTests
     }
 
     [Fact]
+    public async Task Generated_hubs_negotiate_the_contract_and_features_over_the_wire()
+    {
+        int port = NextPort();
+        var serverOptions = new RpcEndpointOptions { ConnectionKey = Key };
+        var clientOptions = new RpcEndpointOptions { ConnectionKey = Key };
+        var accepted = new TaskCompletionSource<E2EServerHub>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        RpcListenHandle handle = await E2EServerHub.ListenAsync(port, serverOptions, hub =>
+        {
+            accepted.TrySetResult(hub);
+            return Task.CompletedTask;
+        });
+        await using var _ = handle;
+
+        E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, clientOptions);
+        E2EServerHub server = await accepted.Task;
+
+        const RpcPeerFeatures Expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget;
+        await WaitUntilAsync(() => client.PeerFeatures == Expected && serverOptions.PeerFeatures == Expected);
+        Assert.Equal(Expected, clientOptions.PeerFeatures);
+
+        // Negotiation never stands in the way of an ordinary call.
+        Assert.Equal(5, await Within(client.AddAsync(2, 3)));
+
+        client.Dispose();
+        server.Dispose();
+    }
+
+    [Fact]
     public async Task Default_mode_is_reliable_ordered_and_roundtrips()
     {
         var (server, client, handle) = await PairAsync();
