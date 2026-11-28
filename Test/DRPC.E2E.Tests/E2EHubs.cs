@@ -96,6 +96,14 @@ public interface IServerProcedures : IServerProcedureDeclarations
     /// is what bounds the allocation.</summary>
     [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 18)]
     int CountPresent(List<decimal?> values);
+
+    /// <summary>
+    /// The `string` length prefix `-1` is the wire form of null, so a peer can reach a non-nullable parameter with
+    /// nothing. The generated reader normalizes it to `string.Empty`, which keeps the implementation from throwing an
+    /// NRE the caller would only see as `Unhandled`.
+    /// </summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 19)]
+    int TextLength(string text);
 }
 
 public interface IClientProcedures : IClientProcedureDeclarations
@@ -247,6 +255,8 @@ public partial class E2EServerHub : ServerHub<IServerProcedures, IClientProcedur
 
     private partial Task<int> CountPresent_Implementation(List<decimal?> values)
         => Task.FromResult(values.Count(static value => value.HasValue));
+
+    private partial Task<int> TextLength_Implementation(string text) => Task.FromResult(text.Length);
 }
 
 /// <summary>

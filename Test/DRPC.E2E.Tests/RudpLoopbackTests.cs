@@ -629,6 +629,20 @@ public class RudpLoopbackTests
     }
 
     [Fact]
+    public async Task Peer_null_string_reaches_the_implementation_as_empty()
+    {
+        var (_, client, handle) = await PairAsync();
+        await using var _ = handle;
+
+        // methodId 19 = TextLength(string). `null!` is what the wire carries as the -1 length prefix, and MessageProtocol
+        // reads that as null. The parameter is non-nullable, so the generated reader must supply string.Empty — otherwise
+        // the implementation's text.Length NREs and the caller only sees Unhandled.
+        Assert.Equal(0, await Within(client.TextLengthAsync(null!)));
+        Assert.Equal(5, await Within(client.TextLengthAsync("hello")));
+        client.Dispose();
+    }
+
+    [Fact]
     public async Task Validation_pass_runs_implementation()
     {
         var (_, client, handle) = await PairAsync();

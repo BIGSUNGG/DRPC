@@ -158,9 +158,13 @@ internal static class RpcPayload
         throw new System.NotSupportedException($"EmitWrite: unsupported type {type.ToDisplayString()}");
     }
 
-    /// <summary>Reads a value from the reader (<c>__rd</c>) into <paramref name="target"/>.</summary>
+    /// <summary>
+    /// Reads a value from the reader (<c>__rd</c>) into <paramref name="target"/>. <paramref name="peerSupplied"/> is true
+    /// for bytes a peer wrote (parameters, and the elements inside them) and false for a return value read back from the
+    /// local implementation.
+    /// </summary>
     public static void EmitRead(StringBuilder sb, string indent, ITypeSymbol type, string target, bool declare,
-        AttributeReferences references, int depth)
+        AttributeReferences references, int depth, bool peerSupplied = true)
     {
         if (declare)
         {
@@ -177,7 +181,13 @@ internal static class RpcPayload
 
         if (type.SpecialType == SpecialType.System_String)
         {
-            sb.AppendLine($"{indent}{target} = {Rd}.ReadString()!;");
+            // MessageProtocol's ReadString() returns null for the -1 length prefix any peer can send. The old `!` only
+            // silenced the compiler: the null landed in a non-nullable parameter and the implementation NREd on it — a
+            // peer-triggerable fault reported as Unhandled. Only an explicitly nullable `string?` keeps null; its contract
+            // already says the caller must handle it. A return value is never peer-supplied (the local implementation
+            // produced it), so `default(string)` still round-trips as null there.
+            string suffix = !peerSupplied || type.NullableAnnotation == NullableAnnotation.Annotated ? "!" : " ?? string.Empty";
+            sb.AppendLine($"{indent}{target} = {Rd}.ReadString(){suffix};");
             return;
         }
 

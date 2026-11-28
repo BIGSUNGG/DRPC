@@ -89,7 +89,7 @@ internal static partial class RpcHubEmitter
             sb.AppendLine($"{indent}static {returnType} {ReadReturn(method)}(byte[] __data)");
             sb.AppendLine($"{indent}{{");
             sb.AppendLine($"{indent}    var __rd = {ReaderCtor};");
-            RpcPayload.EmitRead(sb, indent + "    ", method.ReturnType, "__result", declare: true, method.References, depth: 1);
+            RpcPayload.EmitRead(sb, indent + "    ", method.ReturnType, "__result", declare: true, method.References, depth: 1, peerSupplied: false);
             sb.AppendLine($"{indent}    return __result;");
             sb.AppendLine($"{indent}}}");
             sb.AppendLine();

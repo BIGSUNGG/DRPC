@@ -749,6 +749,33 @@ public class RpcHubGeneratorTests
         Assert.Contains("if (__rd.ReadBoolean())", result.GeneratedSource);
     }
 
+    [Fact]
+    public void String_read_normalizes_peer_null_unless_the_contract_is_nullable()
+    {
+        // RPC-SEC-001: MessageProtocol reads the -1 length prefix as null, so a peer can hand null to a parameter the
+        // contract declares non-nullable — the implementation then NREs and the caller sees Unhandled. Only an
+        // explicitly nullable `string?` keeps the null (its contract already tells the caller to expect it). The
+        // directive matters: the harness compiles with the nullable context off, where every reference type read gets the
+        // guard and `?` is only a warning-suppressing annotation.
+        var result = GeneratorHarness.Run("#nullable enable\n" + GeneratorHarness.ServerHub(
+            """
+            [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 7)]
+            int Count(string text);
+
+            [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 8)]
+            int MaybeCount(string? maybe);
+            """,
+            hubBody: """
+                     private partial Task<int> Count_Implementation(string text) => Task.FromResult(text.Length);
+
+                     private partial Task<int> MaybeCount_Implementation(string? maybe) => Task.FromResult(maybe?.Length ?? -1);
+                     """));
+
+        Assert.Contains("text = __rd.ReadString() ?? string.Empty;", result.GeneratedSource);
+        Assert.Contains("maybe = __rd.ReadString()!;", result.GeneratedSource);
+        Assert.DoesNotContain("maybe = __rd.ReadString() ?? string.Empty;", result.GeneratedSource);
+    }
+
     // ── Diagnostics ───────────────────────────────────────────────────────────
 
     [Fact]
