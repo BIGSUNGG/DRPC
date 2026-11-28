@@ -339,7 +339,7 @@ Remote and local failures surface as exceptions on the calling side:
 | `UnknownMethod` | 2 | `RpcFaultException` — method ID not registered on the peer. |
 | `Timeout` | 3 | `TimeoutException` on the caller — never sent on the wire. |
 | `Disconnected` | 4 | `InvalidOperationException` on the caller — never sent on the wire. |
-| `Overloaded` | 5 | `RpcFaultException` — peer's `MaxConcurrentIncoming` exceeded, or the peer is draining for shutdown. |
+| `Overloaded` | 5 | `RpcFaultException` — peer's `MaxConcurrentIncoming` exceeded, the peer is draining for shutdown, or the peer is still registering its RPC handlers (retry). |
 | `PermissionDenied` | 6 | `RpcFaultException` — peer's `AuthorizeRequestAsync` hook denied the call. |
 | `ValidationFailed` | 7 | `RpcFaultException` — peer's `_Validate` gate rejected the call. |
 

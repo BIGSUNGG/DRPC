@@ -229,7 +229,7 @@ Remote and local failures surface as exceptions on the calling side:
 | `UnknownMethod` | 2 | `RpcFaultException` | Method ID not registered on peer (version drift between ends) |
 | `Timeout` | 3 | `TimeoutException` (caller-local, never sent on the wire) | Response budget expired |
 | `Disconnected` | 4 | `InvalidOperationException` (caller-local, never sent on the wire) | Session dropped |
-| `Overloaded` | 5 | `RpcFaultException` | Peer's `MaxConcurrentIncoming` exceeded, or the peer is draining for shutdown |
+| `Overloaded` | 5 | `RpcFaultException` | Peer's `MaxConcurrentIncoming` exceeded, the peer is draining for shutdown, or the peer is still registering its RPC handlers (retry — the constructor window) |
 | `PermissionDenied` | 6 | `RpcFaultException` | Peer's `AuthorizeRequestAsync` denied the call |
 | `ValidationFailed` | 7 | `RpcFaultException` | Peer's `_Validate` gate rejected the call |
 

@@ -8,6 +8,29 @@ updated: 2026-11-11
 
 # Changelog
 
+## 2026-11-28 — Round 1 감사 개선: 수신 준비 창·단조 시계·원자적 Dispose·널 문자열·제네릭 상한 — 6건 종결 / 1건 블록
+
+읽기 전용 감사(`.pi-glla/audit-loop/round-1/findings.md`)가 지목한 활성 코드 항목 중 와이어 포맷·공개 시그니처·권한 경계를 건드리지 않는 6건을 구현·검증했고, 교차 저장소 1건은 선행 게시가 없어 블록으로 남겼다. 브랜치 `audit/round1`, 항목당 커밋 1개 + 회귀 테스트 1개 이상.
+
+| ID | 등급 | 커밋 | 회귀 테스트 |
+| --- | --- | --- | --- |
+| RPC-ARCH-002 | S1 | `7a6cda1` | `HubBaseTests.Incoming_BeforeHandlersAreRegistered_AnswersOverloaded` · `Incoming_AfterEmptyTableIsPublished_AnswersUnknownMethod` |
+| RPC-ARCH-003 | S2 | `0da925c` | `HubBaseTests.Timeout_Deadline_IsMonotonic_NotWallClock` |
+| RPC-ARCH-004 | S2 | `9adb3e8` | `HubBaseTests.Dispose_ConcurrentCalls_DisconnectOnce` |
+| RPC-ARCH-007 | S2 | `5bc89be` | `HubBaseTests.Incoming_SlotIsHeldAcrossTheHandlerAwait` (특성화) + 문서 |
+| RPC-SEC-001 | Low | `18b2972` | `RpcHubGeneratorTests.String_read_normalizes_peer_null_unless_the_contract_is_nullable` · E2E `Peer_null_string_reaches_the_implementation_as_empty` |
+| RPC-PERF-001 | P2 | `ff8f0b8` | `GenericProcedureGeneratorTests.Oversized_cartesian_product_is_rejected_before_the_rows_are_built` |
+| RPC-ARCH-001 | S2 | — | **블록**: `Communication.Network.RUDP.Shared`/`.Client`/`.Server`·`Network.TCP.Shared` 가 nuget.org 에 **2.7.1** 까지만 게시(2.8.0 아님). `AllowInsecurePlaintextDefaults` 는 2.8.0 API 라 핀을 올릴 수 없다 — 확인 2026-11-28T13:46Z |
+
+- **RPC-ARCH-002 (S1)** — 생성자 창의 요청이 `UnknownMethod` 로 거절되던 문제. 생성된 허브는 기반 생성자가 세션을 연 **뒤** 본문에서 `RegisterRpcHandlers()` 를 부르므로, 그 사이 도착한 요청은 빈 테이블을 봤다. `SetMethodTable` 이 테이블 다음에 준비 플래그(`_inboundTablePublished`)를 발행하고, `ProcessRequestAsync` 가 스냅샷 **전에** 준비 상태를 읽어 미준비 허브에는 재시도 가능한 `Overloaded`("still registering its RPC handlers — retry the call")를 돌려준다(one-way 는 기존 드레인 규칙대로 폐기). `SetMethodTable` 을 쓰지 않고 보호된 딕셔너리로 직접 등록하는 허브(수제 허브·테스트 더블)는 핸들러가 1개라도 있으면 준비로 간주해 `UnknownMethod` 의 의미를 보존한다. 와이어·공개 시그니처 무변경(오류 코드 선택만 변경). 되돌리면 테스트가 `Expected 5 (Overloaded) / Actual 2 (UnknownMethod)` 로 실패.
+- **RPC-ARCH-003 (S2)** — 타임아웃 마감이 벽시계(`DateTime.UtcNow`) 기준이라 시계 보정·VM 재개에 취약했다. `PendingCall.DeadlineTimestamp` 를 `Stopwatch.GetTimestamp() + effective.TotalSeconds * Stopwatch.Frequency` 로 계산하고(`long.MaxValue` 클램프), `ScanTimeouts` 도 같은 클록을 읽는다. 왕복 지연·1 Hz 스캔 주기·타임아웃 예산은 불변.
+- **RPC-ARCH-004 (S2)** — `Dispose` 의 check-then-set 을 `Interlocked.Exchange(ref _disposedFlag, 1) != 0` 으로 교체(`RpcListenHandle` 과 같은 패턴, 나머지 판독은 `Volatile.Read`). 동시 종료 경로 2개가 둘 다 통과해 세션을 두 번 끊고 게이트를 두 번 Dispose 하던 문제. 200라운드 × 8스레드 테스트로 고정(되돌리면 `Expected 1 / Actual 3`).
+- **RPC-ARCH-007 (S2)** — 수신 슬롯이 핸들러 `await` 너머 유지되어 양방향 중첩 시 `RpcTimeout` 까지 교착하는 경계를 **문서화 + 특성화 테스트**로 고정했다(코드 변경 없음). `await` 이전 반납은 문서화된 상한 의미를 "동시 실행"에서 "동시 진입"으로 바꾸고, 재진입 감지는 새 옵션을 요구하므로 이번 범위 밖. `Known-Issues`·`Production-Hardening §11`·`skills/drpc/SKILL.md` 에 원인·증상·회피(상한 여유, 중첩 경로의 짧은 호출별 `TimeoutMs`)를 적었다.
+- **RPC-SEC-001 (Low)** — 생성기가 `ReadString()!` 로 문자열을 읽어, 피어가 보낸 `-1`(null) 길이 접두사가 non-nullable 매개변수에 그대로 들어가 구현이 NRE 하고 호출자는 `Unhandled` 만 봤다. `EmitRead` 에 `peerSupplied` 를 두어 **피어가 쓴 값**(인자·그 원소)은 `?? string.Empty` 로 정규화하고, `string?` 은 null 을 유지하며, **반환값**(`__result`)은 정규화하지 않는다(`default(string)` 은 종전대로 null 왕복 — 기존 라운드트립 테스트 2건이 이를 고정). E2E 계약 methodId 19 `TextLength(string)` 로 실 소켓 검증.
+- **RPC-PERF-001 (P2)** — 제네릭 프로시저의 카티션 곱을 **상한 검사 전에** 전부 물질화해, 4슬롯 × 100타입(1억 행) 선언 하나가 생성기에서 **89.85초**를 쓰고 같은 DRPCGEN009 로 끝났다(IDE 정지). `InstantiationCount` 로 `long` 곱을 먼저 계산해 상한(64) 초과를 즉시 진단하고, `Cartesian` 도 같은 헬퍼를 재사용한다. 수용된 계약의 생성 결과·진단 문구·상한은 동일.
+- **게이트** — `dotnet build DRPC.slnx -c Release` 오류 0 / 경고 6(기존 목록과 동일, 신규 0), `dotnet test DRPC.slnx -c Release` 100 + 83 + 54 = **237 통과 / 0 실패**.
+- **블록 항목** — RPC-ARCH-001(교차 저장소). `Directory.Build.props` 핀을 2.8.0/3.2.2 로 올리면 `NU1102 ... Communication.Network.RUDP.Shared ... 가장 가까운 버전: 2.7.1` 로 restore 가 실패한다. MP 3.2.2·COM 2.8.0(`Communication.Shared`)은 게시됐지만 전송 계층 4개 패키지가 2.7.1 에 멈춰 있으므로, 그 게시 이후에 `AllowInsecurePlaintextDefaults` 노출을 재개한다.
+
 ## 2026-11-11 — 수신 방화벽 래퍼의 async(중단) 경로 실측 → 두 메서드 병합 — **−119 B/요청**
 
 같은 날 ③ 항목은 "방화벽 래퍼가 async 구현에서 상태머신을 하나 더 만든다"는 우려를 **기각**했다. 그 측정은 `await Task.CompletedTask` — 즉 **완료된** task 만 await 하는 구현으로 재서, 중단이 한 번도 일어나지 않는 경로만 봤다. 이번 항목은 그 빈 곳을 메운다: `await` 가 **완료되지 않은** task 를 만나면 래퍼의 상태머신이 실제로 박싱되고, 그 값이 요청당 얼마인지 재서 유의미하면 병합하기로 한 목표를 그대로 수행했다.
