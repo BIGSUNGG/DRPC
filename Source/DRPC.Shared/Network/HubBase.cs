@@ -149,8 +149,12 @@ public abstract class HubBase : IHubBase, IDisposable
 
     int _disconnectRaised;
 
-    /// <summary>Volatile so a sender's double-checked timer creation observes <see cref="Dispose"/> promptly (no timer re-created after shutdown).</summary>
-    volatile bool _disposed;
+    /// <summary>
+    /// 1 once <see cref="Dispose"/> claimed the hub. An <c>Interlocked</c> flag, not a bool: two shutdown paths (listener
+    /// stop and the app's <c>using</c>) reach <see cref="Dispose"/> concurrently, and a check-then-set let both through —
+    /// double disconnect, double gate disposal. Read through <see cref="Volatile"/> everywhere else.
+    /// </summary>
+    int _disposedFlag;
 
     /// <summary>
     /// 1 once <see cref="SetMethodTable"/> published the generated inbound table. The generated constructor registers RPC
@@ -434,7 +438,7 @@ public abstract class HubBase : IHubBase, IDisposable
         lock (_timeoutTimerGate)
         {
             // Re-checked under the lock: the parker can null the field between the fast-path read and here.
-            if (_timeoutTimer is not null || _disposed)
+            if (_timeoutTimer is not null || Volatile.Read(ref _disposedFlag) != 0)
             {
                 return;
             }
@@ -489,7 +493,7 @@ public abstract class HubBase : IHubBase, IDisposable
     {
         lock (_timeoutTimerGate)
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposedFlag) != 0)
             {
                 return;
             }
@@ -968,14 +972,14 @@ public abstract class HubBase : IHubBase, IDisposable
     }
 
     /// <summary>Fails pending calls, disconnects the session, and releases the timer and incoming gate.</summary>
+    /// <remarks>The flag is claimed atomically, so a second (concurrent) Dispose returns immediately instead of repeating
+    /// the disconnect and disposing the gates again.</remarks>
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0)
         {
             return;
         }
-
-        _disposed = true;
 
         lock (_timeoutTimerGate)
         {
