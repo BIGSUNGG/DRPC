@@ -8,6 +8,10 @@ updated: 2026-11-29
 
 # Changelog
 
+## 3.7.0 — 2026-11-29 릴리스 (Round 1 감사 개선)
+
+`v3.7.0` 태그로 게시. 라운드 1 감사에서 확정한 7개 결함(ARCH-001·002·003·004·007, SEC-001, PERF-001)과 Release 빌드 경고 6건을 수정했고, 형제 패키지 핀을 `MessageProtocol` 3.2.2 · `Communication.*` 2.8.0 으로 올렸다. 공개 표면은 **추가만** 있다(`RpcEndpointOptions.AllowInsecurePlaintextDefaults`, 선택 인자 추가 — 소비자 재컴파일 필요). 동작 변경 2건: 비-nullable `string` 반환은 피어가 null 을 보내도 `string.Empty` 로 정규화(계약 위반 방지), `MaxConnections = 0` 은 전송에 `int.MaxValue` 로 매핑(Communication 2.8.0 의 `?? 1000` 해석 회피). 게이트: `dotnet build DRPC.slnx -c Release --no-incremental` 경고 0/오류 0, `dotnet test DRPC.slnx -c Release --no-build` 244 통과/0 실패.
+
 ## 2026-11-29 — Round 1 리뷰 지적 수정: `MaxConnections` 무제한 매핑·비-nullable `string` 반환 정규화·문서 정정
 
 브랜치 `audit/round1` 의 라운드 1 리뷰 판정서(`.crew/reviews/round1-RPC.md`, PASS_WITH_NOTES)가 지적한 9건을 처리했다. 지적별 커밋 1개, 되돌리면 실패하는 회귀 테스트를 동반한다.

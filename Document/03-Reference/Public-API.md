@@ -20,7 +20,7 @@ updated: 2026-11-28
 | `CommunicationPackageVersion` | `2.8.0` | `Communication.Shared`, `Communication.Network.RUDP.{Shared,Client,Server}` |
 
 저장소 자체는 어떤 형제 프로젝트 경로도 참조하지 않는다(`Source/Sandbox/Test`의 csproj에서 `ProjectReference` 가
-`../../DS_…` 로 가는 경우 없음 — 계약 확인 항목). DRPC 패키지 자체 버전은 릴리스 태그(`v*`)가 권위 — 현재 **3.6.0**(다음 릴리스에 MP 3.2.2·Communication 2.8.0 핀 포함; 직전 3.6.0 은 MP 3.2.1·Communication 2.7.1 채택, minor; 직전 3.5.0 은 생성기 Roslyn 4.3 참조 전환·Unity 6 직접 소비).
+`../../DS_…` 로 가는 경우 없음 — 계약 확인 항목). DRPC 패키지 자체 버전은 릴리스 태그(`v*`)가 권위 — 현재 **3.7.0**(Round 1 감사 — MP 3.2.2·Communication 2.8.0 핀, add-only 공개 표면; 직전 3.6.0 은 MP 3.2.1·Communication 2.7.1 채택, minor).
 
 ### MessageCategory 니블 배분표 (MessageProtocol 3.0.0 마이그레이션, 2026-09-11)
 
