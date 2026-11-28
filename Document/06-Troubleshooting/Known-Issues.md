@@ -37,7 +37,10 @@ methodId 만 지정하려면 **명명 인자**를 쓴다: `[RemoteProcedure(meth
 타입 파라미터 슬롯별 허용 타입을 **사전 선언**한 메서드에 한해 제네릭 계약이 동작한다(선언된 타입 인자만 —
 미선언 타입 인자는 컴파일 `DRPCGEN008`·런타임 스텁 throw, `where` 제약 미지원은 `DRPCGEN009`).
 즉 막히는 것은 "제네릭 자체"가 아니라 **선언 없는 제네릭 호출**이다([[../01-Overview/Feature-Spec|Feature-Spec]] F12).
-`byte[]`·배열·`List<T>` 는 **non-null** 이어야 한다(null 이면 NRE). DTO 안의 필드는 MessageProtocol 규칙을 그대로 따른다.
+`byte[]`·배열·`List<T>` 는 **non-null** 이어야 한다(null 이면 NRE). `string` 매개변수는 예외다: 계약이 `string`(비-nullable)이면
+피어가 보낸 길이 접두사 `-1`(null)을 생성된 리더가 `string.Empty` 로 정규화하므로 구현은 절대 null 을 받지 않는다.
+null 을 구분해야 하면 계약을 `string?` 로 선언한다(그때만 null 이 그대로 전달된다). 반환값은 정규화하지 않는다 —
+`default(string)` 은 여전히 null 로 왕복한다. DTO 안의 필드는 MessageProtocol 규칙을 그대로 따른다.
 
 ### `MaxConcurrentIncoming` 은 처리 중에 바꾸지 않는다
 
@@ -56,6 +59,14 @@ methodId 만 지정하려면 **명명 인자**를 쓴다: `[RemoteProcedure(meth
   순차 실행·상호 배제가 필요하면 응용 계층에서 직접 직렬화한다(허브 내 단일 `SemaphoreSlim`, 소비자 1개 `Channel<T>` 등).
   `MaxConcurrentIncoming = 1` 은 실행을 한 번에 하나로 줄이지만 **초과분을 큐잉하지 않고** non-one-way 는 `Overloaded` 오류로
   거부하고 one-way 는 drop 하므로 큐 대체물이 아니다.
+- **수신 슬롯은 핸들러 `await` 너머 유지된다 — 양방향 중첩 호출은 `RpcTimeout` 까지 기다린다.** `MaxConcurrentIncoming` 슬롯은
+  권한 검사(`AuthorizeRequestAsync`)부터 `_Implementation` 이 반환할 때까지 잡혀 있다(응답 전송 단계에서 반납). 따라서 A 허브의 핸들러가
+  B 허브로 호출하고 B 의 핸들러가 다시 A 로 호출하는 구조에서 양쪽이 슬롯을 모두 채우면, 서로의 응답을 기다리는 요청들이 슬롯을 쥔 채
+  대기해 **상한이 1 이상이어도 교착**한다 — 증상은 예외 없는 `TimeoutException`(호출 측)뿐이다. 회피: 중첩 깊이보다 `MaxConcurrentIncoming`
+  을 크게 두고(깊이 + 동시 호출 수 < 상한), 중첩 경로에는 짧은 호출별 `TimeoutMs` 를 준다
+  ([[../04-Guides/Production-Hardening|Production-Hardening]] §11). 슬롯을 `await` 이전에 반납하면 상한이 "동시 실행"이 아니라
+  "동시 진입"을 세게 되어 문서화된 의미가 바뀌고, 재진입 감지는 새 옵션을 요구하므로 코드는 종전 동작을 유지한다 —
+  `HubBaseTests.Incoming_SlotIsHeldAcrossTheHandlerAwait` 가 이 경계를 고정한다.
 - **진행 중인 수신 구현의 종료를 기다리지 않는다 — `Dispose` 기본 동작.** in-flight 목록은 이제 있지만(`HubBase.DrainAsync`),
   `RpcListenHandle.Dispose()`/`ListenTask` 완료(= `RpcHost.Stop`: 리스너 정지 + 피어 허브 `Dispose()`)는 종전대로 즉시 정지하고
   이미 실행 중인 `_Implementation` 의 완료를 기다리지 않는다(종전 동작 유지 — 드레인은 옵트인). 종료 시 정리할 자원

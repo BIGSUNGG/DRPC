@@ -173,6 +173,22 @@ handle.Dispose();   // 리스너와 피어 허브 반납 (DrainAsync 는 아무�
 - 타임아웃은 핸들러를 취소하지 않는다 — 응답은 정상 전송된다. 반환값 `false` = 예산 안에 다 끝나지 않았다.
 - `RpcListenHandle.DrainAsync` 는 수락만 멈추고(새 채널은 허브 없이 반납) 보유 허브들을 **하나의 예산**으로 동시에 드레인한다. 수락 루프 정지는 DRPC 계층 게이트다 — `RudpListener.Stop()` 이 피어까지 끊어버리기 때문에 전송 계층에는 \"수락만 중지\" 수단이 없다. 따라서 드레인과 동시에 수락된 접속 1건은 다음 `Dispose` 가 정리한다(최선 노력).
 
+## 11. 양방향 중첩 호출 — 슬롯 여유와 짧은 호출별 타임아웃
+
+수신 슬롯(`MaxConcurrentIncoming`)은 **핸들러가 끝날 때까지** 잡혀 있다. 핸들러가 다른 허브로 호출하고 그 핸들러가 다시 이쪽으로
+호출하는 양방향 구조에서는 양쪽이 슬롯을 다 채운 순간 서로의 응답을 기다리며 **교착**한다(상한 1 이상이어도). 증상은 예외 없는
+`TimeoutException` 이므로 원인이 드러나지 않는다.
+
+- 상한은 **중첩 깊이 + 동시 호출 수보다 크게** 둔다. 예: 깊이 2 · 동시 호출 4 → `MaxConcurrentIncoming >= 8`.
+- 중첩 경로(핸들러 안에서 다른 허브로 나가는 호출)에는 짧은 **호출별** `TimeoutMs` 를 준다 — 교착이 나도 예산 안에 끝나고 로그가 남는다.
+- 슬롯은 `await` 이전에 반납하지 않는다(그러면 상한이 동시 실행이 아니라 동시 진입을 세게 되어 다른 의미가 된다). 재진입 감지도 없다.
+- one-way 호출은 응답을 기다리지 않으므로 중첩 교착에 참여하지 않는다 — 순서만 중요하면 one-way 로 끊는다.
+
+```csharp
+[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 10, TimeoutMs = 2000)]  // 중첩 경로
+int RelayToClient(int value);
+```
+
 ## 관련
 
 - [[../03-Reference/Public-API|Public-API]] — 노브 전체 표 · [[../03-Reference/Performance|Performance]] — 핫패스 기준선
