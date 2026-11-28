@@ -340,4 +340,50 @@ public class GenericProcedureGeneratorTests
         Assert.Empty(withCall.Diagnostics);
         Assert.Equal(withoutCall.GeneratedSource, withCall.GeneratedSource);
     }
+
+    [Fact]
+    public void Oversized_cartesian_product_is_rejected_before_the_rows_are_built()
+    {
+        // RPC-PERF-001: 4 slots of 100 types describe 100 000 000 constructions. The cap is 64, so the generator must
+        // reject the product arithmetically — the old order built the rows first and allocated gigabytes on the way to
+        // the same DRPCGEN009, hanging the IDE for minutes on a single attribute.
+        var source = new System.Text.StringBuilder();
+        source.AppendLine("using DRPC;");
+        source.AppendLine("using DRPC.Client.Network;");
+        source.AppendLine("using DRPC.Shared.Interface;");
+        source.AppendLine("using System.Collections.Generic;");
+        source.AppendLine("using System.Threading.Tasks;");
+        for (int i = 0; i < 100; i++)
+        {
+            source.AppendLine($"public enum E{i} {{ A, B }}");
+        }
+
+        source.AppendLine("public interface ITestServerProcedures : IServerProcedureDeclarations");
+        source.AppendLine("{");
+        source.AppendLine("    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 9)]");
+        for (int slot = 0; slot < 4; slot++)
+        {
+            source.Append("    [GenericProcedure(").Append(slot);
+            for (int i = 0; i < 100; i++)
+            {
+                source.Append(", typeof(E").Append(i).Append(')');
+            }
+
+            source.AppendLine("]");
+        }
+
+        source.AppendLine("    T1 Blend<T1, T2, T3, T4>(T2 first, T3 second, T4 third);");
+        source.AppendLine("}");
+        source.AppendLine("public interface ITestClientProcedures : IClientProcedureDeclarations { }");
+        source.AppendLine("public partial class TestClientHub : ClientHub<ITestServerProcedures, ITestClientProcedures> { }");
+        string text = source.ToString();
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var result = GeneratorHarness.Run(text);
+        stopwatch.Stop();
+
+        Assert.Contains(result.Diagnostics, d => d.Id == "DRPCGEN009"
+            && d.GetMessage().Contains("100000000 instantiations exceed the cap of 64"));
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"generation took {stopwatch.Elapsed} — the rows were built before the cap check");
+    }
 }

@@ -156,12 +156,16 @@ internal sealed class GenericMethodMetadata
             }
         }
 
-        // 3) Cartesian product + Construct.
-        var instantiations = Cartesian(slotTypes!).ToList();
-        if (instantiations.Count > MaxInstantiations)
+        // 3) Cartesian product + Construct. The product is computed BEFORE the rows exist: a declared slot set describes
+        //    the count in O(arity) multiplications, so an oversized contract is one diagnostic instead of materializing
+        //    (and Construct-ing) every row first — four slots of 100 types used to build 100 million rows to report that.
+        long total = InstantiationCount(slotTypes!);
+        if (total > MaxInstantiations)
         {
-            return Failed(method, $"{instantiations.Count} instantiations exceed the cap of {MaxInstantiations}; reduce [GenericProcedure] types or slots", "DRPCGEN009");
+            return Failed(method, $"{total} instantiations exceed the cap of {MaxInstantiations}; reduce [GenericProcedure] types or slots", "DRPCGEN009");
         }
+
+        var instantiations = Cartesian(slotTypes!).ToList();
 
         var closed = instantiations
             .Select(args => method.Construct(args))
@@ -247,11 +251,15 @@ internal sealed class GenericMethodMetadata
         return true;
     }
 
+    /// <summary>Number of rows the cartesian product describes — the same product <see cref="Cartesian"/> enumerates, without building it.</summary>
+    static long InstantiationCount(IReadOnlyList<ITypeSymbol>[] slots)
+        => slots.Aggregate(1L, static (acc, s) => acc * s.Count);
+
     /// <summary>Odometer (last slot spins fastest). Row-major order with slot 0 slowest.</summary>
     static IEnumerable<ITypeSymbol[]> Cartesian(IReadOnlyList<ITypeSymbol>[] slots)
     {
         int[] index = new int[slots.Length];
-        long total = slots.Aggregate(1L, static (acc, s) => acc * s.Count);
+        long total = InstantiationCount(slots);
 
         for (long n = 0; n < total; n++)
         {
