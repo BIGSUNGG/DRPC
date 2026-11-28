@@ -68,17 +68,20 @@ public abstract class HubBase : IHubBase, IDisposable
 
     sealed class PendingCall
     {
-        public PendingCall(TaskCompletionSource<byte[]> tcs, long deadlineUtcTicks, TimeSpan effectiveTimeout)
+        public PendingCall(TaskCompletionSource<byte[]> tcs, long deadlineTimestamp, TimeSpan effectiveTimeout)
         {
             Tcs = tcs;
-            DeadlineUtcTicks = deadlineUtcTicks;
+            DeadlineTimestamp = deadlineTimestamp;
             EffectiveTimeout = effectiveTimeout;
         }
 
         public TaskCompletionSource<byte[]> Tcs { get; }
 
-        /// <summary>0 means unlimited (excluded from timeout scans).</summary>
-        public long DeadlineUtcTicks { get; }
+        /// <summary>
+        /// Monotonic deadline (<see cref="System.Diagnostics.Stopwatch">Stopwatch</see> ticks). 0 means unlimited (excluded from timeout scans).
+        /// Wall-clock time is never read here: a clock step (NTP correction, VM resume) must not stretch or cut an RPC deadline.
+        /// </summary>
+        public long DeadlineTimestamp { get; }
 
         /// <summary>The budget actually applied to this call (hub default or per-call override) — used in the expiry message.</summary>
         public TimeSpan EffectiveTimeout { get; }
@@ -336,7 +339,7 @@ public abstract class HubBase : IHubBase, IDisposable
         uint callId = AllocateCallId();
         var waitResponse = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         TimeSpan effectiveTimeout = timeout ?? RpcTimeout;
-        long deadline = ComputeDeadlineUtcTicks(effectiveTimeout);
+        long deadline = ComputeDeadlineTimestamp(effectiveTimeout);
 
         // Counted BEFORE the entry becomes visible to the timeout scan. Counting after the add opened a window where
         // the scan could remove the entry and decrement a counter that had not been incremented yet — an under-count
@@ -397,14 +400,22 @@ public abstract class HubBase : IHubBase, IDisposable
         }
     }
 
-    static long ComputeDeadlineUtcTicks(TimeSpan effective)
+    /// <summary>
+    /// Deadline on the monotonic clock. <see cref="DateTime.UtcNow"/> was the deadline base, so a system time step moved
+    /// every pending deadline with it — a backward step (NTP correction) delayed timeouts, a forward one expired healthy
+    /// calls. Ticks and the budget are both converted through double: the product of a long frequency and a long tick
+    /// count overflows in principle, the double keeps the precision that matters (sub-microsecond at any real budget).
+    /// </summary>
+    static long ComputeDeadlineTimestamp(TimeSpan effective)
     {
         if (effective == Timeout.InfiniteTimeSpan || effective <= TimeSpan.Zero)
         {
             return 0;
         }
 
-        return DateTime.UtcNow.Add(effective).Ticks;
+        double deadline = System.Diagnostics.Stopwatch.GetTimestamp()
+            + (effective.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+        return deadline >= long.MaxValue ? long.MaxValue : (long)deadline;
     }
 
     /// <summary>One shared scan timer (1s tick). No per-call CTS is ever created.</summary>
@@ -437,10 +448,10 @@ public abstract class HubBase : IHubBase, IDisposable
 
     void ScanTimeouts()
     {
-        long now = DateTime.UtcNow.Ticks;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
         foreach (var pair in _pendingCalls)
         {
-            long deadline = pair.Value.DeadlineUtcTicks;
+            long deadline = pair.Value.DeadlineTimestamp;
             if (deadline <= 0 || deadline > now)
             {
                 continue;
@@ -515,7 +526,7 @@ public abstract class HubBase : IHubBase, IDisposable
     void ReleasePendingCounters(PendingCall removed)
     {
         Interlocked.Decrement(ref _pendingCount);
-        if (removed.DeadlineUtcTicks > 0)
+        if (removed.DeadlineTimestamp > 0)
         {
             Interlocked.Decrement(ref _timedPendingCount);
         }

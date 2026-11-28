@@ -1132,6 +1132,117 @@ public class HubBaseTests
 
     static T First<T>(FakeSession session) => (T)session.Sent.OfType<T>().First();
 
+    /// <summary>
+    /// The deadline is a monotonic (Stopwatch) timestamp, not a wall-clock one: a clock step (NTP correction, VM resume)
+    /// must not stretch or cut a pending call's timeout. DateTime.UtcNow.Ticks is ~6.3e17, a machine's Stopwatch count is
+    /// its uptime in ticks — so a wall-clock deadline cannot hide behind the tolerance below.
+    /// </summary>
+    [Fact]
+    public async Task Timeout_Deadline_IsMonotonic_NotWallClock()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session) { RpcTimeout = TimeSpan.FromSeconds(10) };
+
+        Task<byte[]> pending = hub.RequestRPC(1, Payload, RpcDeliveryMode.ReliableOrdered);
+
+        long stored = PendingDeadlineTimestamp(hub);
+        long budget = (long)(TimeSpan.FromSeconds(10).TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+        long expected = System.Diagnostics.Stopwatch.GetTimestamp() + budget;
+        Assert.InRange(stored, expected - System.Diagnostics.Stopwatch.Frequency, expected + System.Diagnostics.Stopwatch.Frequency);
+
+        hub.CancelPendingCalls(new InvalidOperationException("done"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => pending);
+    }
+
+    /// <summary>
+    /// RPC-ARCH-007 boundary, pinned so the documentation cannot drift from the behavior: the MaxConcurrentIncoming slot is
+    /// held for the whole handler, including every await inside it. Two peers that both fill their slots with handlers
+    /// waiting on a call into the other hub therefore stall until RpcTimeout (documented in Known-Issues; the alternatives
+    /// all change the documented cap semantics).
+    /// </summary>
+    [Fact]
+    public async Task Incoming_SlotIsHeldAcrossTheHandlerAwait()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session) { MaxConcurrentIncoming = 1 };
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.Register(1, async _ =>
+        {
+            started.TrySetResult();
+            await release.Task;
+            return Payload;
+        });
+
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(1u, 1, Payload));
+        await started.Task;
+
+        // The first handler is suspended mid-body and still holds the only slot.
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(2u, 1, Payload));
+        await WaitUntilAsync(() => session.Sent.Count > 0);
+        Assert.Equal(RpcErrorCode.Overloaded, First<ProcedureCallErrorMessage>(session).ErrorCode);
+
+        release.TrySetResult();
+    }
+
+    /// <summary>
+    /// Dispose is claimed atomically. The old check-then-set let several shutdown paths through the guard — the shape a
+    /// server stop produces (listener dispose plus the app's using block) — and each pass disconnected the session again.
+    /// The window is a few instructions wide, so the test runs many rounds of simultaneous callers: at 8 threads a
+    /// non-atomic guard lets a second caller through in nearly every round.
+    /// </summary>
+    [Fact]
+    public void Dispose_ConcurrentCalls_DisconnectOnce()
+    {
+        const int callers = 8;
+        for (int round = 0; round < 200; round++)
+        {
+            var session = new FakeSession();
+            var hub = new TestHub(session);
+            using var start = new Barrier(callers);
+            var threads = new Thread[callers];
+            for (int i = 0; i < threads.Length; i++)
+            {
+                threads[i] = new Thread(() =>
+                {
+                    start.SignalAndWait();
+                    hub.Dispose();
+                });
+            }
+
+            foreach (Thread thread in threads)
+            {
+                thread.Start();
+            }
+
+            foreach (Thread thread in threads)
+            {
+                thread.Join();
+            }
+
+            Assert.Equal(1, session.DisconnectCount);
+        }
+    }
+
+    /// <summary>Reads the single wait entry's deadline through the private table — the deadline is not on the public surface.</summary>
+    static long PendingDeadlineTimestamp(HubBase hub)
+    {
+        var calls = (System.Collections.IEnumerable)typeof(HubBase)
+            .GetField("_pendingCalls", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(hub)!;
+
+        object? entry = null;
+        foreach (object item in calls)
+        {
+            entry = item.GetType().GetProperty("Value")!.GetValue(item);
+        }
+
+        object pendingCall = entry ?? throw new InvalidOperationException("no pending call was registered");
+        var deadline = pendingCall.GetType().GetProperty("DeadlineTimestamp")
+            ?? throw new InvalidOperationException("PendingCall.DeadlineTimestamp is missing");
+        return (long)deadline.GetValue(pendingCall)!;
+    }
+
     // 15 s, matching the other suites: the condition is a fire-and-forget dispatch completing, so under a loaded
     // machine (solution-wide test runs execute three test assemblies at once) a 2 s deadline failed without any
     // product defect. The assertions themselves are unchanged — only the deadline moved.
