@@ -96,6 +96,10 @@ internal sealed class TestHub : HubBase
     /// <summary>Number of inbound handlers this instance has registered — used to prove hubs do not share a table.</summary>
     public int RegisteredHandlerCount => MethodCallActions.Count;
 
+    /// <summary>Publishes a whole table in one step, the way the generated RegisterRpcHandlers does (SetMethodTable path).</summary>
+    public void PublishForTest(Dictionary<int, Func<byte[], Task<byte[]>>> actions, Dictionary<int, RpcDeliveryMode> modes)
+        => SetMethodTable(actions, modes);
+
     /// <summary>Authorization hook injection — when unset, the default (allow all) applies.</summary>
     public Func<int, Task<bool>>? AuthorizeHandler { get; set; }
 

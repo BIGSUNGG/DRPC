@@ -150,6 +150,15 @@ public abstract class HubBase : IHubBase, IDisposable
     volatile bool _disposed;
 
     /// <summary>
+    /// 1 once <see cref="SetMethodTable"/> published the generated inbound table. The generated constructor registers RPC
+    /// handlers in its BODY, while the base constructor has already opened the session (the receive loop starts there), so
+    /// a request that arrives inside that window finds an empty table. A retryable <see cref="RpcErrorCode.Overloaded"/> is
+    /// the truthful answer there — reporting <see cref="RpcErrorCode.UnknownMethod"/> for a method that is about to exist
+    /// makes the caller give up on a call that would have succeeded.
+    /// </summary>
+    int _inboundTablePublished;
+
+    /// <summary>
     /// The maximum wait for an outgoing RPC response. Default 30 seconds. <see cref="Timeout.InfiniteTimeSpan"/>
     /// or a value of 0 or less means unlimited. Expired calls complete with <see cref="TimeoutException"/>.
     /// </summary>
@@ -273,7 +282,20 @@ public abstract class HubBase : IHubBase, IDisposable
 
         // One reference write publishes both tables together; a reader therefore sees the new pair or the old pair.
         Volatile.Write(ref _methodTable, new MethodTable(methodCallActions, methodDeliveryModes));
+
+        // Published only AFTER the table: a request that observes readiness is guaranteed to snapshot the new table.
+        Volatile.Write(ref _inboundTablePublished, 1);
     }
+
+    /// <summary>
+    /// Whether an inbound request may be resolved against <paramref name="table"/>. See <see cref="_inboundTablePublished"/> for
+    /// the constructor window. A hub that registers through the protected dictionaries instead of <see cref="SetMethodTable"/>
+    /// (hand-built hubs, test doubles) counts as ready as soon as its table holds a handler — without that, every such hub
+    /// would answer Overloaded for its whole lifetime. The count read is approximate under concurrent registration, which can
+    /// only pick UnknownMethod over Overloaded for a request that raced the very first Register call.
+    /// </summary>
+    bool IsInboundTableReady(MethodTable table)
+        => Volatile.Read(ref _inboundTablePublished) != 0 || table.Actions.Count > 0;
 
     /// <summary>Sends a one-way request. CallId is fixed at 0 (no wait-table entry).</summary>
     protected async Task SendRPC(int methodId, byte[] parameterData, RpcDeliveryMode mode)
@@ -540,6 +562,9 @@ public abstract class HubBase : IHubBase, IDisposable
         try
         {
             bool oneWay = IsOneWay(message);
+            // Readiness is sampled BEFORE the holder snapshot: SetMethodTable publishes the table first and the flag second, so
+            // "ready" observed here guarantees the snapshot below is the published table, never the pre-registration empty one.
+            bool tableReady = IsInboundTableReady(Volatile.Read(ref _methodTable));
             // One holder snapshot for the whole request: the handler, the response mode and every error answer — including
             // the drain/capacity rejections below — come from the same publication.
             MethodTable table = InboundMethodTable;
@@ -559,6 +584,25 @@ public abstract class HubBase : IHubBase, IDisposable
                     {
                         await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
                             "The hub is draining — no new requests are accepted.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    EndInFlightRequest();
+                }
+
+                return;
+            }
+
+            if (!tableReady)
+            {
+                try
+                {
+                    // Same rejection shape as the drain gate: a one-way request has no response channel, so it is dropped.
+                    if (!oneWay)
+                    {
+                        await SendErrorAsync(message.CallId, RpcErrorCode.Overloaded,
+                            "The hub is still registering its RPC handlers — retry the call.", ResolveMode(table, message.MethodId)).ConfigureAwait(false);
                     }
                 }
                 finally

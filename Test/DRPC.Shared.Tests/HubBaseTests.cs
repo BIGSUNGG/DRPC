@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using Communication.Network.RUDP;
 using DRPC.Shared;
 using DRPC.Shared.Interface;
@@ -301,6 +301,9 @@ public class HubBaseTests
     {
         var session = new FakeSession();
         using var hub = new TestHub(session);
+        // A registered handler is what marks the table as published (hand-built hubs register directly, not through
+        // SetMethodTable) — without it the request is answered Overloaded and the lookup never runs.
+        hub.Register(1, _ => Task.FromResult(Payload));
 
         hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(5u, 4242, Payload));
 
@@ -391,11 +394,46 @@ public class HubBaseTests
         Assert.Empty(session.Sent);
     }
 
+    /// <summary>
+    /// The generated constructor registers handlers in its body, while the base constructor has already opened the session
+    /// (the receive loop starts there). A request arriving inside that window must be told to retry (Overloaded): the method
+    /// exists a moment later, so UnknownMethod would make the caller give up on a call that would have succeeded.
+    /// </summary>
+    [Fact]
+    public async Task Incoming_BeforeHandlersAreRegistered_AnswersOverloaded()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session); // the constructor window: session live, no handler table yet
+
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(5u, 4242, Payload));
+
+        await WaitUntilAsync(() => session.Sent.Count > 0);
+        var error = First<ProcedureCallErrorMessage>(session);
+        Assert.Equal(5u, error.CallId);
+        Assert.Equal(RpcErrorCode.Overloaded, error.ErrorCode);
+        Assert.Contains("registering", error.Message);
+    }
+
+    /// <summary>Publishing an empty table (a contract with no procedures) is still a publication — the answer is UnknownMethod again.</summary>
+    [Fact]
+    public async Task Incoming_AfterEmptyTableIsPublished_AnswersUnknownMethod()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        hub.PublishForTest(new Dictionary<int, Func<byte[], Task<byte[]>>>(), new Dictionary<int, RpcDeliveryMode>());
+
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(5u, 4242, Payload));
+
+        await WaitUntilAsync(() => session.Sent.Count > 0);
+        Assert.Equal(RpcErrorCode.UnknownMethod, First<ProcedureCallErrorMessage>(session).ErrorCode);
+    }
+
     [Fact]
     public async Task Incoming_UnknownMethod_OneWay_IsNotAnswered()
     {
         var session = new FakeSession();
         using var hub = new TestHub(session);
+        hub.Register(1, _ => Task.FromResult(Payload)); // published table, so the request reaches the method lookup
 
         hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessage(0u, 4242, Payload));
         await Task.Delay(100);
