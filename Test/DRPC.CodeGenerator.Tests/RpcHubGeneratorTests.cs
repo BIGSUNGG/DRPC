@@ -956,6 +956,25 @@ public class RpcHubGeneratorTests
     }
 
     [Fact]
+    public void OneWay_stubs_consult_the_receiver_filter_before_they_build_the_payload()
+    {
+        var oneWay = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableUnordered, 5, OneWay = true)] void Note(string text);"));
+
+        Assert.Contains("if (!ShouldSendToPeer(\"Note\"))", oneWay.GeneratedSource);
+
+        // Payload first would make a rejected broadcast allocate; the gate has to come before it.
+        int gate = oneWay.GeneratedSource.IndexOf("if (!ShouldSendToPeer(", StringComparison.Ordinal);
+        Assert.True(gate >= 0);
+        Assert.True(oneWay.GeneratedSource.IndexOf("__WriteParams_", gate, StringComparison.Ordinal) > gate);
+
+        // Round trips never gate: a dropped request would strand the awaiting caller.
+        var roundtrip = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 6)] int Ping();"));
+        Assert.DoesNotContain("ShouldSendToPeer", roundtrip.GeneratedSource);
+    }
+
+    [Fact]
     public void Generated_hub_compiles_with_user_implementations()
     {
         // The MessageProtocol generator is not running here, so no message types are used.

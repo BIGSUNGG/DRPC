@@ -136,4 +136,7 @@ internal sealed class TestHub : HubBase
         => PublishMethodTable(actions, modes, null, usesCallContext: true);
 
     public RpcCallContext CurrentCallContextForTest => CurrentCallContext;
+
+    /// <summary>Exposes the generated-stub receiver-filter hook for the F11 tests.</summary>
+    public bool ShouldSendToPeerForTest(string methodName) => ShouldSendToPeer(methodName);
 }

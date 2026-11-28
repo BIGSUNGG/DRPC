@@ -362,6 +362,11 @@ public abstract class HubBase : IHubBase, IDisposable
     string? _contractHash;
     RpcEndpointOptions? _endpointOptions;
 
+    /// <summary>Hub ids are process-local and monotonic; 0 is never handed out so a filter can treat it as "unknown".</summary>
+    static long s_nextConnectionId;
+
+    readonly long _connectionId = Interlocked.Increment(ref s_nextConnectionId);
+
     /// <summary>
     /// Attaches the endpoint options this hub belongs to — the connect/listen path calls it right after construction, so
     /// the negotiation result lands on <see cref="RpcEndpointOptions.PeerFeatures"/> and
@@ -376,7 +381,53 @@ public abstract class HubBase : IHubBase, IDisposable
         }
 
         _endpointOptions = endpointOptions;
+        Volatile.Write(ref _receiverFilter, endpointOptions.ReceiverFilter);
         endpointOptions.PeerFeatures = PeerFeatures;
+    }
+
+    /// <summary>
+    /// Identifies the connection this hub represents — one hub owns one session, so on a server this is the peer's
+    /// connection and on a client it is the client's own. Process-local, monotonic, stable for the hub's lifetime;
+    /// it is what a <c>ReceiverFilter</c> receives as its first argument.
+    /// </summary>
+    public long ConnectionId => _connectionId;
+
+    Func<long, string, string, bool>? _receiverFilter;
+
+    /// <summary>
+    /// Consults <see cref="RpcEndpointOptions.ReceiverFilter"/> for one outgoing one-way call. Generated stubs call this
+    /// before they build the payload, so a filtered push allocates nothing. No filter (the default) = always send.
+    /// A filter that throws rejects that one call and counts it — it never propagates into the caller's frame.
+    /// </summary>
+    /// <param name="methodName">Contract method name, for the predicate and the drop counter.</param>
+    /// <returns>True when the call should go on the wire.</returns>
+    protected bool ShouldSendToPeer(string methodName)
+    {
+        Func<long, string, string, bool>? filter = Volatile.Read(ref _receiverFilter);
+        if (filter is null)
+        {
+            return true;
+        }
+
+        bool send;
+        try
+        {
+            send = filter(_connectionId, GetType().Name, methodName);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError(
+                $"RPC receiver filter threw for {methodName} on connection {_connectionId}: {ex}");
+            Observability.RpcMetrics.RequestDropped("receiver_filter_error");
+            return false;
+        }
+
+        if (!send)
+        {
+            Observability.RpcMetrics.RequestDropped("receiver_filter");
+        }
+
+        return send;
     }
 
     /// <summary>

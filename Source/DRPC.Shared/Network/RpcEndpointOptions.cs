@@ -28,6 +28,16 @@ public sealed class RpcEndpointOptions
     public IReadOnlyList<RpcEndpoint>? Endpoints { get; set; }
 
     /// <summary>
+    /// Outbound receiver filter for one-way (fire-and-forget) calls: <c>(connection id, hub type name, method name) ->
+    /// send?</c>. It lets a lower layer expose "who receives this push" to an upper layer that owns the interest test
+    /// (UniNet uses it for area-of-interest state replication) without changing any call site: return false and the
+    /// generated stub skips the send. null (default) sends everything, exactly as before. A filter that throws also
+    /// skips the send — a broadcast must never take the whole frame down. This never applies to calls that await a
+    /// response: dropping one would strand the caller.
+    /// </summary>
+    public Func<long, string, string, bool>? ReceiverFilter { get; set; }
+
+    /// <summary>
     /// Backoff between full passes over <see cref="Endpoints"/> (or over the single endpoint). null (default) means
     /// one pass, then the documented <see cref="System.InvalidOperationException"/> — no retry and no waiting, which is
     /// the behavior every existing caller has. Set it to let the client ride out an unreachable host or a restarting

@@ -41,6 +41,11 @@ internal static partial class RpcHubEmitter
         sb.AppendLine($"{indent}public async {asyncReturn} {method.MethodName}Async{typeParams}({method.ParameterDeclarationList()}{ctParam})");
         sb.AppendLine($"{indent}{{");
 
+        if (method.OneWay)
+        {
+            RpcHubEmitter.EmitReceiverFilterGate(sb, method, indent);
+        }
+
         for (int i = 0; i < generic.Instantiations.Count; i++)
         {
             ITypeSymbol[] instantiation = generic.Instantiations[i];

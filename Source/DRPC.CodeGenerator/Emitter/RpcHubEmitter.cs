@@ -336,6 +336,13 @@ internal static partial class RpcHubEmitter
 
         sb.AppendLine($"{indent}public async {asyncReturn} {method.MethodName}Async({method.ParameterDeclarationList()}{ctParam})");
         sb.AppendLine($"{indent}{{");
+
+        if (method.OneWay)
+        {
+            // Receiver filter before the payload: a push nobody should receive must not even be serialized.
+            EmitReceiverFilterGate(sb, method, indent);
+        }
+
         EmitPayloadWrite(sb, indent + "    ", method, args, "__payload");
 
         if (method.OneWay)
@@ -353,6 +360,20 @@ internal static partial class RpcHubEmitter
         }
 
         sb.AppendLine($"{indent}}}");
+        sb.AppendLine();
+    }
+
+    /// <summary>
+    /// Emits the <c>RpcEndpointOptions.ReceiverFilter</c> hook at the top of a one-way stub.
+    /// <c>ShouldSendToPeer</c> already counts the rejection (plain or thrown filter), so the stub just returns: a
+    /// dropped broadcast must stay invisible to the caller.
+    /// </summary>
+    internal static void EmitReceiverFilterGate(StringBuilder sb, MethodMetadata method, string indent)
+    {
+        sb.AppendLine($"{indent}    if (!ShouldSendToPeer(\"{method.MethodName}\"))");
+        sb.AppendLine($"{indent}    {{");
+        sb.AppendLine($"{indent}        return;");
+        sb.AppendLine($"{indent}    }}");
         sb.AppendLine();
     }
 
