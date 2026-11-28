@@ -115,6 +115,10 @@ public static class RpcHost
         var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var peers = new ConcurrentDictionary<THub, byte>();
 
+        // rpc.connections.active tag: the listener knows its own port only ("*" stands for the bound address), while the
+        // client side tags the host:port it actually reached.
+        string serverEndpoint = "*:" + port;
+
         // Graceful-shutdown gate (DrainAsync). The transport exposes no "stop accepting but keep the peers" call —
         // RudpListener.Stop() disposes the net host and disconnects every peer — so the accept loop keeps running and
         // new channels are refused here instead (disposed unused, never turned into a hub).
@@ -137,15 +141,25 @@ public static class RpcHost
                 hub.AttachEndpointOptions(endpointOptions);
             }
 
-            peers.TryAdd(hub, 0);
-            hub.Disconnected += () => peers.TryRemove(hub, out _);
+            if (peers.TryAdd(hub, 0))
+            {
+                Shared.Observability.RpcMetrics.ConnectionsActiveDelta(1, serverEndpoint);
+            }
+
+            hub.Disconnected += () =>
+            {
+                if (peers.TryRemove(hub, out _))
+                {
+                    Shared.Observability.RpcMetrics.ConnectionsActiveDelta(-1, serverEndpoint);
+                }
+            };
 
             // A peer that died in the accept→subscribe window (dropped mid session setup)
             // never gets a disconnect event (fires once per hub lifetime). If not evicted here
             // it lingers in peers until Stop, inflating ActiveConnectionCount.
-            if (hub.IsDisconnected)
+            if (hub.IsDisconnected && peers.TryRemove(hub, out _))
             {
-                peers.TryRemove(hub, out _);
+                Shared.Observability.RpcMetrics.ConnectionsActiveDelta(-1, serverEndpoint);
             }
 
             if (onConnected is null)
@@ -179,7 +193,15 @@ public static class RpcHost
                 hub.Dispose();
             }
 
+            // A hub that never raised Disconnected would keep its gauge increment alive after the peer table is
+            // dropped, so the tail is released in one go instead of one decrement per hub.
+            int remaining = peers.Count;
             peers.Clear();
+            if (remaining > 0)
+            {
+                Shared.Observability.RpcMetrics.ConnectionsActiveDelta(-remaining, serverEndpoint);
+            }
+
             stopped.TrySetResult(true);
         }
 

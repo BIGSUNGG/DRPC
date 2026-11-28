@@ -751,17 +751,26 @@ public abstract class HubBase : IHubBase, IDisposable
                 EnsureTimeoutTimer();
             }
 
-            if (PeerFeatures != RpcPeerFeatures.None)
+            try
             {
-                // Negotiated: the V2 layout carries the id the peer can cancel and the deadline it must respect.
-                await _session.SendAsync(
-                    new ProcedureCallRequestMessageV2(callId, methodId, parameterData, ComputeWireDeadline(timeout)),
-                    mode.ToSendOptions()).ConfigureAwait(false);
+                if (PeerFeatures != RpcPeerFeatures.None)
+                {
+                    // Negotiated: the V2 layout carries the id the peer can cancel and the deadline it must respect.
+                    await _session.SendAsync(
+                        new ProcedureCallRequestMessageV2(callId, methodId, parameterData, ComputeWireDeadline(timeout)),
+                        mode.ToSendOptions()).ConfigureAwait(false);
+                }
+                else
+                {
+                    var request = new ProcedureCallRequestMessage(callId, methodId, parameterData);
+                    await _session.SendAsync(request, mode.ToSendOptions()).ConfigureAwait(false);
+                }
             }
-            else
+            catch
             {
-                var request = new ProcedureCallRequestMessage(callId, methodId, parameterData);
-                await _session.SendAsync(request, mode.ToSendOptions()).ConfigureAwait(false);
+                // The caller keeps seeing the exception; the metric records that the request never left this process.
+                Observability.RpcMetrics.CallFailed(MetricHubName, "send_failed");
+                throw;
             }
 
             return await waitResponse.Task.ConfigureAwait(false);
@@ -988,6 +997,16 @@ public abstract class HubBase : IHubBase, IDisposable
     protected async Task ProcessRequestAsync(RequestEnvelope envelope)
     {
         CallState? callState = null;
+
+        // F01: the metric locals live outside the try so the single finally reports every exit path. They stay empty
+        // (and allocate nothing) while no listener is attached, because RpcMetrics.Enabled is one static field read.
+        string metricsHub = string.Empty;
+        string metricsMethod = string.Empty;
+        long metricsStarted = 0;
+        System.Diagnostics.Activity? metricsActivity = null;
+        string? metricsStatus = null;
+        string? metricsCode = null;
+
         try
         {
             bool oneWay = envelope.CallId == 0;
@@ -1006,6 +1025,7 @@ public abstract class HubBase : IHubBase, IDisposable
 
             if (Volatile.Read(ref _draining) != 0)
             {
+                Observability.RpcMetrics.RequestDropped("draining");
                 try
                 {
                     // Draining refuses new work: a one-way request has no response channel, so it is dropped.
@@ -1025,6 +1045,7 @@ public abstract class HubBase : IHubBase, IDisposable
 
             if (!tableReady)
             {
+                Observability.RpcMetrics.RequestDropped("table_not_ready");
                 try
                 {
                     // Same rejection shape as the drain gate: a one-way request has no response channel, so it is dropped.
@@ -1066,6 +1087,7 @@ public abstract class HubBase : IHubBase, IDisposable
 
                 if (!slotHeld && !gateSkipped)
                 {
+                    Observability.RpcMetrics.RequestDropped("overloaded");
                     try
                     {
                         if (!oneWay)
@@ -1088,6 +1110,8 @@ public abstract class HubBase : IHubBase, IDisposable
                 // Authorization — decided before the method lookup so even the existence of a rejected method is not revealed.
                 if (!await AuthorizeRequestAsync(envelope.MethodId).ConfigureAwait(false))
                 {
+                    Observability.RpcMetrics.RequestDropped("unauthorized");
+
                     if (!oneWay)
                     {
                         await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.PermissionDenied,
@@ -1102,6 +1126,8 @@ public abstract class HubBase : IHubBase, IDisposable
                 // (the snapshot was taken at the top, before the gate wait)
                 if (!table.Actions.TryGetValue(envelope.MethodId, out Func<byte[], Task<byte[]>>? action) || action is null)
                 {
+                    Observability.RpcMetrics.RequestDropped("unknown_method");
+
                     if (!oneWay)
                     {
                         await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.UnknownMethod,
@@ -1117,6 +1143,8 @@ public abstract class HubBase : IHubBase, IDisposable
                 if (callState is { Expired: true })
                 {
                     // The budget was already gone on arrival: the handler never runs, the call is answered once.
+                    Observability.RpcMetrics.RequestDropped("deadline_expired");
+
                     if (!oneWay)
                     {
                         await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.Timeout,
@@ -1124,6 +1152,21 @@ public abstract class HubBase : IHubBase, IDisposable
                     }
 
                     return;
+                }
+
+                // Both listeners are checked: a trace collector alone must still get the per-call activity, a metric
+                // collector alone the counters. Each RpcMetrics entry point then no-ops for the one it does not own.
+                if (Observability.RpcMetrics.Enabled || Observability.RpcMetrics.ActivitySource.HasListeners())
+                {
+                    metricsHub = MetricHubName;
+                    metricsMethod = MethodNameOf(table, envelope.MethodId);
+                    metricsStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                    metricsActivity = Observability.RpcMetrics.StartCall(
+                        metricsHub,
+                        metricsMethod,
+                        System.Diagnostics.Activity.Current?.Context ?? default);
+                    Observability.RpcMetrics.CallStarted(metricsHub);
+                    Observability.RpcMetrics.CallActiveDelta(1, metricsHub);
                 }
 
                 byte[] result;
@@ -1152,16 +1195,21 @@ public abstract class HubBase : IHubBase, IDisposable
 
                 if (!oneWay)
                 {
-                    await _session.SendAsync(new ProcedureCallResponseMessage(envelope.ResponseCallId, result), mode.ToSendOptions())
+                    await SendOrRecordAsync(new ProcedureCallResponseMessage(envelope.ResponseCallId, result), mode, metricsHub)
                         .ConfigureAwait(false);
                 }
+
+                metricsStatus = "ok";
             }
             catch (OperationCanceledException) when (callState is { } cancelled && cancelled.Source.IsCancellationRequested)
             {
                 // Exactly one answer either way — it usually arrives after the caller already gave up waiting.
+                int code = Volatile.Read(ref cancelled.RemoteCancelled) != 0 ? RpcErrorCode.Cancelled : RpcErrorCode.Timeout;
+                metricsStatus = code == RpcErrorCode.Cancelled ? "cancelled" : "error";
+                metricsCode = MetricsCode(code);
+
                 if (!oneWay)
                 {
-                    int code = Volatile.Read(ref cancelled.RemoteCancelled) != 0 ? RpcErrorCode.Cancelled : RpcErrorCode.Timeout;
                     string text = code == RpcErrorCode.Cancelled
                         ? "The call was cancelled by the caller."
                         : "The call exceeded its deadline.";
@@ -1172,6 +1220,9 @@ public abstract class HubBase : IHubBase, IDisposable
             catch (RpcValidationFailedException ex)
             {
                 // Validation rejection is an expected outcome (not an implementation bug) — error response only. One-way has no response channel, so it is skipped.
+                metricsStatus = "error";
+                metricsCode = MetricsCode(RpcErrorCode.ValidationFailed);
+
                 if (!oneWay)
                 {
                     await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.ValidationFailed, ex.Message, ResolveMode(table, envelope.MethodId)).ConfigureAwait(false);
@@ -1181,6 +1232,8 @@ public abstract class HubBase : IHubBase, IDisposable
             {
                 // Server-side observation — always logged regardless of whether/how it is sent remotely (no console dependency — Trace only).
                 System.Diagnostics.Trace.TraceError($"RPC method {envelope.MethodId} (call {envelope.ResponseCallId}) unhandled: {ex}");
+                metricsStatus = "error";
+                metricsCode = MetricsCode(RpcErrorCode.Unhandled);
 
                 if (oneWay)
                 {
@@ -1202,6 +1255,34 @@ public abstract class HubBase : IHubBase, IDisposable
             }
             finally
             {
+                if (metricsStatus is not null)
+                {
+                    double elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - metricsStarted)
+                        * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    Observability.RpcMetrics.CallDuration(elapsedMs, metricsHub, metricsMethod);
+                    Observability.RpcMetrics.CallCompleted(metricsHub, metricsStatus);
+                    Observability.RpcMetrics.CallActiveDelta(-1, metricsHub);
+
+                    if (metricsCode is not null)
+                    {
+                        Observability.RpcMetrics.CallFailed(metricsHub, metricsCode);
+                    }
+
+                    if (metricsActivity is not null)
+                    {
+                        if (metricsStatus == "ok")
+                        {
+                            metricsActivity.SetStatus(System.Diagnostics.ActivityStatusCode.Ok);
+                        }
+                        else
+                        {
+                            metricsActivity.SetStatus(System.Diagnostics.ActivityStatusCode.Error, metricsCode);
+                        }
+
+                        metricsActivity.Dispose();
+                    }
+                }
+
                 EndInFlightRequest();
 
                 if (slotHeld)
@@ -1247,7 +1328,35 @@ public abstract class HubBase : IHubBase, IDisposable
     protected virtual Task<bool> AuthorizeRequestAsync(int methodId) => Task.FromResult(true);
 
     Task SendErrorAsync(uint callId, int errorCode, string message, RpcDeliveryMode mode)
-        => _session.SendAsync(new ProcedureCallErrorMessage(callId, errorCode, message), mode.ToSendOptions());
+        => SendOrRecordAsync(new ProcedureCallErrorMessage(callId, errorCode, message), mode, MetricHubName);
+
+    /// <summary>
+    /// Sends an answer for a received call and records a delivery failure as <c>rpc.calls.failed{code=send_failed}</c> plus
+    /// one Trace entry. The exception is swallowed on purpose: the answer cannot be delivered anyway (the caller runs into
+    /// its own timeout) and rethrowing would only make the dispatch catch answer the same error a second time.
+    /// </summary>
+    async Task SendOrRecordAsync(object message, RpcDeliveryMode mode, string hubForMetrics)
+    {
+        try
+        {
+            await _session.SendAsync(message, mode.ToSendOptions()).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            if (hubForMetrics.Length > 0)
+            {
+                Observability.RpcMetrics.CallFailed(hubForMetrics, "send_failed");
+            }
+
+            System.Diagnostics.Trace.TraceError($"RPC answer send failed ({message.GetType().Name}): {ex}");
+        }
+    }
+
+    /// <summary>The hub's simple type name — the <c>hub</c> metric tag. The runtime caches it for non-generic types.</summary>
+    string MetricHubName => GetType().Name;
+
+    /// <summary>The wire error code as a decimal tag value: bounded, stable and unambiguous.</summary>
+    static string MetricsCode(int code) => code.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>Delivers response bytes to the waiting call. Responses with no wait entry (late or duplicate) are discarded.</summary>
     public void OnReceiveRPCResponseMessage(ProcedureCallResponseMessage message)

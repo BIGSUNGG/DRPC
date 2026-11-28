@@ -78,6 +78,45 @@ public class RudpLoopbackTests
     }
 
     [Fact]
+    public async Task Listening_endpoint_reports_active_connections_in_the_gauge()
+    {
+        int port = NextPort();
+        string endpoint = "*:" + port;
+        long[] active = { 0 };
+
+        using var meter = new System.Diagnostics.Metrics.MeterListener();
+        meter.InstrumentPublished = (instrument, target) =>
+        {
+            if (instrument.Meter.Name == "DRPC" && instrument.Name == "rpc.connections.active")
+            {
+                target.EnableMeasurementEvents(instrument);
+            }
+        };
+        meter.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+        {
+            foreach (KeyValuePair<string, object?> tag in tags)
+            {
+                if (tag.Key == "endpoint" && (string?)tag.Value == endpoint)
+                {
+                    Interlocked.Add(ref active[0], value);
+                }
+            }
+        });
+        meter.Start();
+
+        await using RpcListenHandle handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+        using E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
+
+        // The gauge increment lands on the accept path, one per hub the listener holds.
+        await WaitUntilAsync(() => Interlocked.Read(ref active[0]) == 1);
+
+        client.Dispose();
+
+        await WaitUntilAsync(() => Interlocked.Read(ref active[0]) == 0);
+        Assert.Equal(0, handle.ActiveConnectionCount);
+    }
+
+    [Fact]
     public async Task Unreliable_override_void_call_is_answered()
     {
         var (_, client, handle) = await PairAsync();

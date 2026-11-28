@@ -100,6 +100,11 @@ internal sealed class TestHub : HubBase
     public void PublishForTest(Dictionary<int, Func<byte[], Task<byte[]>>> actions, Dictionary<int, RpcDeliveryMode> modes)
         => SetMethodTable(actions, modes);
 
+    /// <summary>Publishes a whole table with its method names, the way a generated RegisterRpcHandlers does (PublishMethodTable path).</summary>
+    public void PublishNamedForTest(Dictionary<int, Func<byte[], Task<byte[]>>> actions, Dictionary<int, RpcDeliveryMode> modes,
+        Dictionary<int, string> names)
+        => PublishMethodTable(actions, modes, names, usesCallContext: false);
+
     /// <summary>Publishes a contract descriptor the way a generated RegisterRpcHandlers does (PublishContract path, which also sends the hello).</summary>
     public void PublishContractForTest(string contractDescriptor) => PublishContract(contractDescriptor);
 
