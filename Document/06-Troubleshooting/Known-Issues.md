@@ -37,10 +37,11 @@ methodId 만 지정하려면 **명명 인자**를 쓴다: `[RemoteProcedure(meth
 타입 파라미터 슬롯별 허용 타입을 **사전 선언**한 메서드에 한해 제네릭 계약이 동작한다(선언된 타입 인자만 —
 미선언 타입 인자는 컴파일 `DRPCGEN008`·런타임 스텁 throw, `where` 제약 미지원은 `DRPCGEN009`).
 즉 막히는 것은 "제네릭 자체"가 아니라 **선언 없는 제네릭 호출**이다([[../01-Overview/Feature-Spec|Feature-Spec]] F12).
-`byte[]`·배열·`List<T>` 는 **non-null** 이어야 한다(null 이면 NRE). `string` 매개변수는 예외다: 계약이 `string`(비-nullable)이면
-피어가 보낸 길이 접두사 `-1`(null)을 생성된 리더가 `string.Empty` 로 정규화하므로 구현은 절대 null 을 받지 않는다.
-null 을 구분해야 하면 계약을 `string?` 로 선언한다(그때만 null 이 그대로 전달된다). 반환값은 정규화하지 않는다 —
-`default(string)` 은 여전히 null 로 왕복한다. DTO 안의 필드는 MessageProtocol 규칙을 그대로 따른다.
+`byte[]`·배열·`List<T>` 는 **non-null** 이어야 한다(null 이면 NRE). `string` 은 예외다: 계약이 `string`(비-nullable)이면
+피어가 보낸 길이 접두사 `-1`(null)을 생성된 리더가 `string.Empty` 로 정규화하므로 구현도 호출자도 절대 null 을 받지 않는다.
+**반환값도 같다** — `__ReadReturn_*` 은 호출자 쪽에서 피어가 만든 응답 바이트를 읽으므로 같은 피어 공급 값이고, 배열·`List<T>`·`T?`
+분기의 원소도 같은 규칙을 따른다. null 을 구분해야 하면 계약을 `string?` 로 선언한다(그때만 null 이 그대로 전달된다 —
+반환도 동일). DTO 안의 필드는 MessageProtocol 규칙을 그대로 따른다.
 
 ### `MaxConcurrentIncoming` 은 처리 중에 바꾸지 않는다
 

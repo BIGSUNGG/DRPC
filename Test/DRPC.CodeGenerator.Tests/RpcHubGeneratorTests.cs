@@ -776,6 +776,25 @@ public class RpcHubGeneratorTests
         Assert.DoesNotContain("maybe = __rd.ReadString() ?? string.Empty;", result.GeneratedSource);
     }
 
+    [Fact]
+    public void String_return_read_normalizes_peer_null_unless_the_contract_is_nullable()
+    {
+        // The return path is peer-supplied too: __ReadReturn_* runs on the caller and decodes the response payload the peer
+        // wrote, so a non-nullable `string` return takes the same rule as a parameter (an explicitly nullable `string?`
+        // keeps the null). The documented behavior used to say the opposite for returns, which let a peer null through.
+        var result = GeneratorHarness.Run("#nullable enable\n" + GeneratorHarness.ClientHub(
+            """
+            [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 7)]
+            string Name();
+
+            [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 8)]
+            string? MaybeName();
+            """));
+
+        Assert.Contains("__result = __rd.ReadString() ?? string.Empty;", result.GeneratedSource);
+        Assert.Contains("__result = __rd.ReadString()!;", result.GeneratedSource);
+    }
+
     // ── Diagnostics ───────────────────────────────────────────────────────────
 
     [Fact]

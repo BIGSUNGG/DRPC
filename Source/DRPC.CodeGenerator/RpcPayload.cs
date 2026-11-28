@@ -159,9 +159,12 @@ internal static class RpcPayload
     }
 
     /// <summary>
-    /// Reads a value from the reader (<c>__rd</c>) into <paramref name="target"/>. <paramref name="peerSupplied"/> is true
-    /// for bytes a peer wrote (parameters, and the elements inside them) and false for a return value read back from the
-    /// local implementation.
+    /// Reads a value from the reader (<c>__rd</c>) into <paramref name="target"/>. Everything <c>EmitRead</c> decodes comes
+    /// from a peer: parameters on the callee side, and — on the caller side, from the response bytes — return values too.
+    /// <paramref name="peerSupplied"/> therefore stays true end to end and is propagated into every nested branch (array,
+    /// nullable, list) so an element never loses the peer-value rule that its container had. It is kept explicit rather than
+    /// dropped: the read site is where "this value can be null because a peer wrote it" is decided, and a second local-read
+    /// use would flip it (only <c>false</c> keeps a <c>default(string)</c> as null).
     /// </summary>
     public static void EmitRead(StringBuilder sb, string indent, ITypeSymbol type, string target, bool declare,
         AttributeReferences references, int depth, bool peerSupplied = true)
@@ -182,10 +185,9 @@ internal static class RpcPayload
         if (type.SpecialType == SpecialType.System_String)
         {
             // MessageProtocol's ReadString() returns null for the -1 length prefix any peer can send. The old `!` only
-            // silenced the compiler: the null landed in a non-nullable parameter and the implementation NREd on it — a
-            // peer-triggerable fault reported as Unhandled. Only an explicitly nullable `string?` keeps null; its contract
-            // already says the caller must handle it. A return value is never peer-supplied (the local implementation
-            // produced it), so `default(string)` still round-trips as null there.
+            // silenced the compiler: the null landed in a non-nullable slot and the receiver NREd on it — a peer-triggerable
+            // fault reported as Unhandled. A non-nullable `string` (parameter or return value alike) is normalized to
+            // string.Empty; only an explicitly nullable `string?` keeps null, because its contract already says so.
             string suffix = !peerSupplied || type.NullableAnnotation == NullableAnnotation.Annotated ? "!" : " ?? string.Empty";
             sb.AppendLine($"{indent}{target} = {Rd}.ReadString(){suffix};");
             return;
@@ -215,7 +217,7 @@ internal static class RpcPayload
             sb.AppendLine($"{indent}{target} = new {elementType}[__length{depth}];");
             sb.AppendLine($"{indent}for (int __i{depth} = 0; __i{depth} < __length{depth}; __i{depth}++)");
             sb.AppendLine($"{indent}{{");
-            EmitRead(sb, indent + "    ", array.ElementType, $"{target}[__i{depth}]", false, references, depth + 1);
+            EmitRead(sb, indent + "    ", array.ElementType, $"{target}[__i{depth}]", false, references, depth + 1, peerSupplied);
             sb.AppendLine($"{indent}}}");
             return;
         }
@@ -224,7 +226,7 @@ internal static class RpcPayload
         {
             sb.AppendLine($"{indent}if ({Rd}.ReadBoolean())");
             sb.AppendLine($"{indent}{{");
-            EmitRead(sb, indent + "    ", nullable.TypeArguments[0], $"__raw{depth}", true, references, depth + 1);
+            EmitRead(sb, indent + "    ", nullable.TypeArguments[0], $"__raw{depth}", true, references, depth + 1, peerSupplied);
             sb.AppendLine($"{indent}    {target} = __raw{depth};");
             sb.AppendLine($"{indent}}}");
             return;
@@ -238,7 +240,7 @@ internal static class RpcPayload
             sb.AppendLine($"{indent}{target} = new {type.ToDisplayString(Qualified)}(__length{depth});");
             sb.AppendLine($"{indent}for (int __i{depth} = 0; __i{depth} < __length{depth}; __i{depth}++)");
             sb.AppendLine($"{indent}{{");
-            EmitRead(sb, indent + "    ", element!, $"__item{depth}", true, references, depth + 1);
+            EmitRead(sb, indent + "    ", element!, $"__item{depth}", true, references, depth + 1, peerSupplied);
             sb.AppendLine($"{indent}    {target}.Add(__item{depth});");
             sb.AppendLine($"{indent}}}");
             return;

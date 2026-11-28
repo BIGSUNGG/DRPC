@@ -104,6 +104,21 @@ public interface IServerProcedures : IServerProcedureDeclarations
     /// </summary>
     [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 19)]
     int TextLength(string text);
+
+    /// <summary>
+    /// The return-path counterpart of <see cref="TextLength"/>: the caller decodes the peer's response payload, so a
+    /// non-nullable `string` return is normalized to `string.Empty` exactly like a parameter.
+    /// </summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 20)]
+    string NullText();
+
+    /// <summary>`List<string>` return whose elements are null — the nested branch inherits the peer-value rule.</summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 21)]
+    List<string> NullTexts();
+
+    /// <summary>An explicitly nullable `string?` return keeps the null the peer sent.</summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 22)]
+    string? MaybeText();
 }
 
 public interface IClientProcedures : IClientProcedureDeclarations
@@ -257,6 +272,13 @@ public partial class E2EServerHub : ServerHub<IServerProcedures, IClientProcedur
         => Task.FromResult(values.Count(static value => value.HasValue));
 
     private partial Task<int> TextLength_Implementation(string text) => Task.FromResult(text.Length);
+
+    // Misbehaving implementations (or hand-built senders) can put null on the wire for a `string` return.
+    private partial Task<string> NullText_Implementation() => Task.FromResult<string>(null!);
+
+    private partial Task<List<string>> NullTexts_Implementation() => Task.FromResult(new List<string> { null!, "x" });
+
+    private partial Task<string?> MaybeText_Implementation() => Task.FromResult<string?>(null);
 }
 
 /// <summary>

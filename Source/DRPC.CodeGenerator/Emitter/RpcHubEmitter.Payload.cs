@@ -89,7 +89,9 @@ internal static partial class RpcHubEmitter
             sb.AppendLine($"{indent}static {returnType} {ReadReturn(method)}(byte[] __data)");
             sb.AppendLine($"{indent}{{");
             sb.AppendLine($"{indent}    var __rd = {ReaderCtor};");
-            RpcPayload.EmitRead(sb, indent + "    ", method.ReturnType, "__result", declare: true, method.References, depth: 1, peerSupplied: false);
+            // Caller side of __ReadReturn: __data is the peer's response payload, so a non-nullable string return is
+            // normalized exactly like a parameter (peerSupplied stays true).
+            RpcPayload.EmitRead(sb, indent + "    ", method.ReturnType, "__result", declare: true, method.References, depth: 1, peerSupplied: true);
             sb.AppendLine($"{indent}    return __result;");
             sb.AppendLine($"{indent}}}");
             sb.AppendLine();

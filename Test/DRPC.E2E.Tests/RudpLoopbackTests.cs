@@ -469,7 +469,8 @@ public class RudpLoopbackTests
         await using var _ = handle;
 
         Assert.Equal(0, await Within(client.GetDefaultAsync<int>()));
-        Assert.Null(await Within(client.GetDefaultAsync<string>()));
+        // SEC-001 return path: a non-nullable `string` return is normalized, so the peer's null arrives as empty.
+        Assert.Equal(string.Empty, await Within(client.GetDefaultAsync<string>()));
         client.Dispose();
     }
 
@@ -492,7 +493,8 @@ public class RudpLoopbackTests
         await using var _ = handle;
 
         Assert.Equal(0, await Within(client.BlendAsync<int, float, Order>(1.5f, new Order { Item = "x" })));
-        Assert.Null(await Within(client.BlendAsync<string, double, ChatLine>(2.5, new ShoutChatLine { Text = "y" })));
+        // T1 closes to a non-nullable `string`: normalized like any other return (SEC-001 return path).
+        Assert.Equal(string.Empty, await Within(client.BlendAsync<string, double, ChatLine>(2.5, new ShoutChatLine { Text = "y" })));
 
         await WaitUntilAsync(() => E2EServerHub.ReceivedGeneric.Contains("Blend:Single:Single:Order:Order"));
         // The derived type sent as T3=ChatLine arrives intact (group polymorphism preserved).
@@ -652,6 +654,34 @@ public class RudpLoopbackTests
         // the implementation's text.Length NREs and the caller only sees Unhandled.
         Assert.Equal(0, await Within(client.TextLengthAsync(null!)));
         Assert.Equal(5, await Within(client.TextLengthAsync("hello")));
+        client.Dispose();
+    }
+
+    [Fact]
+    public async Task Peer_null_string_return_reaches_the_caller_as_empty()
+    {
+        var (_, client, handle) = await PairAsync();
+        await using var _ = handle;
+
+        // methodId 20 = NullText(). __ReadReturn_* decodes the PEER's response payload on the caller, so a non-nullable
+        // `string` return takes the same rule as a parameter: the peer's null arrives as string.Empty instead of putting
+        // null into a non-nullable slot (which the caller could only have discovered as an NRE later).
+        Assert.Equal(string.Empty, await Within(client.NullTextAsync()));
+
+        // methodId 22 = MaybeText(): `string?` keeps null — its contract already tells the caller to expect it.
+        Assert.Null(await Within(client.MaybeTextAsync()));
+        client.Dispose();
+    }
+
+    [Fact]
+    public async Task Peer_null_string_return_elements_reach_the_caller_as_empty()
+    {
+        var (_, client, handle) = await PairAsync();
+        await using var _ = handle;
+
+        // methodId 21 = NullTexts(): the array/list/nullable branches inherit the peer-value rule, so an element read out
+        // of a decoded collection is normalized too (the asymmetry this test pins was the review finding).
+        Assert.Equal(new[] { string.Empty, "x" }, await Within(client.NullTextsAsync()));
         client.Dispose();
     }
 
