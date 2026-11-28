@@ -1,0 +1,67 @@
+---
+project: DS_RPC
+type: reference
+status: stable
+tags: [reference, observability, metrics, opentelemetry]
+updated: 2026-11-29
+---
+
+# Observability — DRPC 계측 이름표
+
+`Source/DRPC.Shared/Observability/RpcMetrics.cs` 가 `Meter("DRPC")` 와 `ActivitySource("DRPC")` 를 **각각 하나씩** 만든다.
+리스너가 없으면 계측 지점은 `Meter.Enabled` / `ActivitySource.HasListeners()` 검사만 하고 끝나므로 비용은 사실상 0이다.
+OpenTelemetry 등 어떤 수집기든 이름만 구독하면 된다.
+
+## 카운터·히스토그램
+
+| 계측 | 계기 종류 | 단위 | 태그 | 의미 |
+| --- | --- | --- | --- | --- |
+| `rpc.calls.started` | Counter | 건 | `hub` | 수신 호출 디스패치 시작(거절 전 단계 통과) |
+| `rpc.calls.completed` | Counter | 건 | `hub`, `status` | 종료. `status` = `ok`·`cancelled`·`error` |
+| `rpc.calls.failed` | Counter | 건 | `hub`, `code` | 실패. `code` = `RpcErrorCode` 값(십진 문자열) 또는 `send_failed` |
+| `rpc.requests.dropped` | Counter | 건 | `reason` | 디스패치 전 거절·폐기 |
+| `rpc.call.duration` | Histogram | ms | `hub`, `method` | 수신 호출 처리 시간(시작~응답 결정) |
+| `rpc.calls.active` | UpDownCounter | 건 | `hub` | 진행 중 수신 호출(+1 시작 / -1 종료) |
+| `rpc.connections.active` | UpDownCounter | 건 | `endpoint` | 살아있는 연결. 서버는 `*:<port>`(리스너는 자기 호스트를 모른다), 클라이언트는 실제 접속 `host:port` |
+| `rpc.peer.contract_mismatch` | Counter | 건 | — | hello 버전·해시 불일치(R2-F04). 호출은 계속 허용된다 |
+
+`rpc.requests.dropped` 의 `reason` 값: `draining`(그레이스풀 종료), `table_not_ready`(등록표 게시 전), `overloaded`(`MaxConcurrentIncoming` 초과·슬롯 고갈), `unauthorized`(`AuthorizeRequestAsync` 거부), `unknown_method`(등록되지 않은 MethodId), `deadline_expired`(도착 시점에 예산 소진), `receiver_filter`(수신자 필터가 거절), `receiver_filter_error`(필터가 예외).
+
+## 태그와 카디널리티 상한
+
+- `hub` — 허브 **타입 단순명**(`GetType().Name`, 예: `GameServerHub`). 애플리케이션이 선언한 허브 타입 수가 곧 상한이다.
+- `method` — 계약 **메서드명**(생성기가 게시한 이름표, 없으면 `#<methodId>`). 허브당 계약 메서드 수가 상한.
+- `endpoint` — `host:port` 문자열. 접속한 서버 수(= 후보 목록 크기)가 상한이며, 실행 중 값이 바뀌지 않는다.
+- **금지**: 매개변수 값·CallId·플레이어 id·경로처럼 매 호출 달라지는 문자열은 태그로 쓰지 않는다. 카디널리티가 무한히 늘어나 수집기에서 시계열이 폭발한다. 그런 값은 Activity 속성이나 로그로 보낸다.
+- 태그 조합 상한은 대략 `허브 수 × (계약 메서드 수 + status/code/기본값)` 이다. 허브 100개·허브당 메서드 100개면 최악 10,000 계열이고, 실제로는 사용된 조합만 생성된다.
+
+## Activity
+
+수신 호출 1건 = Activity 1개(`ActivityKind.Server`, 표시 이름 `{HubType}.{MethodName}`). 태그는 `hub`·`method`, 종료 시 `ActivityStatusCode`(`Ok` 또는 `Error`)를 남긴다.
+메시지에 부모 컨텍스트가 있으면 `ActivityContext` 를 링크로 붙인다(송신 측 계측이 없는 현재 버전에서는 대부분 `Activity.Current` 가 비어 있다).
+핸들러 예외는 Activity 에 상태로 기록되고, 와이어 동작은 기존 오류 응답 경로 그대로다(동작 변경 없음).
+
+## 구독 예시
+
+```csharp
+using var meterListener = new MeterListener
+{
+    InstrumentPublished = (instrument, listener) =>
+    {
+        if (instrument.Meter.Name == "DRPC")
+        {
+            listener.EnableMeasurementEvents(instrument);
+        }
+    }
+};
+meterListener.SetMeasurementEventCallback<long>((instrument, value, tags, state) =>
+    Console.WriteLine($"{instrument.Name} {value} {string.Join(",", tags)}"));
+meterListener.Start();
+```
+
+테스트에서 리스너를 붙이면 계측 대상 경로가 할당하게 되므로 [[../03-Reference/Performance|Performance]] 의 할당 예산 게이트와
+같은 프로세스에서 돌리지 않는다(현 저장소는 `DisableParallelization = true` 컬렉션으로 분리한다).
+
+## 관련
+
+- [[../03-Reference/Public-API|Public-API]] · [[../03-Reference/Configuration|Configuration]] · [[../03-Reference/Performance|Performance]]

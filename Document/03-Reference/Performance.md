@@ -81,6 +81,8 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*HubBenchmarks
 - `Generated stub payload path`(`GeneratedStubPayloadBenchmarks`) — 생성 스텁과 같은 방식(`MessageBufferWriter` 생성→쓰기→`ToArray` 1회 복사)으로 payload 를 **매 호출 새로 만들어** `RequestRPC`/`SendRPC` 하는 경로. payload 3 B·1 KB·100 KB(`[Params]`, 100 KB 는 LOH 경계 초과)
 - `Cancel token roundtrip`(`CancelTokenRoundtripBenchmarks`) — 같은 루프백 왕복을 `CancellationToken.None` 과 실제 토큰(재사용 `CancellationTokenSource`, 취소 안 함)으로 비교(`[Params(false, true)]`) — 호출당 등록/해지 비용 분리
 
+- **2026-11-29 (라운드 2)** — 계측·협상·수신자 필터 추가 후에도 할당 예산 게이트는 그대로 통과한다(one-way 48 B·roundtrip 528 B·cancellable roundtrip 624 B·수신 디스패치 160 B·pending 상한 528 B). 리스너가 없으면 계측 지점은 `Meter.Enabled`/`ActivitySource.HasListeners()` 검사뿐이고, hello 는 연결당 1회, 수신자 필터는 one-way 송신마다 delegate 1회(설정했을 때만)다. 취소·예산 경로도 `AsyncLocal` 쓰기를 `CallContext = true` 허브로 한정해 기본 핫패스 할당을 늘리지 않았다.
+
 ## 읽는 법
 
 - 역사 기준선의 왕복 384B = 요청/응답 메시지 객체 2 + TCS + 등록 해지 등 런타임 필수 할당. 10차(v2.9.1)의 중간 배열 제거 전에는 변환기 경로가 여기에 +배열 1건이었음.

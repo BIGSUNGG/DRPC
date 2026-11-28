@@ -233,6 +233,7 @@ Remote and local failures surface as exceptions on the calling side:
 | `Overloaded` | 5 | `RpcFaultException` | Peer's `MaxConcurrentIncoming` exceeded, the peer is draining for shutdown, or the peer is still registering its RPC handlers (retry — the constructor window) |
 | `PermissionDenied` | 6 | `RpcFaultException` | Peer's `AuthorizeRequestAsync` denied the call |
 | `ValidationFailed` | 7 | `RpcFaultException` | Peer's `_Validate` gate rejected the call |
+| `Cancelled` | 8 | `RpcFaultException` | Peer-cancelled in-flight call (round 2 cancel propagation). A spent deadline answers `Timeout` (3) instead |
 
 ```csharp
 try
@@ -304,7 +305,7 @@ Snapshot BuildSnapshot();
 
 Unset (`-1`) inherits the hub default. Note the expiry scanner ticks at 1 Hz — sub-second `RpcTimeout` values can fire up to ~1 s late.
 
-**Cancellation.** Every round-trip stub accepts a trailing `CancellationToken`. Cancelling ends the wait immediately and frees the call slot; late responses are ignored and the session stays reusable. The request is **not recalled** — the remote implementation still runs to completion.
+**Cancellation.** Every round-trip stub accepts a trailing `CancellationToken`. Cancelling ends the wait immediately and frees the call slot; late responses are ignored and the session stays reusable. A peer that negotiated `Cancellation` (round 2) also cancels the remote handler's token; peers without it still run the remote implementation to completion.
 
 ```csharp
 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
@@ -363,6 +364,14 @@ using var client = await RpcClient.ConnectAsync(host, port, key,
     channel => new GameClientHub(h => HubSessionFactory.CreateRudpSession(channel, h, queue)));
 ```
 
+### Round 2: negotiation, deadline budget, observability, failover, receiver filter
+
+- **Contract negotiation.** Generated hubs publish a contract descriptor at the end of `RegisterRpcHandlers()` and immediately send a hello (`RpcPeerHelloMessage`, id 3; the answer is id 4). Features activate on the **intersection** of `FeatureFlags`: `Cancellation` (0x1), `DeadlineBudget` (0x2) — read the result from `RpcEndpointOptions.PeerFeatures`. A version or hash mismatch is non-fatal (`rpc.peer.contract_mismatch` counter + one trace warning) unless `RpcEndpointOptions.RejectContractMismatch = true`. Peers that never send a hello behave exactly as before: every feature off, V1 messages. Hand-composed hubs that skip `PublishContract` are such peers by design.
+- **Cancel propagation.** `[RemoteProcedure(..., CallContext = true)]` appends `RpcCallContext rpcCallContext` (`CallId`, `CancellationToken`, `Deadline`) to the `_Implementation` declaration. It is not a payload parameter, so `MethodId`, the contract hash and `_Validate` stay untouched, and existing methods keep their signatures. Cancelling the caller token ends the local wait and sends exactly one `ProcedureCallCancelMessage` when the feature is negotiated; the peer cancels the handler token and answers exactly once — `Cancelled` (8), or `Timeout` (3) when the budget was already spent (the handler never runs). Only an explicit per-call budget (`TimeoutMs` or the `timeout` argument) travels on the wire as `DeadlineUnixMs` in the V2 request (id 5); `hub.RpcTimeout` stays local.
+- **Observability.** `DRPC.Shared.Observability.RpcMetrics` owns one `Meter("DRPC")` and one `ActivitySource("DRPC")`: `rpc.calls.started`, `rpc.calls.completed` (`status`), `rpc.calls.failed` (`code`), `rpc.requests.dropped` (`reason`), `rpc.call.duration` (`hub`,`method`), `rpc.calls.active`, `rpc.connections.active` (`endpoint`), `rpc.peer.contract_mismatch`. Never tag parameter values or call ids — cardinality. One Activity per inbound call (`ActivityKind.Server`, display name `{Hub}.{Method}`). With no listener attached the sites only run `Enabled`/`HasListeners()` checks.
+- **Multi-endpoint failover.** `RpcEndpointOptions.Endpoints` (ordered `RpcEndpoint(host, port)` values) plus `RpcEndpointOptions.ReconnectPolicy` (`Communication.Shared.Reconnect.ReconnectPolicy`: `InitialDelay`, `MaxDelay`, `Multiplier`, `JitterFactor`, `MaxAttempts`, `NextDelay(attempt)`). `RpcClient.CurrentEndpoint` reports the candidate that accepted. With no policy you get the previous single attempt and `InvalidOperationException`.
+- **Receiver filter.** `RpcEndpointOptions.ReceiverFilter = (connectionId, hubName, methodName) => bool` gates **one-way** sends before serialization; `HubBase.ConnectionId` identifies the connection (server: the peer; client: itself). `false` skips the send and increments `rpc.requests.dropped{reason=receiver_filter}`; a throwing predicate skips only that send (`receiver_filter_error`). Round trips are never filtered — dropping one would strand the caller. Generated one-way stubs call `ShouldSendToPeer("<method>")` first; the interest decision itself (grid, cull distance) belongs to the layer above (UniNet).
+
 ### Manual hub composition
 
 The generated `ConnectAsync`/`ListenAsync` wiring covers the common path. Drop to `RpcClient`/`RpcHost` when you need something it doesn't express — a scalar connect budget or accept cap without building an `RpcEndpointOptions`, a custom session queue policy (`MessageQueueOptions`), or constructing hubs through your own DI/factory.
@@ -409,6 +418,7 @@ await using var handle = await RpcHost.ListenAsync<GameServerHub>(9050, 100, "se
 - **TemplateSource (F10) is NOT implemented** — there is no scaffold template (`dotnet new`-style project templates do not exist yet).
 - Expiry scanning is 1 Hz: sub-second timeout budgets can fire up to ~1 s late.
 - One-way call failures are silent by design (no response channel).
+- Round-2 features (cancel propagation, deadline budget) are active only between peers that both negotiate them; a legacy peer silently keeps the V1 path.
 - A collection length prefix is validated before any allocation, in three ordered steps: (1) a negative count is always rejected; (2) collections of **reference** element types (`[Message]` objects, `string`, nested arrays/`List<T>`) also get an absolute count cap of 2^20 (`1048576`), because their per-element heap cost (an 8-byte reference plus an object header) is decoupled from payload bytes; (3) every collection must satisfy `count × minimum wire bytes ≤ remaining payload` (`bool`/`byte`/`sbyte` = 1, `char`/`short`/`ushort` = 2, `int`/`uint`/`float` = 4, `long`/`ulong`/`double` = 8, `decimal` = 16, `string` = 4, `Nullable<T>` = 1, arrays and `List<T>` = 4, `[Message]` = 1 because the MessageProtocol generated serializer always writes its header byte first). Value-element collections have **no** count cap, so a legal maximum frame carrying more than 2^20 of them (e.g. 1M+ `bool`s) is accepted. `byte[]` is not covered by this guard — its length is bounded by the existing `EnsureRemaining` frame check. Violations throw `InvalidDataException`, which surfaces as `Unhandled` (1) on the caller; one-way calls are dropped (no response channel).
 - Wire payload format is one-way encoded — no cross-version compatibility promise.
 - Generic type constraints (`where T :`) unsupported; overload sets unsupported.

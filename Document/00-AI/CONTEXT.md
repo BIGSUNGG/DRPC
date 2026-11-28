@@ -3,18 +3,20 @@ project: DS_RPC
 type: context
 status: stable
 tags: [ai, context]
-updated: 2026-11-28
+updated: 2026-11-29
 ---
 
 # CONTEXT — 에이전트 진입점
 
 재구축 중인 DS_RPC 저장소. 작업 시작 시 이 문서를 먼저 읽는다.
 
-## 현 상태 (2026-09-22)
+## 현 상태 (2026-11-29)
 
-- **재구축 F1–F9·F11·F12·F13·F14 구현 완료.** `Source/` 5개 패키지(Attribute·Shared·CodeGenerator·Client·Server), `Sandbox/` 3개, `Test/` 3계층(238개 통과 — 100 생성기·83 Shared·55 E2E) + 벤치마크 1(DRPC.Benchmarks, [[../03-Reference/Performance|Performance]] 기준선).
-- 형제 스택은 **NuGet 안정판만** 참조한다(`MessageProtocol` **3.2.2**(2026-11-28 채택 — RPC-ARCH-001; 직전 3.2.1 은 2026-09-22 채택 — v3.6.0 형제 채택, 빌드·144 테스트·RUDP 와이어 E2E 호환 확인), `Communication.Network.RUDP.*`·`Communication.Shared` **2.8.0**(2026-11-28 채택 — RPC-ARCH-001 핀 상향; 직전 2.7.1 은 2026-09-22 채택 — 2.7.0 패치) — 이력: MP 3.1.0(KI-43 충돌 판정 게이트 완결·`MessageProtocol` 단일 설치로 CodeGenerator nuspec 의존성 전파), Comm 2.7.0(RUDP TLS TargetHost 이름 전용 매칭 옵트인 전환[`RpcEndpointOptions.TlsAllowNameOnlyCertificateMatch` 신설, fail-closed·옵트인 시 만료 인증서 거부] + 2.6.0 DTLS 송신 풀링·세마포어 폐기·폴링 백오프·TCP null-host 검증 통일 포함) — CRC32c 무결성·흐름제어·프레임 상한·ConnectTimeout·끊김 래치 재생 + **DTLS 1.2 패킷 암호화(F13)** 포함) — 형제 저장소 프로젝트 참조·하드 경로 없음.
+- **재구축 F1–F9·F11·F12·F13·F14 구현 완료.** `Source/` 5개 패키지(Attribute·Shared·CodeGenerator·Client·Server), `Sandbox/` 3개, `Test/` 3계층(**284개 통과 — 106 생성기·111 Shared·67 E2E**) + 벤치마크 1(DRPC.Benchmarks, [[../03-Reference/Performance|Performance]] 기준선).
+- 형제 스택은 **NuGet 안정판만** 참조한다(`MessageProtocol` **3.2.2**(2026-11-28 채택 — RPC-ARCH-001; 직전 3.2.1 은 2026-09-22 채택 — v3.6.0 형제 채택, 빌드·144 테스트·RUDP 와이어 E2E 호환 확인), `Communication.Network.RUDP.*`·`Communication.Shared` **2.9.0**(2026-11-29 채택 — 라운드 2 F10 이 `Communication.Shared.Reconnect.ReconnectPolicy` 를 소비; 직전 2.8.0 은 2026-11-28 채택 — RPC-ARCH-001 핀 상향, 그 전 2.7.1 은 2026-09-22 채택 — 2.7.0 패치) — 이력: MP 3.1.0(KI-43 충돌 판정 게이트 완결·`MessageProtocol` 단일 설치로 CodeGenerator nuspec 의존성 전파), Comm 2.7.0(RUDP TLS TargetHost 이름 전용 매칭 옵트인 전환[`RpcEndpointOptions.TlsAllowNameOnlyCertificateMatch` 신설, fail-closed·옵트인 시 만료 인증서 거부] + 2.6.0 DTLS 송신 풀링·세마포어 폐기·폴링 백오프·TCP null-host 검증 통일 포함) — CRC32c 무결성·흐름제어·프레임 상한·ConnectTimeout·끊김 래치 재생 + **DTLS 1.2 패킷 암호화(F13)** 포함) — 형제 저장소 프로젝트 참조·하드 경로 없음.
 - **감사 라운드 1 완료(2026-11-28, `audit/round1`)**: RPC-ARCH-001 핀 상향(MP 3.2.2·Comm 2.8.0)과 평문 기본 경로 옵션(`RpcEndpointOptions.AllowInsecurePlaintextDefaults`, 기본 true = 기존 동작), Release 경고 6→0. 상세는 [[../_meta/Changelog|Changelog]].
+- **감사 라운드 2 완료(2026-11-29, `feature/round2`)** — F04 피어 계약·기능 협상(hello/ack id 3·4, `RpcContract`), F02 취소·데드라인 예산 전파(V2 요청 id 5·취소 id 6·`RpcCallContext`), F01 관측성(`Meter("DRPC")`·`ActivitySource("DRPC")`), F10 다중 엔드포인트·재접속 정책, F11 수신자 필터 훅(`RpcEndpointOptions.ReceiverFilter` — UniNet 관심도 연동 예정). 전부 add-only 공개 표면이고 기존 와이어 레이아웃은 불변이다. 이름표·태그·카디널리티 상한은 [[../03-Reference/Observability|Observability]], 옵션 사용법은 [[../03-Reference/Configuration|Configuration]], 커밋·게이트는 [[../_meta/Changelog|Changelog]].
+- **번호 충돌 주의**: 감사 라운드 항목 번호(`F01`·`F02`·`F04`·`F10`·`F11`)는 **라운드 라벨**이며 [[../01-Overview/Feature-Spec|Feature-Spec]] 로드맵의 `F…` 번호와 무관하다(예: 로드맵 F10 = TemplateSource — 여전히 미구현).
 - 저장소 루트 솔루션은 `DRPC.slnx`.
 - `IHubBase` DIM(`NotifyDisconnected(reason, DisconnectReason)`)은 **Unity 6 IL2CPP 실기에서 동작 확인** — 추상 선언 전환 불필요, 근거·한계·재검증 트리거는 [[../03-Reference/IL2CPP-Verification|IL2CPP-Verification]].
 - 빌드·테스트는 **`-c Release`** 를 쓴다. `Debug` 는 언어 서버가 생성기 DLL 을 점유해 복사가 실패할 수 있다([[../06-Troubleshooting/Known-Issues|Known-Issues]]).

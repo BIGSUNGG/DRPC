@@ -8,6 +8,22 @@ updated: 2026-11-29
 
 # Changelog
 
+## 2026-11-29 — 라운드 2 기능 추가 (F04 계약 협상 · F02 취소/예산 · F01 관측성 · F10 다중 엔드포인트 · F11 수신자 필터)
+
+브랜치 `feature/round2`(main `1138d92` 에서 분기). 항목별 커밋 1개, 되돌리면 실패하는 회귀 테스트를 동반한다.
+**불변 조건**: 기존 공개 시그니처 유지(추가·옵션 오버로드만), 기존 와이어 레이아웃 무변경(신규 메시지 id 3–6 으로만 확장).
+
+| 항목 | 커밋 | 내용 |
+| --- | --- | --- |
+| F04 | `78bad53` | 피어 hello/ack(id 3·4), `RpcContract`(Version 2·FNV-1a 64 해시), 기능 교집합(`Cancellation`·`DeadlineBudget`), 불일치 카운터·Trace·`RejectContractMismatch`, `PeerFeatures`·`AttachEndpointOptions`, 생성기 `PublishContract`/`PublishMethodTable`. hello 없는 구버전 피어 경로 고정 테스트 포함 |
+| F02 | `ebd718f` | V2 요청(id 5)·취소(id 6)·`RpcCallContext`(CallContext 옵트인), 송신 취소 → 로컬 종료 + cancel 1회, 수신 예산 CTS·예산 0 즉시 `Timeout`, 취소 응답 정확 1회·슬롯 회수, `RpcErrorCode.Cancelled`(8) |
+| F01 | `b349ae2` | 수신 계측 지점(Meter·ActivitySource), `rpc.calls.*`·`rpc.call.duration`·`rpc.requests.dropped`·`rpc.connections.active`, RpcHost 연결 게이지, Observability 레퍼런스 문서 신설 |
+| F10 | `b54996a` | `RpcEndpoint`·`Endpoints`·`ReconnectPolicy`(COM 2.9.0 타입 그대로 소비), 후보 순회·백오프·취소 가능 대기·`RpcClient.CurrentEndpoint`, 클라이언트 `endpoint` 태그 |
+| F11 | `a92f01f` | `RpcEndpointOptions.ReceiverFilter`·`HubBase.ConnectionId`·`ShouldSendToPeer` 생성기 게이트. 기본 null = 기존 브로드캐스트 불변, 필터 예외는 그 1건만 미전송 + 카운터 |
+
+핀: `CommunicationPackageVersion` **2.8.0 → 2.9.0** (`ReconnectPolicy` 게시분 채택, 좌표사 지시). `MessageProtocolPackageVersion` 은 3.2.2 유지.
+게이트: `dotnet build DRPC.slnx -c Release --no-incremental` 경고 0/오류 0, `dotnet test DRPC.slnx -c Release --no-build` **284 통과**(106 생성기 / 111 단위 / 67 E2E)·실패 0·건너뜀 0(직전 244 에서 증가).
+
 ## 3.7.0 — 2026-11-29 릴리스 (Round 1 감사 개선)
 
 `v3.7.0` 태그로 게시. 라운드 1 감사에서 확정한 7개 결함(ARCH-001·002·003·004·007, SEC-001, PERF-001)과 Release 빌드 경고 6건을 수정했고, 형제 패키지 핀을 `MessageProtocol` 3.2.2 · `Communication.*` 2.8.0 으로 올렸다. 공개 표면은 **추가만** 있다(`RpcEndpointOptions.AllowInsecurePlaintextDefaults`, 선택 인자 추가 — 소비자 재컴파일 필요). 동작 변경 2건: 비-nullable `string` 반환은 피어가 null 을 보내도 `string.Empty` 로 정규화(계약 위반 방지), `MaxConnections = 0` 은 전송에 `int.MaxValue` 로 매핑(Communication 2.8.0 의 `?? 1000` 해석 회피). 게이트: `dotnet build DRPC.slnx -c Release --no-incremental` 경고 0/오류 0, `dotnet test DRPC.slnx -c Release --no-build` 244 통과/0 실패.

@@ -86,6 +86,18 @@ DRPC.Shared  HubBase ── ISession.SendAsync(msg, RudpSendOptions) ──▶ C
 - 서버: `RpcHost.ListenAsync` → `RudpListener.Start` → 수락마다 허브 1개(peer 추적). 핸들 `Dispose()` 시
   리스너 Stop + peer 허브 Dispose + `ListenTask` 완료(취소로도 완료 — 레거시 미관찰 이슈 해소).
 
+## 라운드 2 확장 (F04·F02·F01·F10·F11)
+
+**계약 협상 (F04)** — 생성된 `RegisterRpcHandlers()` 는 등록표 게시 직후 `PublishContract(descriptor)` 를 호출한다. descriptor 는 두 계약 선언 인터페이스 전체의 `MethodId=시그니처해시` 를 정렬 집계한 문자열이고, 허브가 이를 FNV-1a 64 로 16 hex 해시로 만든다. 게시 시 `RpcPeerHelloMessage`(id 3)를 보내고 상대 hello 에는 `RpcPeerHelloAckMessage`(id 4)로 답한다. 양쪽 `FeatureFlags` 의 **교집합**만 활성화되고 `RpcEndpointOptions.PeerFeatures` 로 읽힌다. 버전·해시 불일치는 호출을 막지 않고 카운터(`rpc.peer.contract_mismatch`)와 Trace 1회로만 남기며, `RejectContractMismatch = true` 일 때만 접속을 끊는다. hello 는 `PublishContract` 를 호출한 허브만 보내므로, hello 가 없는 구버전 피어와는 V1 경로 그대로 통신한다(기다리지 않는다 — 미수신 = 기능 전부 비활성).
+
+**취소·예산 (F02)** — `Cancellation`/`DeadlineBudget` 이 협상된 쌍에서만 V2 요청(id 5)을 쓴다. 송신 측은 로컬 대기를 먼저 끝낸 뒤 cancel(id 6)을 **1회** 보낸다(PendingCall 제거가 코얼레싱 지점이라 중복 전송이 없다). 수신 측은 `DeadlineUnixMs` 로 `CancellationTokenSource` 를 만들고 cancel 도착 시 취소한다. 예산이 이미 0 이면 핸들러를 실행하지 않고 `Timeout` 으로 답한다. 응답은 **정확히 1회** — 피어 취소로 끝난 호출은 `Cancelled`(8) 오류이고 슬롯은 반드시 회수된다. 핸들러는 `CallContext = true` 로 `RpcCallContext` 를 받는데, 이 값은 디스패치 델리게이트 시그니처를 바꾸지 않기 위해 AsyncLocal 주변 컨텍스트로 전달된다.
+
+**관측성 (F01)** — `Meter("DRPC")`/`ActivitySource("DRPC")` 하나씩. 수신 디스패치가 시작·완료·오류·거절 지점에서 계측하고, 리스너가 없으면 `Enabled`/`HasListeners` 검사만 하고 끝난다. 이름표·태그·카디널리티 상한은 [[../03-Reference/Observability|Observability]].
+
+**장애 조치 (F10)** — 클라이언트가 후보 목록을 순서대로 시도하고, 전부 실패하면 `ReconnectPolicy.NextDelay` 로 대기 후 반복한다. 와이어 무변경, 재시도 루프는 DRPC 소유.
+
+**수신자 필터 (F11)** — one-way 송신 직전 `ReceiverFilter` 판정. 기본 `null` 은 기존 브로드캐스트와 완전히 동일하고, 판정은 페이로드 직렬화 이전에 이뤄진다.
+
 ## 관련
 
 - [[../01-Overview/Feature-Spec|Feature-Spec]] · [[../03-Reference/Public-API|Public-API]] · [[../05-Decisions/0002-async-only-delivery-and-payload|ADR-0002]]

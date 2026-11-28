@@ -3,7 +3,7 @@ project: DS_RPC
 type: reference
 status: stable
 tags: [reference, api, packages, nuget]
-updated: 2026-11-28
+updated: 2026-11-29
 ---
 
 # Public-API — 재구축 3.5.0
@@ -17,7 +17,7 @@ updated: 2026-11-28
 | 프로퍼티 | 값 | 패키지 |
 | --------- | ----- | -------- |
 | `MessageProtocolPackageVersion` | `3.2.2` | `MessageProtocol`(런타임, GenericMessage 포함 — `MessageProtocol.CodeGenerator` 는 nuspec 의존성 전파로 동반 설치, analyzers/dotnet/cs 동봉은 3.1.0 부터 폐지) |
-| `CommunicationPackageVersion` | `2.8.0` | `Communication.Shared`, `Communication.Network.RUDP.{Shared,Client,Server}` |
+| `CommunicationPackageVersion` | `2.9.0` | `Communication.Shared`, `Communication.Network.RUDP.{Shared,Client,Server}` (라운드 2 에서 2.8.0 → 2.9.0 — `ReconnectPolicy`·`ReconnectingConnector<T>` 게시분 채택) |
 
 저장소 자체는 어떤 형제 프로젝트 경로도 참조하지 않는다(`Source/Sandbox/Test`의 csproj에서 `ProjectReference` 가
 `../../DS_…` 로 가는 경우 없음 — 계약 확인 항목). DRPC 패키지 자체 버전은 릴리스 태그(`v*`)가 권위 — 현재 **3.7.0**(Round 1 감사 — MP 3.2.2·Communication 2.8.0 핀, add-only 공개 표면; 직전 3.6.0 은 MP 3.2.1·Communication 2.7.1 채택, minor).
@@ -117,6 +117,14 @@ public abstract class ServerHub<TSPD, TCPD> : HubBase<TSPD, TCPD> { /* 위와 �
 | `protected virtual Task<bool> AuthorizeRequestAsync(int methodId)` | 호출 권한 검증 훯(기본 전부 허용). 서버 허브 override 로 메서드별 권한 검사 — 거부 시 non-one-way 는 `PermissionDenied` 오류, one-way 는 drop. 등록표 조회 전에 판정(메서드 존재 노출 없음) |
 | `protected Task ProcessRequestAsync(ProcedureCallRequestMessage message)` | 수신 요청 디스패치(예외 방화벽 포함). 테스트 이중 관측용 시임 — 사용자 코드 직접 호출 비대상(생성 스텁도 호출하지 않는다) |
 | `protected void SetMethodTable(Dictionary<int, Func<byte[], Task<byte[]>>> methodCallActions, Dictionary<int, RpcDeliveryMode> methodDeliveryModes)` | 생성된 수신 등록표(`MethodCallActions`/`MethodDeliveryModes`)를 **한 단계로 게시** — 완성된 표로 교체(병합 아님)하므로 수신 스레드가 부분 구축 상태를 관측하지 않는다. 생성 `RegisterRpcHandlers()` 가 호출. null 인자는 `ArgumentNullException` |
+| `long ConnectionId { get; }` | 이 허브가 나타내는 연결 id — 허브 하나가 세션 하나를 소유하므로 서버에서는 피어 연결, 클라이언트에서는 자기 연결이다. 프로세스 로컬 단조 증가, 수명 동안 불변, 0 미사용. 수신자 필터의 첫 인자(R2-F11) |
+| `void AttachEndpointOptions(RpcEndpointOptions endpointOptions)` | 옵션을 허브에 붙이는 런타임 배선 — 생성된 `ConnectAsync`/`ListenAsync` 가 허브 생성 직후 호출한다. 수동 조립에서만 직접 호출 필요. `PeerFeatures` 를 채우고 수신자 필터를 등록한다(null 이면 `ArgumentNullException`) |
+| `protected void PublishContract(string contractDescriptor)` | 이 허브의 계약 선언과 피어 hello(id 3) 송신. 생성 `RegisterRpcHandlers()` 가 호출. 호출하지 않는 허브는 구버전 피어와 동일하게 동작(hello 없음 = 기능 전부 비활성) |
+| `protected void PublishMethodTable(Dictionary<int, Func<byte[], Task<byte[]>>> actions, Dictionary<int, RpcDeliveryMode> modes, Dictionary<int, string>? methodNames, bool usesCallContext)` | `SetMethodTable` 의 확장 게시 — 메서드 이름표(메트릭 `method` 태그)와 `RpcCallContext` 사용 여부를 함께 게시한다. 생성 코드 전용 |
+| `protected bool ShouldSendToPeer(string methodName)` | 생성된 one-way 스텁이 호출하는 수신자 판정. 필터 없으면 항상 true(동작 불변) |
+| `protected RpcCallContext CurrentCallContext { get; }` | 진행 중 수신 호출의 컨텍스트(`CallId`·`CancellationToken`·`Deadline`). 생성 스텁이 핸들러에 전달 |
+| `protected Task ProcessRequestAsync(RequestEnvelope envelope)` | 취소·예산을 실은 디스패치 시임(V1 오버로드는 그대로 유지). 테스트 이중 관측용 |
+| `int PendingCallCount { get; }` · `int InFlightRequestCount { get; }` | 대기 중 outgoing 호출 수 · 진행 중 수신 요청 수(진단·누수 확인) |
 | `int MaxPendingCalls { get; set; }` | 기본 **256**. 0 = 무제한(이전 기본 동작 복원). 응답 대기 중 outgoing 호출 상한 — 도달 시 새 호출은 즉시 `InvalidOperationException`(fail-fast). 검사·등록 경쟁으로 순간적 초과 가능(근사 강제) |
 | `Task<bool> DrainAsync(TimeSpan timeout, CancellationToken cancellationToken = default)` | 그레이스풀 종료: 새 수신 요청 거부(non-one-way 는 `Overloaded`, one-way 는 폐기) 후 **진행 중 핸들러가 끝날 때까지 대기**. true = 전부 완료, false = 타임아웃(핸들러는 취소되지 않음). 단방향 래치 — 한 번 시작한 허브는 남은 수명 동안 새 요청을 받지 않는다. 음수 타임아웃(무한 제외)은 `ArgumentOutOfRangeException` |
 | `event Action? Disconnected` | 끊김 1회(대기 호출은 이미 실패 처리된 뒤) |
@@ -167,6 +175,69 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | `DRPC.Shared.Network.HubSessionFactory` | `IMessageConverter Converter`, `ISession CreateRudpSession(IMessageChannel, IHubBase)`, 오버로드 `CreateRudpSession(IMessageChannel, IHubBase, MessageQueueOptions?)`(FrameTimeout·MaxFrameLength 등 세션 큐 정책 — 형제 제안 P3), `RudpTransportOptions CreateTransportOptions(string? connectionKey, int connectTimeoutMs = 0, int maxConnections = 0, bool enableCrc32c = false, RudpTlsOptions? tls = null, int disconnectTimeoutMs = 0, bool allowInsecurePlaintextDefaults = true)`(각 0/false/null=미설정·음수 거부; `disconnectTimeoutMs`·`allowInsecurePlaintextDefaults` 는 **마지막 선택 인자**라 기존 호출처는 무변경 호환; `maxConnections = 0` 은 전송 옵션에 `int.MaxValue` 를 실어 무제한 유지(전송의 기본값 1000 을 쓰지 않는다 — `null` 은 2.8.0 에서 `?? 1000` 으로 해석된다)) |
 | `DRPC.Shared.Network.RpcDeliveryMap` | `RudpSendOptions ToSendOptions(this RpcDeliveryMode)` — DRPC↔RUDP 열거형 유일한 대응 지점 |
 
+## 라운드 2 추가 표면 (F04·F02·F01·F10·F11)
+
+라운드 2 는 **추가만** 한다 — 기존 공개 시그니처와 기존 와이어 레이아웃은 불변이고, 확장은 신규 메시지 id 3–6 으로만 이뤄진다.
+
+### 신규 와이어 메시지 (`Source/DRPC.Shared/Message/`, `MessageKind.Standalone`, Category1)
+
+| id | 타입 | 필드 | 용도 |
+| --- | --- | --- | --- |
+| 3 | `RpcPeerHelloMessage` | `int ContractVersion`, `uint FeatureFlags`, `string ContractHash` | 연결 직후 계약 인사 |
+| 4 | `RpcPeerHelloAckMessage` | 동일 | 인사 응답 |
+| 5 | `ProcedureCallRequestMessageV2` | `long CallId`, `int MethodId`, `byte[] ParameterData`, `long DeadlineUnixMs` | 취소·예산을 실은 요청(`DeadlineUnixMs = 0` → 무제한) |
+| 6 | `ProcedureCallCancelMessage` | `long CallId` | 진행 중 호출 취소 |
+
+기존 V1 요청(id 0)·응답(1)·오류(2) 레이아웃은 그대로이며, 협상이 비활성이면 V1 이 나간다.
+
+### 피어 계약 협상 (F04)
+
+| 표면 | 의미 |
+| --- | --- |
+| `RpcContract.Version` | 계약 레이아웃 버전 상수(현재 `2`) |
+| `RpcPeerFeatures` · `RpcContract.LocalFeatures` | 기능 비트 — `Cancellation`(0x1), `DeadlineBudget`(0x2) |
+| `RpcContract.ComputeHash(string)` | 16 hex 계약 해시(FNV-1a 64) |
+| `RpcEndpointOptions.PeerFeatures` | 협상 결과(양쪽 교집합). hello 이전이거나 구버전 피어면 `None` |
+| `RpcEndpointOptions.RejectContractMismatch` | 기본 `false` = 버전·해시 불일치여도 **호출 허용** + `rpc.peer.contract_mismatch` 카운터 + Trace 경고 1회. `true` 면 불일치 시 접속을 끊는다 |
+| `IHubBase.OnReceivePeerHelloMessage/…AckMessage` | 새 수신 진입점 — 빈 본문 DIM 이라 기존 구현체 수정 불필요 |
+
+계약 해시는 **두 계약 선언 인터페이스 전체**(수신·송신 MethodId + 시그니처 해시, 정렬 집계)를 덮는다. 한쪽만 해싱하면 모든 쌍이 불일치로 판정되기 때문이다. hello 는 `PublishContract` 를 호출한 허브만 보낸다.
+
+### 취소·예산 (F02, 협상 활성 시에만)
+
+| 표면 | 의미 |
+| --- | --- |
+| `readonly struct RpcCallContext { long CallId; CancellationToken CancellationToken; DateTimeOffset? Deadline; }` | 핸들러가 받는 선택적 추가 매개변수 |
+| `[RemoteProcedure(..., CallContext = true)]` | 계약 메서드가 컨텍스트를 원한다는 표시. 생성기는 `_Implementation` 선언 끝에 `RpcCallContext rpcCallContext` 를 붙이고 호출 시 `CurrentCallContext` 를 넘긴다. 와이어·MethodId·계약 해시 영향 없음(컨텍스트는 페이로드가 아니다) |
+| `RpcErrorCode.Cancelled` (8) | 피어 취소로 끝난 호출의 오류 코드 |
+
+동작: 송신 취소 → 로컬 대기 즉시 종료 + (협상 활성 시) cancel 1회 전송. 수신 V2 → 남은 예산으로 CTS 생성, 예산이 이미 0 이면 핸들러를 실행하지 않고 `Timeout` 응답. 취소로 끝난 호출도 응답은 **정확히 1회**, 슬롯은 회수된다. 와이어 deadline 은 **명시적 per-call 타임아웃**(`TimeoutMs` 또는 호출 인자)만 싣는다 — 허브 기본 `RpcTimeout` 은 로컬 판정에 남겨 핫패스 할당을 늘리지 않는다.
+
+### 다중 엔드포인트·장애 조치 (F10)
+
+| 표면 | 의미 |
+| --- | --- |
+| `readonly record struct RpcEndpoint(string Host, int Port)` | 접속 후보 주소 |
+| `RpcEndpointOptions.Endpoints` | 후보 목록(순서 = 우선순위). `null`/빈 목록이면 인자 `host`/`port` 단일 경로 그대로 |
+| `RpcEndpointOptions.ReconnectPolicy` | 후보 전체를 한 번 도는 라운드 사이 백오프(`Communication.Shared.Reconnect.ReconnectPolicy` 타입 그대로 소비). `null`(기본) = 1회 시도 후 기존 `InvalidOperationException` |
+| `RpcClient.CurrentEndpoint` | 마지막 성공 후보(정적 — 접속 표면이 정적) |
+
+와이어 무변경. 재시도 루프는 DRPC 가 직접 구현했고, 동시 접속 호출은 **정책 루프만** 게이트로 직렬화해 중복 루프를 막는다(정책 없는 기존 경로는 게이트를 잡지 않아 동작·예외가 그대로다).
+
+### 수신자 필터 (F11)
+
+| 표면 | 의미 |
+| --- | --- |
+| `RpcEndpointOptions.ReceiverFilter` | `Func<long connectionId, string hubName, string methodName, bool>` — one-way 송신 직전 판정. `null`(기본) = 전부 전송하던 기존 브로드캐스트 그대로 |
+| `HubBase.ConnectionId` | 이 허브가 나타내는 연결 id(프로세스 로컬 단조 증가, 0 미사용) |
+| `HubBase.ShouldSendToPeer(string methodName)` (protected) | 생성 스텁이 호출하는 판정. 거절 시 `rpc.requests.dropped{reason=receiver_filter}`, 필터 예외 시 그 1건만 미전송 + `reason=receiver_filter_error` + Trace |
+
+적용 범위는 **one-way(응답 없는) 송신만**이다. 응답을 기다리는 호출을 게이트하면 호출자가 매달리므로 제외했다. 판정은 페이로드 직렬화 이전에 이뤄져 버려질 푸시는 할당 0. 판정 근거(컬 거리·그리드 등)는 상위 계층 소관이며 RPC 는 "누가 받을지" 훅만 제공한다 — UniNet 관심도 복제가 이 훅을 소비할 예정.
+
+### 관측성 (F01)
+
+계측 이름표·태그·카디널리티 상한은 [[../03-Reference/Observability|Observability]] 가 단일 사실원이다.
+
 ## 오류 모델
 
 와이어 오류는 `DRPC.Shared.RpcFaultException`(`CallId`, `ErrorCode`, 메시지=원문)으로 관찰된다.
@@ -187,10 +258,11 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | `Overloaded` | 5 | `MaxConcurrentIncoming` 초과 또는 드레인 중 신규 요청 (와이어) |
 | `PermissionDenied` | 6 | `AuthorizeRequestAsync` 훅이 요청 거부 (와이어) |
 | `ValidationFailed` | 7 | `_Validate` false 로 `_Implementation` 호출 거부 (와이어, F14) |
+| `Cancelled` | 8 | 피어의 취소 메시지로 중단된 in-flight 호출 (와이어, R2-F02). 예산 만료는 `Timeout`(3) |
 | `Timeout` | 3 | 호출 측 `TimeoutException` — 와이어 코드로는 전송되지 않음 |
 | `Disconnected` | 4 | 호출 측 `InvalidOperationException` — 와이어 코드로는 전송되지 않음 |
 
-수신 디스패치: `DRPC.Shared.DRPCMessageHandler : MessageHandler`(3개 메시지 타입 라우팅 + 세션 끊김을 허브로 연결).
+수신 디스패치: `DRPC.Shared.DRPCMessageHandler : MessageHandler`(7개 메시지 타입 라우팅 — V1 요청/응답/오류 + hello/helloAck + V2 요청 + 취소 + 세션 끊김을 허브로 연결).
 
 ## 진단
 
@@ -214,7 +286,7 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 
 ```powershell
 dotnet build DRPC.slnx -c Release        # 5 라이브러리 + Sandbox 3 + Test 3
-dotnet test  DRPC.slnx -c Release        # 227개 통과 (98 생성기 / 76 단위 / 53 E2E RUDP 루프백)
+dotnet test  DRPC.slnx -c Release        # 284개 통과 (106 생성기 / 111 단위 / 67 E2E RUDP 루프백)
 ```
 
 `Debug` 로 CLI 빌드하면 Roslyn 언어 서버가 `DRPC.CodeGenerator.dll`(bin/Debug) 을 점유해 복사가 실패할 수 있다 —
@@ -222,4 +294,4 @@ CLI 는 `Release` 를 쓴다([[../06-Troubleshooting/Known-Issues|Known-Issues]]
 
 ## 관련
 
-- [[../02-Architecture/Overview|Architecture Overview]] · [[../04-Guides/Getting-Started|Getting-Started]] · [[../05-Decisions/0002-async-only-delivery-and-payload|ADR-0002]]
+- [[../02-Architecture/Overview|Architecture Overview]] · [[../03-Reference/Observability|Observability]] · [[../03-Reference/Configuration|Configuration]] · [[../04-Guides/Getting-Started|Getting-Started]] · [[../05-Decisions/0002-async-only-delivery-and-payload|ADR-0002]]

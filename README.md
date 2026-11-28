@@ -19,6 +19,11 @@ All runtime packages target `netstandard2.1` (the source generator targets `nets
 - Per-call response timeouts (`TimeoutMs`), caller-side cancellation tokens, and an opt-in server-side validation gate (`Validation = true`).
 - Opt-in DTLS 1.2 packet encryption with certificate pinning.
 - A structured error model surfaced as `RpcFaultException` with typed error codes.
+- Peer contract negotiation (round 2): both ends exchange a version and a contract hash on connect, and a mismatch is counted and logged rather than made fatal.
+- Cancellation and deadline propagation (round 2): a cancelled call also cancels the remote handler through an optional `RpcCallContext` parameter.
+- OpenTelemetry-ready observability (round 2): one `Meter("DRPC")` and one `ActivitySource("DRPC")` behind listener checks that cost nothing when unused.
+- Multi-endpoint failover (round 2): an ordered endpoint list with `ReconnectPolicy` backoff, exposed as `RpcClient.CurrentEndpoint`.
+- Receiver filter hook (round 2): gate one-way broadcasts per connection for interest management, with no wire change.
 
 Not in scope (handled by the sibling stacks): low-level sockets and the transport itself (DS_Communication), and the general serialization engine (DS_MessageProtocol). The payload wire format guarantees one-way encoding only — no cross-version wire compatibility is promised.
 
@@ -269,7 +274,7 @@ T1 Blend<T1, T2, T3>(T2 left, T3 right); // supported combinations are the Carte
 
 - Hub-wide response timeout: `hub.RpcTimeout` (default 30 seconds; `TimeSpan.Zero` or less, or `Timeout.InfiniteTimeSpan`, means unlimited). Expiry surfaces as `TimeoutException`.
 - Per-call budget: `[RemoteProcedure(methodId: 9, TimeoutMs = 400)]` overrides the wait budget for that call only (positive milliseconds; `0`/negative is `DRPCGEN010`; combining `TimeoutMs` with `OneWay` warns `DRPCGEN011`).
-- Cancellation: every round-trip stub takes an optional trailing `CancellationToken`. Cancelling ends the wait immediately and frees the call slot; late responses are ignored. The request is not recalled — the remote implementation still runs to completion. One-way stubs take no token because there is no wait.
+- Cancellation: every round-trip stub takes an optional trailing `CancellationToken`. Cancelling ends the wait immediately and frees the call slot; late responses are ignored. A peer that negotiated `Cancellation` (round 2) also cancels the remote handler's token — see [Cancellation and Deadline Budget](#cancellation-and-deadline-budget); peers without that feature still run the remote implementation to completion. One-way stubs take no token because there is no wait.
 - `hub.MaxPendingCalls` (default 256) caps outstanding outgoing calls; reaching the limit fails new calls immediately with `InvalidOperationException` (fail-fast, no queuing). Set it to `0` to restore the previous behavior (unlimited).
 
 ## Validation Gate
@@ -324,11 +329,79 @@ Rules that matter:
 
 ## Connection Options
 
-`RpcEndpointOptions` bundles endpoint settings (all default to unset except the finite cap): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, default `RpcEndpointOptions.DefaultMaxConnections` = 1024; 0 = unlimited, the previous behavior — sent to the transport as `int.MaxValue`, since Communication 2.8.0 reads a null cap as 1000), `EnableCrc32c`, `AllowInsecurePlaintextDefaults` (server-side; default `true` keeps keyless plaintext listeners working, `false` makes the transport refuse them), and the TLS fields above. Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
+`RpcEndpointOptions` bundles endpoint settings (all default to unset except the finite cap): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, default `RpcEndpointOptions.DefaultMaxConnections` = 1024; 0 = unlimited, the previous behavior — sent to the transport as `int.MaxValue`, since Communication 2.8.0 reads a null cap as 1000), `EnableCrc32c`, `AllowInsecurePlaintextDefaults` (server-side; default `true` keeps keyless plaintext listeners working, `false` makes the transport refuse them), the TLS fields above, and — since round 2 — `Endpoints`, `ReconnectPolicy`, `ReceiverFilter`, `RejectContractMismatch`, plus the read-only negotiated `PeerFeatures`. Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
 
 For code that composes hubs manually instead of using generated wiring, `RpcClient.ConnectAsync<THub>` (with a connect-timeout overload) and `RpcHost.ListenAsync<THub>` (with a `maxConnections` overload) are the underlying helpers.
 
 The server listen handle (`RpcListenHandle`) is `IAsyncDisposable`, exposes `ListenTask` (guaranteed to complete on stop/cancel), and `ActiveConnectionCount`.
+
+## Cancellation and Deadline Budget
+
+Round 2 lets a cancellation reach the peer instead of only ending the local wait. Both halves are opt-in per contract method through `CallContext = true`:
+
+```csharp
+[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 23, CallContext = true)]
+int WaitForCancel(int delayMs);
+```
+
+```csharp
+private partial async Task<int> WaitForCancel_Implementation(int delayMs, RpcCallContext rpcCallContext)
+{
+    Console.WriteLine($"call {rpcCallContext.CallId}, deadline {rpcCallContext.Deadline?.ToString() ?? "none"}");
+    await Task.Delay(delayMs, rpcCallContext.CancellationToken);
+    return delayMs;
+}
+```
+
+- `RpcCallContext` is `CallId`, `CancellationToken`, and `Deadline` (`DateTimeOffset?`, null when unlimited). It never travels in the payload, so `MethodId`, the contract hash, and validation signatures are unaffected. Existing methods keep their exact signatures.
+- The generator appends the parameter to the `_Implementation` declaration only. Hand-written implementations just add it there.
+- Sending: cancelling the `CancellationToken` ends the local wait first, then sends exactly one `ProcedureCallCancelMessage` (only when the peer negotiated `Cancellation`).
+- Receiving: a V2 request builds a `CancellationTokenSource` from the remaining budget and cancels it when the cancel message arrives. A budget that is already spent answers `Timeout` **without** running the handler.
+- Exactly one response is sent per call: a peer-cancelled call answers `Cancelled` (8), a spent budget answers `Timeout` (3). The concurrency slot is always released, so `hub.InFlightRequestCount` and `hub.PendingCallCount` return to zero.
+- Only an explicit per-call budget (attribute `TimeoutMs` or the `timeout` argument) is put on the wire. The hub-wide `RpcTimeout` stays a local decision, which keeps the default path allocation-free.
+
+## Peer Contract Negotiation
+
+On connect both ends send a `RpcPeerHelloMessage` carrying `RpcContract.Version`, a feature bitmask, and a 16-hex contract hash aggregated over every `[RemoteProcedure]` in the two declaration interfaces. The peer answers with `RpcPeerHelloAckMessage`.
+
+- Features activate on the **intersection**: `RpcPeerFeatures.Cancellation` (0x1) and `RpcPeerFeatures.DeadlineBudget` (0x2). Read the result from `RpcEndpointOptions.PeerFeatures`.
+- A version or hash mismatch does **not** block calls: it increments `rpc.peer.contract_mismatch` and emits one trace warning. Set `RpcEndpointOptions.RejectContractMismatch = true` to refuse the connection instead — handy in tests and closed fleets.
+- Older peers never send a hello, and nothing waits for one: no hello means every feature stays off and V1 messages are used, exactly as before round 2.
+- Only hubs whose generated `RegisterRpcHandlers()` ran `PublishContract` send a hello, so hand-composed hubs and test doubles behave like legacy peers.
+
+## Multi-Endpoint Failover
+
+```csharp
+var options = new RpcEndpointOptions
+{
+    ConnectionKey = key,
+    ConnectTimeoutMs = 500,
+    Endpoints = new[]
+    {
+        new RpcEndpoint("10.0.0.5", 7777),
+        new RpcEndpoint("backup.example.com", 7777)
+    },
+    ReconnectPolicy = new ReconnectPolicy { InitialDelay = TimeSpan.FromMilliseconds(250), MaxAttempts = 12 }
+};
+
+using GameClientHub hub = await GameClientHub.ConnectAsync("ignored", 0, options, cancellationToken);
+Console.WriteLine(RpcClient.CurrentEndpoint);   // the candidate that accepted, e.g. 10.0.0.5:7777
+```
+
+Candidates are tried in order. A pass that fails on every candidate waits `ReconnectPolicy.NextDelay(pass)` and starts over; `MaxAttempts` caps consecutive failed passes (`null` = until cancelled). Without a policy the previous single-shot behavior is kept, including the `InvalidOperationException` on failure. The backoff wait is cancellable, and policy loops are serialized so parallel `ConnectAsync` calls cannot fan out into duplicate loops. The wire format is unchanged.
+
+## Receiver Filter (Interest Management)
+
+```csharp
+var options = new RpcEndpointOptions
+{
+    ReceiverFilter = (connectionId, hubName, methodName) => interest.Contains(connectionId)
+};
+```
+
+The predicate runs for **one-way sends only**, before the payload is serialized, and receives the target `HubBase.ConnectionId`, the hub type name and the contract method name. `false` skips the send and increments `rpc.requests.dropped{reason=receiver_filter}`; a throwing predicate skips only that send (`reason=receiver_filter_error`) and logs once. The default `null` is the previous broadcast behavior, unchanged.
+
+Round trips are never filtered — silently dropping one would strand the caller. The interest decision itself (cull distance, grid, …) belongs to the layer above; UniNet is the intended consumer of this hook.
 
 ## Error Model
 
@@ -343,6 +416,7 @@ Remote and local failures surface as exceptions on the calling side:
 | `Overloaded` | 5 | `RpcFaultException` — peer's `MaxConcurrentIncoming` exceeded, the peer is draining for shutdown, or the peer is still registering its RPC handlers (retry). |
 | `PermissionDenied` | 6 | `RpcFaultException` — peer's `AuthorizeRequestAsync` hook denied the call. |
 | `ValidationFailed` | 7 | `RpcFaultException` — peer's `_Validate` gate rejected the call. |
+| `Cancelled` | 8 | `RpcFaultException` — the peer cancelled the in-flight call (round 2 cancel propagation). A deadline that was already spent answers `Timeout` (3) instead. |
 
 ```csharp
 try

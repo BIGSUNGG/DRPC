@@ -28,8 +28,57 @@ DRPC가 노출하는 런타임 옵션 요약. 전송 스택의 전체 옵션 원
 | `TlsTargetHost` | 클라이언트 SAN/CN 검증 대상. `TlsAllowNameOnlyCertificateMatch` 옵트인 필요 | `null` |
 | `TlsAllowNameOnlyCertificateMatch` | 이름 전용 매칭 옵트인(fail-closed 기본) | `false` |
 | `TlsCertificateValidation` | 클라이언트 인증서 핀닝 콜백(DER → 신뢰 여부) | `null` |
+| `Endpoints` | 장애 조치 후보 목록(`IReadOnlyList<RpcEndpoint>`). 설정하면 connect 인자의 `host`/`port` 를 무시한다 | `null` |
+| `ReconnectPolicy` | 후보 전체를 한 번 도는 라운드 사이 백오프(`Communication.Shared.Reconnect.ReconnectPolicy`) | `null` |
+| `ReceiverFilter` | one-way 송신 수신자 술어 `(connectionId, hubName, methodName) -> bool` | `null` |
+| `PeerFeatures` | 협상 결과(교집합) — 허브가 채우는 **읽기 전용** 값 | `None` |
+| `RejectContractMismatch` | 계약 버전·해시 불일치 시 접속 거부 | `false` |
 
 TLS 필드가 모두 `null` 이면 평문이다. 하나라도 설정하면 양단 모두 DTLS 1.2 여야 한다(와이어 비호환).
+
+## 다중 엔드포인트 연결과 재접속
+
+```csharp
+var options = new RpcEndpointOptions
+{
+    ConnectionKey = key,
+    ConnectTimeoutMs = 500,
+    Endpoints = new[]
+    {
+        new RpcEndpoint("10.0.0.5", 7777),
+        new RpcEndpoint("backup.example.com", 7777)
+    },
+    ReconnectPolicy = new ReconnectPolicy
+    {
+        InitialDelay = TimeSpan.FromMilliseconds(250),
+        MaxAttempts = 12
+    }
+};
+
+using GameClientHub hub = await GameClientHub.ConnectAsync("ignored", 0, options, cancellationToken);
+Console.WriteLine(RpcClient.CurrentEndpoint); // 10.0.0.5:7777 등 실제로 붙은 후보
+```
+
+- 후보를 순서대로 시도하고, 한 라운드가 전부 실패하면 `NextDelay` 만큼 대기한 뒤 처음부터 다시 돈다. `MaxAttempts` 는 **성공 없는 라운드 수** 상한(`null` = 취소 전까지 무한).
+- 성공하면 attempt 가 리셋된다. 실패 라운드가 상한에 닿으면 `InvalidOperationException`("Failed to connect to server after N attempt(s) over M endpoint(s).").
+- `ReconnectPolicy = null`(기본) 이면 예전과 똑같이 **1회 시도 후 `InvalidOperationException`** 이다 — 재시도도 대기도 없다.
+- 각 후보 시도에는 `ConnectTimeoutMs` 가 걸린다. 정책 대기는 취소 가능하므로 취소/Dispose 경로에서 즉시 빠져나온다.
+- 정책 루프만 프로세스 게이트로 직렬화된다 — 동시에 여러 `ConnectAsync` 를 호출해도 후보를 도는 중복 루프가 생기지 않는다.
+
+## 수신자 필터 (관심도 훅)
+
+```csharp
+var options = new RpcEndpointOptions
+{
+    // 연결 id 는 HubBase.ConnectionId — 서버에서는 피어 연결, 클라이언트에서는 자기 연결.
+    ReceiverFilter = (connectionId, hubName, methodName) => interest.Contains(connectionId)
+};
+```
+
+- 술어는 **one-way 송신**에서만 호출된다. false → 전송하지 않고 `rpc.requests.dropped{reason=receiver_filter}` 1 증가. 예외 → 그 1건만 미전송 + `reason=receiver_filter_error`(프레임 전체는 계속 흐른다).
+- 판정은 페이로드 직렬화 전에 이뤄진다 — 버려질 푸시는 할당도 전송도 없다.
+- 기본값 `null` 은 기존 브로드캐스트와 완전히 동일하다. 응답을 기다리는 호출은 대상이 아니다(게이트하면 호출자가 매달린다).
+- 판정 근거(컬 거리·그리드 등)는 상위 계층 소관이며, RPC 는 "누가 받을지" 훅만 제공한다. UniNet 관심도 복제가 이 훅을 소비할 예정.
 
 ## 평문 기본 경로 — `AllowInsecurePlaintextDefaults`
 
@@ -75,6 +124,6 @@ DRPC 문서의 "무제한" 의미를 유지한다(정수 상한을 넘는 값만
 
 ## 관련
 
-- [[../03-Reference/Public-API|Public-API]]
+- [[../03-Reference/Public-API|Public-API]] · [[../03-Reference/Observability|Observability]]
 - [[../03-Reference/Packages|Packages]]
 - [[../05-Decisions/0003-dtls-delegation-and-flat-options|ADR-0003 DTLS 위임·평탄 옵션]]
