@@ -14,13 +14,15 @@ updated: 2026-11-29
 
 | 지적 | 커밋 | 내용 |
 | --- | --- | --- |
-| 1 — `MaxConnections = null` 매핑 회귀 | 이 커밋 | `0 = 무제한` 이 전송 옵션에 `int.MaxValue` 로 나간다(2.8.0 은 `null` 을 `?? DefaultMaxConnections`(1000)로 해석) + 계약을 잘못 전파한 문서 6곳 정정 |
-| 2 — 중첩 슬롯 고갈 증상 서술 | 이 커밋(문서만) | `HubBase.cs` `gate.WaitAsync(0)` 실패 경로와 모순되던 "`RpcTimeout` 까지 교착" 서술을 "재시도 가능한 `Overloaded` 로 즉시 거절"로 정정(4곳) |
-| 3 — 반환 경로의 `string` null | 이 커밋 | 비-nullable `string` **반환**도 `string.Empty` 로 정규화(`__ReadReturn_*` 는 호출자에서 피어 응답 바이트를 읽는다) |
-| 4 — fail-closed 무검증 | 이 커밋 | `AllowInsecurePlaintextDefaults = false` 평문 리스너가 `InvalidOperationException` 으로 시작을 거부하는 E2E + 전송 옵션 전달 단위 테스트 |
-| 5 — 등록 누락 허브 문구 | 이 커밋 | "모든 수신 호출이 `UnknownMethod`" → "등록 전에는 재시도 가능한 `Overloaded`"(진단 문구·생성 문서·스킬·Public-API) |
-| 6 — 원장 상태 불일치 | 이 커밋 | 라운드 1 원장의 ARCH-001 을 closed(7964979)로, 닫힌 6건 체크박스를 브랜치 실제와 일치 |
-| 7 — "공개 API 시그니처 변경 없음" 문구 | 이 커밋 | "추가만 있고 제거·의미 변경 없음(선택 인자 추가로 소비자 재컴파일 필요)"로 정정 |
+| 1 — `MaxConnections = null` 매핑 회귀 | `e9dc50e`·`816a71a` | `0 = 무제한` 이 전송 옵션에 `int.MaxValue` 로 나간다(2.8.0 은 `null` 을 `?? DefaultMaxConnections`(1000)로 해석) + 계약을 잘못 전파한 문서 6곳 정정 |
+| 2 — 중첩 슬롯 고갈 증상 서술 | `7e3d9b0`(문서만) | `HubBase.cs` `gate.WaitAsync(0)` 실패 경로와 모순되던 "`RpcTimeout` 까지 교착" 서술을 "재시도 가능한 `Overloaded` 로 즉시 거절"로 정정(4곳) |
+| 3 — 반환 경로의 `string` null | `99fd867` | 비-nullable `string` **반환**도 `string.Empty` 로 정규화(`__ReadReturn_*` 는 호출자에서 피어 응답 바이트를 읽는다) |
+| 4 — fail-closed 무검증 | `6db6a81` | `AllowInsecurePlaintextDefaults = false` 평문 리스너가 `InvalidOperationException` 으로 시작을 거부하는 E2E + 전송 옵션 전달 단위 테스트 |
+| 5 — 등록 누락 허브 문구 | `53c407b` | "모든 수신 호출이 `UnknownMethod`" → "등록 전에는 재시도 가능한 `Overloaded`"(진단 문구·생성 문서·스킬·Public-API) |
+| 6 — 원장 상태 불일치 | `8000e84` | 라운드 1 원장의 ARCH-001 을 closed(7964979)로, 닫힌 6건 체크박스를 브랜치 실제와 일치 |
+| 7 — "공개 API 시그니처 변경 없음" 문구 | `8000e84` | "추가만 있고 제거·의미 변경 없음(선택 인자 추가로 소비자 재컴파일 필요)"로 정정 |
+| 8 — 테스트 위생(BOM·응답 대기) | `f84e7c8` | `HubBaseTests.cs` 첫 줄 BOM 제거, 슬롯 특성화 테스트가 응답 도착까지 기다린다 |
+| 9 — 역방향 실패가 OOM | `47cd016` | 상한 계산을 포와(Long)시켜 8 × 10⁴ 조합이 되돌리면 OOM 이 아니라 결정적 진단 누락으로 실패한다 |
 
 - **지적 1 (기능 회귀)** — `HubSessionFactory.CreateTransportOptions(..., maxConnections: 0)` 이 `RudpTransportOptions.MaxConnections = null` 을 실었다. Communication 2.7.1 에는 `??` 보정이 없어 `null` 이 곧 무제한이었지만, 2.8.0 은 `options?.MaxConnections ?? DefaultMaxConnections` 로 해석하고 설정자도 0 을 거부한다 — 즉 `RpcEndpointOptions.MaxConnections = 0`(문서화된 무제한)이 **1000 으로 캡**되고, 그마저도 DRPC 기본 상한 1024 **보다 낮았다**. 전송 옵션에는 `int.MaxValue` 를 싣는다(유일하게 실질 무제한인 정수 상한). `HubSessionFactoryTests.Transport_options_max_connections_maps_and_defaults` 가 `int.MaxValue` 와 "전송 기본 1000 보다 크다"를 함께 고정한다. 와이어 포맷 불변. (공개 API는 **추가만 있고 제거·의미 변경은 없다** — 선택 인자 추가로 기존 소스는 그대로 컴파일되지만, 재컴파일하지 않은 소비자 바이너리는 `MissingMethodException` 을 본다.)
 - **지적 2 (문서가 코드와 모순, 코드 0줄)** — `Incoming_SlotIsHeldAcrossTheHandlerAwait` 특성화 테스트는 상한 초과 수신이 `Overloaded` 로 즉시 거절됨을 단언하는데, 문서는 "양쪽이 슬롯을 다 채우면 서로의 응답을 기다리며 `RpcTimeout` 까지 교착"이라고 적어 짝이 맞지 않았다. 코드 경로(`HubBase.ProcessRequestAsync`: `slotHeld = await gate.WaitAsync(0)` → 즉시 `Overloaded`("Hub is at MaxConcurrentIncoming capacity."))를 근거로, 중첩 1홉이 상대 슬롯 1개를 추가로 요구하고 상한이 얇으면 정당한 호출이 **재시도 가능한 `Overloaded`** 로 즉시 실패한다고 적었다(`Known-Issues` 수신 슬롯 bullet·`Production-Hardening §11`·`skills/drpc/SKILL.md` 오용 행과 bullet·`.pi-glla/audit-loop/round-1/findings.md`·`summary.md`). `TimeoutMs` 처방은 교착 회피가 아니라 **핸들러 예산 관리**로 용도를 다시 적었다.
@@ -28,6 +30,10 @@ updated: 2026-11-29
 - **지적 4 (무검증)** — `AllowInsecurePlaintextDefaults = false` 는 ARCH-001 에서 공개 서술로 바로 더하고 실제 거부 경로는 아무 테스트가 밟지 않았다. 키·TLS 없이 `RpcHost.ListenWithOptionsAsync(port, new RpcEndpointOptions { AllowInsecurePlaintextDefaults = false }, …)` 가 전송의 fail-closed 가드로 `InvalidOperationException`("Refusing to start a plaintext RUDP listener with the public default connection key…")을 던지는 것을 E2E 로 고정했고, `HubSessionFactoryTests.Transport_options_plaintext_default_flag_is_forwarded` 가 플래그를 양방향(`true`/`false`)으로 전송 옵션에 전달하는지 단언한다. 되돌리면(전달을 `true` 로 고정) 두 테스트가 모두 실패한다.
 - **지적 5 (stale 문구)** — DRPCGEN012(등록 누락)가 설명하는 증상이 ARCH-002 이전 것이다. 이제 미등록 허브는 빈 테이블로 `UnknownMethod` 를 만들지 않고 `_inboundTablePublished` 가 계속 false 라 `ProcessRequestAsync` 가 재시도 가능한 `Overloaded` 를 먼저 돌려준다(one-way 는 드레인 규칙대로 폐기). 진단 문구(`DiagnosticDescriptors.cs`), 생성 `RegisterRpcHandlers()` 문서 주석, 검사기 요약(`ConstructorRegistrationCheck.cs`), `skills/drpc/SKILL.md` 2곳, `Public-API.md` DRPCGEN012 행을 같은 서술로 맞추고, 진단 테스트가 메시지에 "retryable Overloaded" 가 들어가는지 단언한다.
 - **지적 6 (원장 상태 불일치)** — 라운드 1 요약은 ARCH-001 을 **open**·커밋 `—`·"nuget.org 에 2.7.1 뿐" 위험으로 남겼지만, 같은 브랜치가 `7964979` 로 이미 핀을 올렸다(교차 저장소 블록은 해소됨). `open` → `closed`(`7964979`)로 바꾸고 "7964979 로 종결(단 `MaxConnections` 매핑은 리뷰 지적 1에서 수정)"를 명시했다. 상위 원장 `.pi-glla/audit-loop/findings.md` 의 Round 1 체크박스도 브랜치 실제와 맞췄다 — SEC-001·ARCH-002·ARCH-003·ARCH-004·ARCH-007·PERF-001 6건을 완료 처리하며 각 행에 커밋·검증 근거를 붙이고, ARCH-007 행의 "`RpcTimeout` 까지 교착" 문구는 지적 2와 같은 사실로 정정했다. `round-1/*.md` 는 `.gitignore:418`(`.pi-glla/`)로 추적되지 않으므로 그 수정은 디스크에만 남고, 커밋되는 것은 추적 중인 `findings.md` 다.
+- **지적 7 (문구)** — 선택 인자를 더한 메서드는 소스 호환이지만 바이너리 비호환이다. "공개 API 시그니처 변경 없음"을 "추가만 있고 제거·의미 변경 없음(선택 인자 추가로 소비자 재컴파일 필요)"로 바꿨다(이 절·라운드 1 절·`.pi-glla/audit-loop/round-1/summary.md`).
+- **지적 8 (테스트 위생)** — `HubBaseTests.cs` 첫 줄의 UTF-8 BOM 을 걷어 diff 잡음을 없앴고, `Incoming_SlotIsHeldAcrossTheHandlerAwait` 가 `release.TrySetResult()` 뒤 응답 전송이 끝나기를 `WaitUntilAsync` 로 기다린다(종전엔 `using` 이 허브를 먼저 Dispose 하는 경합으로 끝났다 — 오늘은 무해, Dispose 가 엄격해지면 간헐 실패). 이 변경은 동작이 아니라 경합 방지라 되돌려도 즉시 실패하지 않는다.
+- **지적 9 (역방향 실패 품질)** — PERF-001 회귀 테스트를 되돌리면 10^8 행을 만들다 OOM 이 나 CI 신호가 지저분했다. 8 슬롯 × 10⁴ 타입 = 10^32 계약을 추가했는데, 순진한 곱셈은 `long` 을 넘겨 **음수로 감싸이고** 상한 비교를 통과한 뒤 `Cartesian` 경계도 음수라 0행으로 끝나 `DRPCGEN009` 없이 통과했다. `InstantiationCount` 가 이제 `long.MaxValue` 로 포화한다(포와값은 `Cartesian` 에 도달하지 않으므로 루프 경계는 그대로 정확). 새 테스트 `Overflowing_cartesian_product_is_rejected_without_building_any_rows` 는 상한 계산을 되돌리면 OOM 대신 "진단 없음" 단언 실패로 5초 안에 끝난다.
+- **게이트(이 절 전체)** — `dotnet build DRPC.slnx -c Release --no-incremental` **경고 0 / 오류 0**, `dotnet test DRPC.slnx -c Release --no-build` **244 통과 / 0 실패**(생성기 102·Shared 84·E2E 58). 지적별 신규·변경 테스트는 수정을 되돌려 실패를 실측했다(지적 8 은 경합 방지라 예외 — 위 참조).
 
 ## 2026-11-28 — Round 1 보완: ARCH-001 핀 상향·평문 기본 경로 옵션 + Release 경고 6→0
 
