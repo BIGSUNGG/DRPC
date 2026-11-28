@@ -206,7 +206,7 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | DRPCGEN009 | error | 제네릭 프로시저 선언 자체가 잘못됨(슬롯 범위 밖·중복 선언·제약(`where`)·비제네릭 메서드의 `[GenericProcedure]`·`[GenericMessage]` 슬롯에 메시지 아닌 타입) |
 | DRPCGEN010 | error | `TimeoutMs` 가 양수도 -1(상속)도 아님 |
 | DRPCGEN011 | warning | `TimeoutMs` 와 `OneWay` 동시 지정 — 응답을 기다리지 않으므로 타임아웃이 무시됨 |
-| DRPCGEN012 | error | 허브가 직접 선언한 생성자가 생성된 RPC 등록(`RegisterRpcHandlers()`)에 도달하지 않음 — 호출하거나 `: this(...)` 로 체인해야 한다(누락 시 등록표가 비어 모든 수신 호출이 `UnknownMethod`). 예외: 수신 메서드가 0개인 허브. `: base(<DRPC 허브 ctor>)` 전달은 예외가 **아니다** — 등록표는 인스턴스 메서드를 가리키므로 베이스 허브의 등록표는 베이스 구현을 실행한다(파생 허브도 `RegisterRpcHandlers()`/`: this(...)` 필요). 진단을 보고해도 생성 소스는 계속 방출된다 |
+| DRPCGEN012 | error | 허브가 직접 선언한 생성자가 생성된 RPC 등록(`RegisterRpcHandlers()`)에 도달하지 않음 — 호출하거나 `: this(...)` 로 체인해야 한다(누락 시 등록표가 게시되지 않아 등록 전 모든 수신 호출이 재시도 가능한 `Overloaded`). 예외: 수신 메서드가 0개인 허브. `: base(<DRPC 허브 ctor>)` 전달은 예외가 **아니다** — 등록표는 인스턴스 메서드를 가리키므로 베이스 허브의 등록표는 베이스 구현을 실행한다(파생 허브도 `RegisterRpcHandlers()`/`: this(...)` 필요). 진단을 보고해도 생성 소스는 계속 방출된다 |
 | DRPCGEN013 | error | 명시한 `[RemoteProcedure(...)]` `methodId` 가 -1(자동) 도 0 이상도 아님 — `methodId must be -1 (auto) or a non-negative id`. 이전에는 조용히 이름 해시로 폴백했다. 검증 실패이므로 DRPCGEN010 과 같이 스켈레톤만 방출된다 |
 | DRPCGEN014 | error | 허브가 다른 타입 안에 중첩됨 — 생성기는 네임스페이스 범위 partial 로 허브를 확장하므로 중첩 허브는 완성될 수 없다. 톱레벨 타입으로 선언해야 한다 |
 

@@ -214,7 +214,8 @@ internal static partial class RpcHubEmitter
         MethodMetadata[] incoming = model.Incoming;
 
         sb.AppendLine($"{indent}/// <summary>Registers the generated inbound RPC handlers. The generated constructor calls this; a");
-        sb.AppendLine($"{indent}/// hand-written constructor must call it too, otherwise every inbound call fails with UnknownMethod.</summary>");
+        sb.AppendLine($"{indent}/// hand-written constructor must call it too, otherwise the hub never registers and every inbound call");
+        sb.AppendLine($"{indent}/// answers retryable Overloaded.</summary>");
         sb.AppendLine($"{indent}protected void {RegisterMethodName}()");
         sb.AppendLine($"{indent}{{");
         sb.AppendLine($"{indent}    var __actions = new global::System.Collections.Generic.Dictionary<int, global::System.Func<byte[], global::System.Threading.Tasks.Task<byte[]>>>({incoming.Length});");

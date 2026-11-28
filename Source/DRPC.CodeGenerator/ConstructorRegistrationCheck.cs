@@ -6,16 +6,16 @@ namespace DRPC.CodeGenerator;
 
 /// <summary>
 /// Handler-registration check (DRPCGEN012): a hub that declares its own constructor must reach the generated
-/// <c>RegisterRpcHandlers()</c> from it, otherwise the inbound method table stays empty and every inbound call fails as
-/// UnknownMethod with no build-time signal.
+/// <c>RegisterRpcHandlers()</c> from it, otherwise the inbound method table is never published and every inbound call answers
+/// retryable <c>Overloaded</c> with no build-time signal.
 /// </summary>
 internal static class ConstructorRegistrationCheck
 {
     /// <summary>
     /// Reports DRPCGEN012 for each hub-declared constructor that neither chains with <c>: this(...)</c> nor reaches a
     /// registration path declared by the hub itself, so the generated <c>RegisterRpcHandlers()</c> never runs. Such a hub
-    /// compiles but its inbound method table stays empty, so every inbound call fails as UnknownMethod with no build-time
-    /// signal — the diagnostic turns that into a build error.
+    /// compiles but never publishes its inbound method table, so every inbound call answers retryable <c>Overloaded</c> with no
+    /// build-time signal — the diagnostic turns that into a build error.
     /// </summary>
     /// <remarks>Hubs whose incoming contract declares no method are skipped: an empty table is their correct end state
     /// (that is how raw-probe hubs are built), so a constructor that registers nothing is not a defect there.

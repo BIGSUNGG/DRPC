@@ -202,8 +202,10 @@ public class RpcHubGeneratorTests
         var result = GeneratorHarness.Run(source);
         Diagnostic registration = Assert.Single(result.WithId("DRPCGEN012"));
 
-        // Reported on the offending constructor — the hub would compile and then fail every inbound call as UnknownMethod.
+        // Reported on the offending constructor — the hub would compile and then answer every inbound call with Overloaded.
         Assert.Equal(DiagnosticSeverity.Error, registration.Severity);
+        // The message names the actual symptom (retryable Overloaded), not the empty-table UnknownMethod it used to claim.
+        Assert.Contains("retryable Overloaded", registration.GetMessage());
         int ctorLine = Array.FindIndex(source.Split('\n'), static line => line.Contains(HubCtorSignature));
         Assert.Equal(ctorLine, registration.Location.GetLineSpan().StartLinePosition.Line);
 

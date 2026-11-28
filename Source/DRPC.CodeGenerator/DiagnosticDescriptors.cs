@@ -100,7 +100,7 @@ internal static class DiagnosticDescriptors
     public static readonly DiagnosticDescriptor MissingHandlerRegistration = new(
         id: "DRPCGEN012",
         title: "DRPC hub constructor does not register the generated RPC handlers",
-        messageFormat: "The hub '{0}' declares its own constructor but calls no hub method, so RegisterRpcHandlers() never runs and every inbound call fails with UnknownMethod. Call RegisterRpcHandlers() from that constructor (directly, or through a helper it calls) or chain to a constructor that does with ': this(...)'. Registration performed later by another method cannot be verified statically.",
+        messageFormat: "The hub '{0}' declares its own constructor but calls no hub method, so RegisterRpcHandlers() never runs and, before registration, every inbound call answers retryable Overloaded. Call RegisterRpcHandlers() from that constructor (directly, or through a helper it calls) or chain to a constructor that does with ': this(...)'. Registration performed later by another method cannot be verified statically.",
         category: Category,
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
