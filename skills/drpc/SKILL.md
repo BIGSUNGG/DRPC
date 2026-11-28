@@ -268,7 +268,7 @@ catch (RpcFaultException fault) when (fault.ErrorCode == RpcErrorCode.Validation
 | One end encrypted, other plaintext | RUDP connect succeeds but **no RPC ever completes** — wire incompatibility, not a fallback |
 | `EnableCrc32c` set on only one end | Wire incompatibility; packets discarded |
 | Setting `MaxConcurrentIncoming` while calls are in flight | Cap not enforced (semaphore already created) — set only while idle/right after connect |
-| A handler that calls back into the peer while its own slot is held (both directions nest) | Both sides hold their slots and wait for each other → `TimeoutException` with no fault code. Keep the cap above nesting depth + concurrent calls, and give nested calls a short `TimeoutMs` |
+| A handler that calls back into the peer while its own slot is held (both directions nest) | The nested inbound call needs **one more slot on that peer**. With no headroom it is rejected immediately with retryable `Overloaded` (5) — no deadlock, no `TimeoutException`. Keep the cap above nesting depth + concurrent calls |
 | Expecting one-way failures to come back | They don't — one-way has no response channel; send failures and handler exceptions vanish (server-side `Trace` only) |
 | Relying on `Timeout`/`Disconnected` wire codes | Never sent — they exist as enum values only; observe `TimeoutException`/`InvalidOperationException` locally |
 
@@ -413,4 +413,4 @@ await using var handle = await RpcHost.ListenAsync<GameServerHub>(9050, 100, "se
 - Wire payload format is one-way encoded — no cross-version compatibility promise.
 - Generic type constraints (`where T :`) unsupported; overload sets unsupported.
 - `MaxPendingCalls` enforcement is approximate (admission race can transiently exceed the cap by one).
-- The inbound `MaxConcurrentIncoming` slot is held for the whole handler, including every `await` inside it. Two hubs whose handlers call into each other can therefore deadlock until `RpcTimeout` (no error code — just `TimeoutException`); size the cap above nesting depth + concurrent calls and give nested calls a short `TimeoutMs`.
+- The inbound `MaxConcurrentIncoming` slot is held for the whole handler, including every `await` inside it, so a nested call back into the peer needs one more slot on that peer. With no headroom the nested request is answered immediately with retryable `Overloaded` (5) — not a deadlock and not an `RpcTimeout`. Size the cap above nesting depth + concurrent calls; a short per-call `TimeoutMs` on nested calls is a handler budget, not a deadlock guard.

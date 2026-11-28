@@ -15,8 +15,10 @@ updated: 2026-11-29
 | 지적 | 커밋 | 내용 |
 | --- | --- | --- |
 | 1 — `MaxConnections = null` 매핑 회귀 | 이 커밋 | `0 = 무제한` 이 전송 옵션에 `int.MaxValue` 로 나간다(2.8.0 은 `null` 을 `?? DefaultMaxConnections`(1000)로 해석) + 계약을 잘못 전파한 문서 6곳 정정 |
+| 2 — 중첩 슬롯 고갈 증상 서술 | 이 커밋(문서만) | `HubBase.cs` `gate.WaitAsync(0)` 실패 경로와 모순되던 "`RpcTimeout` 까지 교착" 서술을 "재시도 가능한 `Overloaded` 로 즉시 거절"로 정정(4곳) |
 
 - **지적 1 (기능 회귀)** — `HubSessionFactory.CreateTransportOptions(..., maxConnections: 0)` 이 `RudpTransportOptions.MaxConnections = null` 을 실었다. Communication 2.7.1 에는 `??` 보정이 없어 `null` 이 곧 무제한이었지만, 2.8.0 은 `options?.MaxConnections ?? DefaultMaxConnections` 로 해석하고 설정자도 0 을 거부한다 — 즉 `RpcEndpointOptions.MaxConnections = 0`(문서화된 무제한)이 **1000 으로 캡**되고, 그마저도 DRPC 기본 상한 1024 **보다 낮았다**. 전송 옵션에는 `int.MaxValue` 를 싣는다(유일하게 실질 무제한인 정수 상한). `HubSessionFactoryTests.Transport_options_max_connections_maps_and_defaults` 가 `int.MaxValue` 와 "전송 기본 1000 보다 크다"를 함께 고정한다. 와이어 포맷·공개 시그니처 무변경.
+- **지적 2 (문서가 코드와 모순, 코드 0줄)** — `Incoming_SlotIsHeldAcrossTheHandlerAwait` 특성화 테스트는 상한 초과 수신이 `Overloaded` 로 즉시 거절됨을 단언하는데, 문서는 "양쪽이 슬롯을 다 채우면 서로의 응답을 기다리며 `RpcTimeout` 까지 교착"이라고 적어 짝이 맞지 않았다. 코드 경로(`HubBase.ProcessRequestAsync`: `slotHeld = await gate.WaitAsync(0)` → 즉시 `Overloaded`("Hub is at MaxConcurrentIncoming capacity."))를 근거로, 중첩 1홉이 상대 슬롯 1개를 추가로 요구하고 상한이 얇으면 정당한 호출이 **재시도 가능한 `Overloaded`** 로 즉시 실패한다고 적었다(`Known-Issues` 수신 슬롯 bullet·`Production-Hardening §11`·`skills/drpc/SKILL.md` 오용 행과 bullet·`.pi-glla/audit-loop/round-1/findings.md`·`summary.md`). `TimeoutMs` 처방은 교착 회피가 아니라 **핸들러 예산 관리**로 용도를 다시 적었다.
 
 ## 2026-11-28 — Round 1 보완: ARCH-001 핀 상향·평문 기본 경로 옵션 + Release 경고 6→0
 

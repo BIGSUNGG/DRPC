@@ -59,11 +59,12 @@ null 을 구분해야 하면 계약을 `string?` 로 선언한다(그때만 null
   순차 실행·상호 배제가 필요하면 응용 계층에서 직접 직렬화한다(허브 내 단일 `SemaphoreSlim`, 소비자 1개 `Channel<T>` 등).
   `MaxConcurrentIncoming = 1` 은 실행을 한 번에 하나로 줄이지만 **초과분을 큐잉하지 않고** non-one-way 는 `Overloaded` 오류로
   거부하고 one-way 는 drop 하므로 큐 대체물이 아니다.
-- **수신 슬롯은 핸들러 `await` 너머 유지된다 — 양방향 중첩 호출은 `RpcTimeout` 까지 기다린다.** `MaxConcurrentIncoming` 슬롯은
+- **수신 슬롯은 핸들러 `await` 너머 유지된다 — 상한이 얇으면 중첩 호출이 재시도 가능한 `Overloaded` 로 즉시 거절된다.** `MaxConcurrentIncoming` 슬롯은
   권한 검사(`AuthorizeRequestAsync`)부터 `_Implementation` 이 반환할 때까지 잡혀 있다(응답 전송 단계에서 반납). 따라서 A 허브의 핸들러가
-  B 허브로 호출하고 B 의 핸들러가 다시 A 로 호출하는 구조에서 양쪽이 슬롯을 모두 채우면, 서로의 응답을 기다리는 요청들이 슬롯을 쥔 채
-  대기해 **상한이 1 이상이어도 교착**한다 — 증상은 예외 없는 `TimeoutException`(호출 측)뿐이다. 회피: 중첩 깊이보다 `MaxConcurrentIncoming`
-  을 크게 두고(깊이 + 동시 호출 수 < 상한), 중첩 경로에는 짧은 호출별 `TimeoutMs` 를 준다
+  B 허브로 호출하고 B 의 핸들러가 다시 A 로 호출하면, 그 중첩 요청은 **A 의 슬롯을 하나 더** 요구한다. 상한에 여유가 없으면(A 의 실행 중 핸들러가
+  상한을 채운 상태) 중첩 요청은 **수신 즉시** `gate.WaitAsync(0)` 실패로 **재시도 가능한 `Overloaded`(5)** 로 거절된다 — 서로 슬롯을 기다리며 멈추지
+  않는다(교착 아님, `RpcTimeout` 만료도 아니다). 호출자는 `RpcFaultException`(`ErrorCode = Overloaded`)을 받고, one-way 중첩 호출은 응답 채널이
+  없어 수신 측에서 조용하에 폐기된다. 회피: 중첩 깊이 + 동시 호출 수보다 `MaxConcurrentIncoming` 을 크게 둔다
   ([[../04-Guides/Production-Hardening|Production-Hardening]] §11). 슬롯을 `await` 이전에 반납하면 상한이 "동시 실행"이 아니라
   "동시 진입"을 세게 되어 문서화된 의미가 바뀌고, 재진입 감지는 새 옵션을 요구하므로 코드는 종전 동작을 유지한다 —
   `HubBaseTests.Incoming_SlotIsHeldAcrossTheHandlerAwait` 가 이 경계를 고정한다.
