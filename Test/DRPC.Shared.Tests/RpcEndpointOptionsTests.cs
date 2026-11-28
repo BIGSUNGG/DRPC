@@ -48,10 +48,12 @@ public class RpcEndpointOptionsTests
     [Fact]
     public void Endpoint_options_zero_connection_cap_restores_unlimited_accepts()
     {
-        // 0 is the opt-out from the finite default — the transport then accepts without a cap (null = transport default).
+        // 0 is the opt-out from the finite default. The transport resolves `null` as `RudpTransportOptions.
+        // DefaultMaxConnections` (1000 in Communication 2.8.0) and its setter rejects 0, so unlimited goes out as
+        // int.MaxValue — null would silently cap an unlimited listener at 1000.
         var endpoint = new RpcEndpointOptions { MaxConnections = 0 };
 
-        Assert.Null(endpoint.ToTransportOptions().MaxConnections);
+        Assert.Equal(int.MaxValue, endpoint.ToTransportOptions().MaxConnections);
     }
 
     [Theory]
