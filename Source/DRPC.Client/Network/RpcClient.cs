@@ -1,5 +1,6 @@
 using Communication.Network.RUDP;
 using Communication.Shared.Channels;
+using Communication.Shared.Reconnect;
 using DRPC.Shared.Network;
 
 namespace DRPC.Client.Network;
@@ -95,6 +96,32 @@ public static class RpcClient
     }
 
     /// <summary>Single path from transport-option assembly through connect and hub assembly (deduplication — structure review finding).</summary>
+    /// <summary>
+    /// Serializes connect loops: two concurrent connects that both carry a <see cref="ReconnectPolicy"/> must not run
+    /// two overlapping retry passes over the same candidates. The legacy single-attempt path never takes it.
+    /// </summary>
+    static readonly SemaphoreSlim ConnectGate = new(1, 1);
+
+    static readonly object CurrentEndpointGate = new();
+
+    static RpcEndpoint? currentEndpoint;
+
+    /// <summary>
+    /// The candidate the last successful connect reached, or null before the first one. Static because the connect
+    /// surface is: it answers "which server is this client on" for the failover case, and a second connect overwrites
+    /// it rather than keeping history.
+    /// </summary>
+    public static RpcEndpoint? CurrentEndpoint
+    {
+        get
+        {
+            lock (CurrentEndpointGate)
+            {
+                return currentEndpoint;
+            }
+        }
+    }
+
     static async Task<THub> ConnectCoreAsync<THub>(
         string host,
         int port,
@@ -104,18 +131,98 @@ public static class RpcClient
         RpcEndpointOptions? endpointOptions = null)
         where THub : Shared.Network.HubBase
     {
+        RpcEndpoint[] candidates = CandidatesOf(host, port, endpointOptions);
+        ReconnectPolicy? policy = endpointOptions?.ReconnectPolicy;
+
+        // No policy = the original one-shot behavior, including which exception escapes.
+        if (policy is null)
+        {
+            THub? direct = await TryConnectAsync(candidates[0], transportOptions, hubFactory, cancellationToken, endpointOptions)
+                .ConfigureAwait(false);
+
+            return direct ?? throw new InvalidOperationException("Failed to connect to server.");
+        }
+
+        await ConnectGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // One Random per loop: the jitter sequence is then reproducible across a session rather than reseeded.
+            var jitter = new Random();
+            int failedPasses = 0;
+
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                for (int i = 0; i < candidates.Length; i++)
+                {
+                    if (await TryConnectAsync(candidates[i], transportOptions, hubFactory, cancellationToken, endpointOptions)
+                            .ConfigureAwait(false) is { } hub)
+                    {
+                        return hub;
+                    }
+                }
+
+                failedPasses++;
+
+                if (policy.MaxAttempts is int maxAttempts && failedPasses >= maxAttempts)
+                {
+                    throw new InvalidOperationException(
+                        $"Failed to connect to server after {failedPasses} attempt(s) over {candidates.Length} endpoint(s).");
+                }
+
+                // NextDelay(0) is the wait before the first retry; the delay must stay cancellable so a cancelled or
+                // disposed client leaves no waiter behind.
+                await Task.Delay(policy.NextDelay(failedPasses - 1, jitter), cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            ConnectGate.Release();
+        }
+    }
+
+    /// <summary>One attempt against one candidate. Returns null for a transport refusal; throws what must not be retried.</summary>
+    static async Task<THub?> TryConnectAsync<THub>(
+        RpcEndpoint candidate,
+        RudpTransportOptions transportOptions,
+        Func<IMessageChannel, THub> hubFactory,
+        CancellationToken cancellationToken,
+        RpcEndpointOptions? endpointOptions)
+        where THub : Shared.Network.HubBase
+    {
         var connector = new RudpConnector();
 
-        if (!await connector.ConnectAsync(host, port, transportOptions, cancellationToken).ConfigureAwait(false)
-            || connector.Channel is null)
+        bool connected;
+        try
         {
-            throw new InvalidOperationException("Failed to connect to server.");
+            // The transport signals a refused, unreachable or timed-out host in both ways: a false result and a
+            // thrown socket/timeout exception. Both are failover events, so both end this candidate.
+            connected = await connector.ConnectAsync(candidate.Host, candidate.Port, transportOptions, cancellationToken)
+                    .ConfigureAwait(false)
+                && connector.Channel is not null;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning(
+                $"RPC connect to {candidate.Host}:{candidate.Port} failed: {ex.Message}");
+            return null;
+        }
+
+        if (!connected || connector.Channel is null)
+        {
+            return null;
         }
 
         IMessageChannel channel = connector.Channel;
+        THub hub;
         try
         {
-            THub hub = hubFactory(channel);
+            hub = hubFactory(channel);
 
             // The hub never constructs options itself: the surface that accepted them attaches them here, which is
             // what makes negotiated features readable through RpcEndpointOptions.PeerFeatures.
@@ -123,8 +230,6 @@ public static class RpcClient
             {
                 hub.AttachEndpointOptions(endpointOptions);
             }
-
-            return hub;
         }
         catch
         {
@@ -142,5 +247,46 @@ public static class RpcClient
 
             throw;
         }
+
+        lock (CurrentEndpointGate)
+        {
+            currentEndpoint = candidate;
+        }
+
+        // The connection gauge is tagged with the endpoint this client actually reached, so a failover is visible.
+        string endpointTag = candidate.Host + ":" + candidate.Port;
+        Shared.Observability.RpcMetrics.ConnectionsActiveDelta(1, endpointTag);
+        hub.Disconnected += () => Shared.Observability.RpcMetrics.ConnectionsActiveDelta(-1, endpointTag);
+
+        return hub;
+    }
+
+    /// <summary>The configured candidates, or the single host/port the caller passed (validated once, before connecting).</summary>
+    static RpcEndpoint[] CandidatesOf(string host, int port, RpcEndpointOptions? endpointOptions)
+    {
+        IReadOnlyList<RpcEndpoint>? configured = endpointOptions?.Endpoints;
+        if (configured is null || configured.Count == 0)
+        {
+            return new[] { new RpcEndpoint(host, port) };
+        }
+
+        var candidates = new RpcEndpoint[configured.Count];
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            RpcEndpoint candidate = configured[i];
+            if (string.IsNullOrWhiteSpace(candidate.Host))
+            {
+                throw new ArgumentException($"Endpoints[{i}].Host is empty.", nameof(endpointOptions));
+            }
+
+            if (candidate.Port is < 1 or > 65535)
+            {
+                throw new ArgumentException($"Endpoints[{i}].Port must be 1-65535.", nameof(endpointOptions));
+            }
+
+            candidates[i] = candidate;
+        }
+
+        return candidates;
     }
 }

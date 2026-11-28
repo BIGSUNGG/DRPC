@@ -1,5 +1,6 @@
 using System.Security.Cryptography.X509Certificates;
 using Communication.Network.RUDP;
+using Communication.Shared.Reconnect;
 
 namespace DRPC.Shared.Network;
 
@@ -18,6 +19,21 @@ public sealed class RpcEndpointOptions
 
     /// <summary>Connection key. null/empty uses the transport stack's default key.</summary>
     public string? ConnectionKey { get; set; }
+
+    /// <summary>
+    /// Failover candidates in preference order. When set (and non-empty) the client tries each endpoint in turn and the
+    /// separate <c>host</c>/<c>port</c> arguments of the connect call are ignored. null (default) keeps the
+    /// single-endpoint path exactly as it was.
+    /// </summary>
+    public IReadOnlyList<RpcEndpoint>? Endpoints { get; set; }
+
+    /// <summary>
+    /// Backoff between full passes over <see cref="Endpoints"/> (or over the single endpoint). null (default) means
+    /// one pass, then the documented <see cref="System.InvalidOperationException"/> — no retry and no waiting, which is
+    /// the behavior every existing caller has. Set it to let the client ride out an unreachable host or a restarting
+    /// server; <see cref="ReconnectPolicy.MaxAttempts"/> bounds the passes (null retries until cancelled).
+    /// </summary>
+    public ReconnectPolicy? ReconnectPolicy { get; set; }
 
     /// <summary>
     /// Whether a plaintext listener may start with the transport stack's public default connection key
