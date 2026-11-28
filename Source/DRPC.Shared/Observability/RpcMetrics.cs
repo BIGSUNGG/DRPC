@@ -38,7 +38,7 @@ public static class RpcMetrics
         RpcMeter.CreateCounter<long>("rpc.calls.completed", "{call}", "Inbound RPC dispatches that finished and answered.");
 
     static readonly Counter<long> CallsFailed =
-        RpcMeter.CreateCounter<long>("rpc.calls.failed", "{call}", "RPC calls that ended in an error response, tagged with the RpcErrorCode value.");
+        RpcMeter.CreateCounter<long>("rpc.calls.failed", "{call}", "RPC calls that failed and were answered with an error, tagged with the decimal RpcErrorCode value — or with send_failed when the answer itself could not be written to the transport (a local delivery failure has no wire code).");
 
     static readonly Counter<long> RequestsDropped =
         RpcMeter.CreateCounter<long>("rpc.requests.dropped", "{request}", "Inbound requests rejected or suppressed before reaching a handler, tagged with the reason.");
@@ -84,7 +84,7 @@ public static class RpcMetrics
         });
     }
 
-    /// <summary>Records a call that ended in an error response.</summary>
+    /// <summary>Records a call that ended in an error response. <paramref name="code"/> is the decimal <c>RpcErrorCode</c> value, or <c>send_failed</c> for an answer the transport refused.</summary>
     public static void CallFailed(string hub, string code)
     {
         if (!CallsFailed.Enabled)

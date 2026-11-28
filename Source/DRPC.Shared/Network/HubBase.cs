@@ -383,6 +383,14 @@ public abstract class HubBase : IHubBase, IDisposable
         _endpointOptions = endpointOptions;
         Volatile.Write(ref _receiverFilter, endpointOptions.ReceiverFilter);
         endpointOptions.PeerFeatures = PeerFeatures;
+
+        // The generated constructor publishes the contract before this call (RpcClient/RpcHost attach the options right
+        // after the hub factory runs), so the hello held back by the option gate is sent here. A contract published later
+        // sends it from PublishContract instead. Both orders are covered; only one EndpointOptions wins the race.
+        if (endpointOptions.EnableFeatureNegotiation && _contractHash is not null)
+        {
+            SendHello();
+        }
     }
 
     /// <summary>
@@ -444,6 +452,14 @@ public abstract class HubBase : IHubBase, IDisposable
 
     void SendHello()
     {
+        // Opt-in (default off) — the mixed-deployment guarantee. A 3.7.0 peer has no handler for message id 3 and drops
+        // the connection when one arrives, so an endpoint that did not ask for negotiation must never put a hello on the
+        // wire. Checked before the one-shot flag: a hello withheld here must still be sendable once the options arrive.
+        if (_endpointOptions?.EnableFeatureNegotiation != true)
+        {
+            return;
+        }
+
         if (Interlocked.Exchange(ref _helloSent, 1) != 0)
         {
             return;
@@ -496,7 +512,11 @@ public abstract class HubBase : IHubBase, IDisposable
         }
     }
 
-    /// <summary>Handles the peer's hello and answers with a hello-ack.</summary>
+    /// <summary>
+    /// Handles the peer's hello and answers with a hello-ack — regardless of <see cref="RpcEndpointOptions.EnableFeatureNegotiation"/>
+    /// on this side. Receiving is always safe: only a build that knows the hello sends one, so the peer already understands
+    /// the ack, and answering is what lets a 3.8 endpoint opted out of negotiation still take part in one it was offered.
+    /// </summary>
     public void OnReceivePeerHelloMessage(RpcPeerHelloMessage message)
         => Negotiate(message.ContractVersion, message.FeatureFlags, message.ContractHash, replyWithAck: true);
 
@@ -515,14 +535,11 @@ public abstract class HubBase : IHubBase, IDisposable
 
         EvaluateContract();
 
-        if (replyWithAck)
+        // After EvaluateContract, which may have disconnected this peer (RejectContractMismatch): acking then would be a
+        // send onto a dead session and would tell the peer the negotiation succeeded.
+        if (replyWithAck && !_contractMismatchRejected)
         {
             SendHelloAck();
-        }
-
-        if (_contractMismatchRejected)
-        {
-            return;
         }
     }
 
@@ -1246,11 +1263,17 @@ public abstract class HubBase : IHubBase, IDisposable
 
                 if (!oneWay)
                 {
-                    await SendOrRecordAsync(new ProcedureCallResponseMessage(envelope.ResponseCallId, result), mode, metricsHub)
+                    bool delivered = await SendOrRecordAsync(new ProcedureCallResponseMessage(envelope.ResponseCallId, result), mode, metricsHub)
                         .ConfigureAwait(false);
-                }
 
-                metricsStatus = "ok";
+                    // An answer that never left the transport is not a completed call: the same failure-routed outcome the
+                    // error paths report, so rpc.calls.completed and rpc.calls.failed never disagree about one call.
+                    metricsStatus = delivered ? "ok" : "error";
+                }
+                else
+                {
+                    metricsStatus = "ok";
+                }
             }
             catch (OperationCanceledException) when (callState is { } cancelled && cancelled.Source.IsCancellationRequested)
             {
@@ -1382,15 +1405,19 @@ public abstract class HubBase : IHubBase, IDisposable
         => SendOrRecordAsync(new ProcedureCallErrorMessage(callId, errorCode, message), mode, MetricHubName);
 
     /// <summary>
-    /// Sends an answer for a received call and records a delivery failure as <c>rpc.calls.failed{code=send_failed}</c> plus
-    /// one Trace entry. The exception is swallowed on purpose: the answer cannot be delivered anyway (the caller runs into
-    /// its own timeout) and rethrowing would only make the dispatch catch answer the same error a second time.
+    /// Sends an answer for a received call and reports whether it reached the transport. A failure is recorded as
+    /// <c>rpc.calls.failed{code=send_failed}</c> plus one Trace entry, and the caller turns it into the call's outcome — the
+    /// two instruments stay consistent (a call that could not answer is not also counted as <c>status="ok"</c>). The
+    /// exception is swallowed on purpose: the answer cannot be delivered anyway (the caller runs into its own timeout) and
+    /// rethrowing would only make the dispatch catch answer the same error a second time.
     /// </summary>
-    async Task SendOrRecordAsync(object message, RpcDeliveryMode mode, string hubForMetrics)
+    /// <returns>True when the session accepted the message, false when the send threw.</returns>
+    async Task<bool> SendOrRecordAsync(object message, RpcDeliveryMode mode, string hubForMetrics)
     {
         try
         {
             await _session.SendAsync(message, mode.ToSendOptions()).ConfigureAwait(false);
+            return true;
         }
         catch (Exception ex)
         {
@@ -1400,6 +1427,7 @@ public abstract class HubBase : IHubBase, IDisposable
             }
 
             System.Diagnostics.Trace.TraceError($"RPC answer send failed ({message.GetType().Name}): {ex}");
+            return false;
         }
     }
 

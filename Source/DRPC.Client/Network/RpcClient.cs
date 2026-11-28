@@ -97,10 +97,12 @@ public static class RpcClient
 
     /// <summary>Single path from transport-option assembly through connect and hub assembly (deduplication — structure review finding).</summary>
     /// <summary>
-    /// Serializes connect loops: two concurrent connects that both carry a <see cref="ReconnectPolicy"/> must not run
-    /// two overlapping retry passes over the same candidates. The legacy single-attempt path never takes it.
+    /// Serializes connect loops per destination: two concurrent connects that both carry a
+    /// <see cref="ReconnectPolicy"/> must not run two overlapping retry passes over the same candidates. Keyed by the
+    /// candidate set rather than process-wide, so an unrelated client (another server, another endpoint list) never waits
+    /// behind this one's retry loop. The legacy single-attempt path never takes it.
     /// </summary>
-    static readonly SemaphoreSlim ConnectGate = new(1, 1);
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> ConnectGates = new(StringComparer.Ordinal);
 
     static readonly object CurrentEndpointGate = new();
 
@@ -143,12 +145,17 @@ public static class RpcClient
             return direct ?? throw new InvalidOperationException("Failed to connect to server.");
         }
 
-        await ConnectGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // One gate per candidate set: same-destination connects serialize, everything else proceeds immediately.
+        SemaphoreSlim gate = ConnectGates.GetOrAdd(
+            string.Join(",", System.Linq.Enumerable.Select(candidates, static c => c.Host + ":" + c.Port)),
+            static _ => new SemaphoreSlim(1, 1));
+
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             // One Random per loop: the jitter sequence is then reproducible across a session rather than reseeded.
             var jitter = new Random();
-            int failedPasses = 0;
+            int consecutiveFailures = 0;
 
             while (true)
             {
@@ -161,24 +168,26 @@ public static class RpcClient
                     {
                         return hub;
                     }
+
+                    // MaxAttempts counts consecutive failed attempts, one per candidate try — the meaning
+                    // Communication.Shared.Reconnect.ReconnectPolicy documents (not whole passes over the list).
+                    consecutiveFailures++;
+
+                    if (policy.MaxAttempts is int maxAttempts && consecutiveFailures >= maxAttempts)
+                    {
+                        throw new InvalidOperationException(
+                            $"Failed to connect to server after {consecutiveFailures} attempt(s) over {candidates.Length} endpoint(s).");
+                    }
                 }
 
-                failedPasses++;
-
-                if (policy.MaxAttempts is int maxAttempts && failedPasses >= maxAttempts)
-                {
-                    throw new InvalidOperationException(
-                        $"Failed to connect to server after {failedPasses} attempt(s) over {candidates.Length} endpoint(s).");
-                }
-
-                // NextDelay(0) is the wait before the first retry; the delay must stay cancellable so a cancelled or
-                // disposed client leaves no waiter behind.
-                await Task.Delay(policy.NextDelay(failedPasses - 1, jitter), cancellationToken).ConfigureAwait(false);
+                // NextDelay(0) is the wait before the first retry (after one failed attempt); the delay must stay
+                // cancellable so a cancelled or disposed client leaves no waiter behind.
+                await Task.Delay(policy.NextDelay(consecutiveFailures - 1, jitter), cancellationToken).ConfigureAwait(false);
             }
         }
         finally
         {
-            ConnectGate.Release();
+            gate.Release();
         }
     }
 

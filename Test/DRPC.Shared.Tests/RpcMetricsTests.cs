@@ -109,6 +109,10 @@ public class RpcMetricsTests
 
         Assert.Equal(1d, metrics.Sum("rpc.calls.failed"));
         Assert.Equal("send_failed", metrics.Single("rpc.calls.failed").Tag("code"));
+
+        // F01(b): the two instruments must agree about the call. An answer the transport refused was not a success —
+        // reporting status="ok" next to failed{send_failed} made the completion and failure counters contradict.
+        Assert.Equal("error", metrics.Single("rpc.calls.completed").Tag("status"));
         Assert.Equal(0d, metrics.Sum("rpc.calls.active"));
     }
 

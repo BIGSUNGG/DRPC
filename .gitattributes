@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Shell scripts must keep LF on every platform: CRLF breaks the shebang and `set -e` lines.
+*.sh text eol=lf

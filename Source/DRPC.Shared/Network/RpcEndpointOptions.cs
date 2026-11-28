@@ -123,9 +123,23 @@ public sealed class RpcEndpointOptions
     public RudpRemoteCertificateValidation? TlsCertificateValidation { get; set; }
 
     /// <summary>
+    /// Opts this endpoint into feature negotiation (the RPC hello/ack pair — wire message ids 3 and 4). Default
+    /// <c>false</c>: nothing is put on the wire that a 3.7.0 peer would not understand.
+    /// <para>
+    /// <b>Mixed deployment.</b> A 3.7.0 peer does not register ids 3/4 and drops the connection when one arrives, so turn
+    /// this on only when <i>every</i> peer runs 3.8 or later. It must be enabled on both ends to gain the features, while a
+    /// peer that receives a hello always answers with an ack (receiving is safe: only a 3.8+ build sends one) — so an
+    /// older side may stay opted out and still end up with the negotiated features.
+    /// </para>
+    /// Read at the moment the contract is published or these options are attached, so a change after connect has no effect.
+    /// </summary>
+    public bool EnableFeatureNegotiation { get; set; }
+
+    /// <summary>
     /// Optional features negotiated with the peer through the RPC hello — the intersection of both ends' support.
-    /// <see cref="RpcPeerFeatures.None"/> until a hello arrives, and permanently <c>None</c> when the peer is an older
-    /// build that sends no hello (its calls keep the pre-negotiation wire path). Read-only: the hub writes it.
+    /// <see cref="RpcPeerFeatures.None"/> until a hello arrives, and permanently <c>None</c> when neither
+    /// <see cref="EnableFeatureNegotiation"/> is set nor the peer sends a hello (its calls keep the pre-negotiation wire
+    /// path). Read-only: the hub writes it.
     /// </summary>
     public RpcPeerFeatures PeerFeatures { get; internal set; }
 

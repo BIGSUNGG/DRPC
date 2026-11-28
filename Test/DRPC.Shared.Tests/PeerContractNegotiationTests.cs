@@ -41,7 +41,9 @@ public class PeerContractNegotiationTests
     [Fact]
     public void Hello_round_trip_enables_every_feature_both_ends_advertise()
     {
-        var options = new RpcEndpointOptions();
+        // Only the initiating side opts in: receiving and acking is unconditional, which is what lets a peer left at the
+        // 3.7.0-compatible default still finish a negotiation someone else started.
+        var options = new RpcEndpointOptions { EnableFeatureNegotiation = true };
         var clientSession = new FakeSession();
         var serverSession = new FakeSession();
         using var client = new TestHub(clientSession);
@@ -62,6 +64,62 @@ public class PeerContractNegotiationTests
         Assert.Equal(expected, options.PeerFeatures);
         Assert.Equal(RpcContract.Version, hello.ContractVersion);
         Assert.Equal(RpcContract.LocalFeatures, (RpcPeerFeatures)hello.FeatureFlags);
+    }
+
+    /// <summary>
+    /// Mixed-deployment guard (F04 default): an endpoint that did not opt in publishes its contract and still puts no
+    /// hello on the wire — a 3.7.0 peer would drop the connection on message id 3.
+    /// </summary>
+    [Fact]
+    public void Default_options_never_send_a_hello_even_after_the_contract_is_published()
+    {
+        var options = new RpcEndpointOptions();
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        hub.AttachEndpointOptions(options);
+
+        hub.PublishContractForTest(ContractA);
+
+        Assert.DoesNotContain(session.Sent, static message => message is RpcPeerHelloMessage or RpcPeerHelloAckMessage);
+        Assert.Equal(RpcPeerFeatures.None, hub.PeerFeatures);
+        Assert.Equal(RpcPeerFeatures.None, options.PeerFeatures);
+    }
+
+    /// <summary>Receiving is always safe: a hello is answered and its features are enabled even though this end never initiates.</summary>
+    [Fact]
+    public void Default_options_still_answer_a_received_hello_and_activate_its_features()
+    {
+        var options = new RpcEndpointOptions();
+        var serverSession = new FakeSession();
+        using var server = new TestHub(serverSession);
+        server.AttachEndpointOptions(options);
+        server.PublishContractForTest(ContractA);
+
+        server.OnReceivePeerHelloMessage(
+            new RpcPeerHelloMessage(RpcContract.Version, (uint)RpcContract.LocalFeatures, RpcContract.ComputeHash(ContractA)));
+
+        Assert.Single(serverSession.Sent.OfType<RpcPeerHelloAckMessage>());
+        Assert.Equal(RpcContract.LocalFeatures, server.PeerFeatures);
+        Assert.Equal(RpcContract.LocalFeatures, options.PeerFeatures);
+    }
+
+    /// <summary>
+    /// The real connect/listen order: the generated constructor publishes the contract before the endpoint options are
+    /// attached. The withheld hello must still go out once the opt-in arrives — otherwise enabling the option would do
+    /// nothing at all.
+    /// </summary>
+    [Fact]
+    public void Opting_in_after_the_contract_was_published_sends_the_held_back_hello()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+
+        hub.PublishContractForTest(ContractA);
+        Assert.DoesNotContain(session.Sent, static message => message is RpcPeerHelloMessage);
+
+        hub.AttachEndpointOptions(new RpcEndpointOptions { EnableFeatureNegotiation = true });
+
+        Assert.Single(session.Sent.OfType<RpcPeerHelloMessage>());
     }
 
     /// <summary>A feature one end does not advertise is silently off — never an error.</summary>
@@ -139,6 +197,8 @@ public class PeerContractNegotiationTests
             new RpcPeerHelloMessage(RpcContract.Version, (uint)RpcContract.LocalFeatures, RpcContract.ComputeHash("different")));
 
         Assert.Equal(1, serverSession.DisconnectCount);
+        // The ack must not follow the disconnect: it would be a send onto a dead session and would report success.
+        Assert.Empty(serverSession.Sent.OfType<RpcPeerHelloAckMessage>());
     }
 
     /// <summary>A matching contract must not count and must not disconnect, even under the strict policy.</summary>
@@ -180,6 +240,7 @@ public class PeerContractNegotiationTests
         var serverSession = new FakeSession();
         using var client = new TestHub(clientSession);
         using var server = new TestHub(serverSession);
+        client.AttachEndpointOptions(new RpcEndpointOptions { EnableFeatureNegotiation = true });
 
         client.PublishContractForTest(ContractA);
         client.PublishContractForTest(ContractA);

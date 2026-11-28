@@ -31,8 +31,9 @@ public class RudpLoopbackTests
     public async Task Generated_hubs_negotiate_the_contract_and_features_over_the_wire()
     {
         int port = NextPort();
-        var serverOptions = new RpcEndpointOptions { ConnectionKey = Key };
-        var clientOptions = new RpcEndpointOptions { ConnectionKey = Key };
+        // Negotiation is opt-in on both ends (F04 default: no hello/ack on the wire for a mixed deployment).
+        var serverOptions = new RpcEndpointOptions { ConnectionKey = Key, EnableFeatureNegotiation = true };
+        var clientOptions = new RpcEndpointOptions { ConnectionKey = Key, EnableFeatureNegotiation = true };
         var accepted = new TaskCompletionSource<E2EServerHub>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         RpcListenHandle handle = await E2EServerHub.ListenAsync(port, serverOptions, hub =>
@@ -1057,13 +1058,19 @@ public class RudpLoopbackTests
         int port = NextPort();
         var accepted = new TaskCompletionSource<E2EServerHub>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        RpcListenHandle handle = await E2EServerHub.ListenAsync(port, Key, hub =>
+        // Negotiation is opt-in (F04): the feature-dependent tests below (wire cancellation, deadline budget) only get V2
+        // frames from a negotiated peer, so this pair asks for it on both ends. Tests that do not need a feature connect
+        // with the key overload and exercise the default V1 path instead.
+        var serverOptions = new RpcEndpointOptions { ConnectionKey = Key, EnableFeatureNegotiation = true };
+        var clientOptions = new RpcEndpointOptions { ConnectionKey = Key, EnableFeatureNegotiation = true };
+
+        RpcListenHandle handle = await E2EServerHub.ListenAsync(port, serverOptions, hub =>
         {
             accepted.TrySetResult(hub);
             return Task.CompletedTask;
         });
 
-        E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
+        E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, clientOptions);
         E2EServerHub server = await accepted.Task;
         return (server, client, handle);
     }
