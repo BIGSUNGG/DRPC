@@ -390,7 +390,7 @@ using GameClientHub hub = await GameClientHub.ConnectAsync("ignored", 0, options
 Console.WriteLine(RpcClient.CurrentEndpoint);   // the candidate that accepted, e.g. 10.0.0.5:7777
 ```
 
-Candidates are tried in order. A pass that fails on every candidate waits `ReconnectPolicy.NextDelay(pass)` and starts over; `MaxAttempts` caps consecutive failed passes (`null` = until cancelled). Without a policy the previous single-shot behavior is kept, including the `InvalidOperationException` on failure. The backoff wait is cancellable, and policy loops are serialized so parallel `ConnectAsync` calls cannot fan out into duplicate loops. The wire format is unchanged.
+Candidates are tried in order. A failed candidate counts as one consecutive failure (a pass that fails on every candidate waits `ReconnectPolicy.NextDelay(failures - 1)` and starts over), and `MaxAttempts` caps those consecutive connect failures — `null` = until cancelled. Without a policy the previous single-shot behavior is kept, including the `InvalidOperationException` on failure. The backoff wait is cancellable, and the retry loop is serialized **per destination** (the sorted candidate `host:port` list), so parallel `ConnectAsync` calls to the same destination cannot fan out into duplicate loops while unrelated destinations never queue behind each other. The wire format is unchanged.
 
 ## Receiver Filter (Interest Management)
 
