@@ -44,13 +44,18 @@ public static class HubSessionFactory
     /// A positive <paramref name="maxConnections"/> caps concurrently accepted connections (at the cap,
     /// new connection attempts are rejected immediately while accepts continue;
     /// Communication 2.0.1 <c>RudpTransportOptions.MaxConnections</c> — server side only);
-    /// 0 (default) means unlimited, negative values are rejected.
+    /// 0 (default) means unlimited, negative values are rejected. (Communication 2.8.0's own default is 1000, so
+    /// 0 is applied explicitly as <c>null</c> to keep DRPC's documented unlimited meaning.)
     /// A positive <paramref name="disconnectTimeoutMs"/> sets the disconnect-detection window
     /// (Communication <c>RudpTransportOptions.DisconnectTimeout</c>); 0 (default) keeps the transport
     /// stack default (5000 ms), negative values are rejected.
     /// When <paramref name="tls"/> is set, the channel is delivered only after a DTLS 1.2 handshake
     /// completes (Communication 2.5.0 <c>RudpTransportOptions.Tls</c> — server: <c>ServerCertificate</c>,
     /// client: <c>TargetHost</c>/<c>RemoteCertificateValidation</c> required). null (default) means plaintext.
+    /// <paramref name="allowInsecurePlaintextDefaults"/> keeps Communication 2.8.0's fail-closed listener guard
+    /// satisfied when the key is still the public default and TLS is unset. <c>true</c> (default) preserves
+    /// DRPC's pre-2.8.0 behavior (keyless loopback/private-network listeners start); <c>false</c> opts into the
+    /// transport default and makes such a listener refuse to start.
     /// </summary>
     public static RudpTransportOptions CreateTransportOptions(
         string? connectionKey,
@@ -58,7 +63,8 @@ public static class HubSessionFactory
         int maxConnections = 0,
         bool enableCrc32c = false,
         RudpTlsOptions? tls = null,
-        int disconnectTimeoutMs = 0)
+        int disconnectTimeoutMs = 0,
+        bool allowInsecurePlaintextDefaults = true)
     {
         if (connectTimeoutMs < 0)
         {
@@ -90,6 +96,11 @@ public static class HubSessionFactory
         {
             options.MaxConnections = maxConnections;
         }
+        else
+        {
+            // Communication 2.8.0 defaults this to 1000; 0 still means unlimited in DRPC's contract.
+            options.MaxConnections = null;
+        }
 
         if (disconnectTimeoutMs > 0)
         {
@@ -105,6 +116,9 @@ public static class HubSessionFactory
         {
             options.Tls = tls;
         }
+
+        // Explicit either way: the option is pinned to DRPC's documented behavior, not to the package default.
+        options.AllowInsecurePlaintextDefaults = allowInsecurePlaintextDefaults;
 
         return options;
     }

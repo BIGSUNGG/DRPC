@@ -320,10 +320,11 @@ Rules that matter:
 - The DTLS handshake completes after the connection key is accepted; handshake failure or timeout fails the connection. Handshake tuning knobs are intentionally not exposed.
 - `RpcEndpointOptions.EnableCrc32c` is a separate both-ends-must-match integrity flag.
 - `ConnectionKey` left `null`/unset does **not** mean "no key": it falls back to the transport layer's default key — a public constant, not authentication. Never rely on it for access control; pair it with DTLS and app-layer authorization (`AuthorizeRequestAsync`).
+- A plaintext listener that keeps that default key still starts: `RpcEndpointOptions.AllowInsecurePlaintextDefaults` defaults to `true` in DRPC, preserving the behavior before the Communication 2.8.0 pin. Set it to `false` to adopt the transport's fail-closed guard — a listener with no TLS and the public default key is then refused at start.
 
 ## Connection Options
 
-`RpcEndpointOptions` bundles endpoint settings (all default to unset): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, default `RpcEndpointOptions.DefaultMaxConnections` = 1024; 0 = unlimited, the previous behavior), `EnableCrc32c`, and the TLS fields above. Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
+`RpcEndpointOptions` bundles endpoint settings (all default to unset except the finite cap): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, default `RpcEndpointOptions.DefaultMaxConnections` = 1024; 0 = unlimited, the previous behavior), `EnableCrc32c`, `AllowInsecurePlaintextDefaults` (server-side; default `true` keeps keyless plaintext listeners working, `false` makes the transport refuse them), and the TLS fields above. Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
 
 For code that composes hubs manually instead of using generated wiring, `RpcClient.ConnectAsync<THub>` (with a connect-timeout overload) and `RpcHost.ListenAsync<THub>` (with a `maxConnections` overload) are the underlying helpers.
 

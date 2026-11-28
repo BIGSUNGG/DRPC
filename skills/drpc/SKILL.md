@@ -214,6 +214,7 @@ Generated connection surfaces per hub (overload families):
 - `ConnectAsync(host, port [, connectionKey | RpcEndpointOptions] [, CancellationToken])`
 - `ListenAsync(port [, connectionKey | RpcEndpointOptions] [, onConnected] [, CancellationToken])`
 - `connectionKey` `null`/omitted means the transport layer's default key — a public constant, **not authentication**. Never use it as an auth mechanism; combine it with DTLS and app-layer authorization (`AuthorizeRequestAsync`).
+- A keyless **plaintext** listener still starts: `RpcEndpointOptions.AllowInsecurePlaintextDefaults` is `true` by default in DRPC (Communication 2.8.0's own default is `false`). Set it to `false` to make the transport refuse a listener that has no TLS and the public default key.
 - Outgoing stubs are **async-only** (`{Method}Async`); round-trip stubs take an optional trailing `CancellationToken`. One-way stubs take no token (nothing to wait for).
 - `RpcListenHandle`: `IAsyncDisposable`, `ListenTask` (always completes on stop/cancel), `ActiveConnectionCount`.
 
@@ -331,6 +332,7 @@ While draining, new requests are refused — round-trips get `Overloaded`, one-w
 
 **Connection budget.** `RpcEndpointOptions.ConnectTimeoutMs` (default 0 = transport default ≈ 5 s) bounds silent-host connect failures; or use the `RpcClient.ConnectAsync<THub>(host, port, key, connectTimeoutMs, factory)` overload.
 **Dead-peer detection.** `RpcEndpointOptions.DisconnectTimeoutMs` (default 0 = transport default 5000 ms) bounds how long a silent peer is kept before disconnect; raise for lossy/mobile links.
+**Plaintext default guard.** Communication 2.8.0 refuses to start a listener with no TLS and the public default `ConnectionKey`. DRPC keeps the pre-2.8.0 behavior by default (`RpcEndpointOptions.AllowInsecurePlaintextDefaults = true`); set it to `false` for fail-closed, or change the key / enable DTLS.
 
 **DTLS 1.2 encryption (opt-in, delegated to the transport).** Setting any TLS field on either endpoint turns on encryption; **both ends must enable it**. The DTLS handshake completes after the connection key is accepted; failure/timeout fails the connection. Handshake tuning knobs are intentionally not exposed.
 
@@ -381,7 +383,7 @@ await using var handle = await RpcHost.ListenAsync<GameServerHub>(9050, 100, "se
 ```
 
 - `RpcHost.ListenAsync<THub>(port, connectionKey, hubFactory, onConnected, ct)` is the no-cap overload (the listen-side cap is still the finite `RpcEndpointOptions.DefaultMaxConnections` = 1024); `onConnected` may be `null`.
-- Options-batch variants bundle everything: `RpcClient.ConnectWithOptionsAsync<THub>(host, port, RpcEndpointOptions, hubFactory, ct)` and `RpcHost.ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — key, connect timeout, `MaxConnections`, CRC32c, and DTLS in one object. `MaxConnections = 0` there restores unlimited accepts.
+- Options-batch variants bundle everything: `RpcClient.ConnectWithOptionsAsync<THub>(host, port, RpcEndpointOptions, hubFactory, ct)` and `RpcHost.ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — key, connect timeout, `MaxConnections`, CRC32c, `AllowInsecurePlaintextDefaults`, and DTLS in one object. `MaxConnections = 0` there restores unlimited accepts.
 
 ### Error hygiene & recovery
 

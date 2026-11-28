@@ -26,6 +26,7 @@ updated: 2026-09-09
 
 - [[../02-Architecture/Overview|Architecture Overview]] — 패키지 그래프·호출 흐름·페이로드 인코딩
 - [[../03-Reference/Public-API]] — 표면·패키지·진단·빌드 명령
+- [[../03-Reference/Configuration|Configuration]] — 엔드포인트 옵션·평문 기본 경로
 - [[../04-Guides/Getting-Started]] — RPC 선언하고 호출하기
 - [[../06-Troubleshooting/Known-Issues|Known-Issues]] — 함정·한계·빌드 이슈
 

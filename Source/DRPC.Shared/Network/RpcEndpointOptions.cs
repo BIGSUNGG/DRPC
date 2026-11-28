@@ -20,6 +20,16 @@ public sealed class RpcEndpointOptions
     public string? ConnectionKey { get; set; }
 
     /// <summary>
+    /// Whether a plaintext listener may start with the transport stack's public default connection key
+    /// (Communication 2.8.0 <c>RudpTransportOptions.AllowInsecurePlaintextDefaults</c>). Default <c>true</c> keeps
+    /// DRPC's behavior before the 2.8.0 pin: a keyless, TLS-less <c>ListenAsync</c> still starts on loopback or a
+    /// private network. Set <c>false</c> for the transport's fail-closed default — a listener with no TLS and the
+    /// public default key then refuses to start; configure <see cref="ConnectionKey"/> or TLS instead.
+    /// Server-side only (the client never starts a listener).
+    /// </summary>
+    public bool AllowInsecurePlaintextDefaults { get; set; } = true;
+
+    /// <summary>
     /// Client-side connect attempt limit (ms). Bounds silent-host (blackhole) connection failures to this
     /// duration. 0 (default) uses the transport stack default (about 5s). Negative values are rejected.
     /// </summary>
@@ -93,7 +103,8 @@ public sealed class RpcEndpointOptions
     /// </summary>
     public RudpTransportOptions ToTransportOptions()
         => HubSessionFactory.CreateTransportOptions(
-            ConnectionKey, ConnectTimeoutMs, MaxConnections, EnableCrc32c, TlsOptions, DisconnectTimeoutMs);
+            ConnectionKey, ConnectTimeoutMs, MaxConnections, EnableCrc32c, TlsOptions, DisconnectTimeoutMs,
+            AllowInsecurePlaintextDefaults);
 
     /// <summary>Assembles an <see cref="RudpTlsOptions"/> from the set TLS fields. <c>null</c> (plaintext) when nothing is set.</summary>
     private RudpTlsOptions? TlsOptions

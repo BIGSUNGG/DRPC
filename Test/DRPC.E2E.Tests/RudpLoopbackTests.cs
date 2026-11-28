@@ -257,7 +257,7 @@ public class RudpLoopbackTests
         Assert.True(await Within(handle.DrainAsync(TimeSpan.FromSeconds(15))));
 
         // The drain returned only after the implementation finished, and the response is on its way to the caller.
-        Assert.True(E2EServerHub.SlowFinished.Contains(slowDelayMs));
+        Assert.Contains(slowDelayMs, E2EServerHub.SlowFinished);
         Assert.Equal(slowDelayMs, await Within(inFlight));
     }
 
@@ -299,6 +299,19 @@ public class RudpLoopbackTests
 
         Assert.True(await Within(drain));
         Assert.Equal(slowDelayMs, await Within(inFlight));
+    }
+
+    [Fact]
+    public async Task Default_plaintext_listener_starts_and_serves_without_a_key_or_tls()
+    {
+        // The documented simple path: no connection key, no TLS. It must keep working after the transport pin bump
+        // (Communication 2.8.0 refuses a plaintext listener on the public default key unless explicitly allowed).
+        int port = NextPort();
+
+        await using var handle = await E2EServerHub.ListenAsync(port, _ => Task.CompletedTask);
+        using var client = await E2EClientHub.ConnectAsync("127.0.0.1", port);
+
+        Assert.Equal(5, await Within(client.AddAsync(2, 3)));
     }
 
     [Fact]
