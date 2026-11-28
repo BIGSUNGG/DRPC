@@ -3,10 +3,20 @@ project: DS_RPC
 type: meta
 status: stable
 tags: [meta, changelog]
-updated: 2026-11-28
+updated: 2026-11-29
 ---
 
 # Changelog
+
+## 2026-11-29 — Round 1 리뷰 지적 수정: `MaxConnections` 무제한 매핑·비-nullable `string` 반환 정규화·문서 정정
+
+브랜치 `audit/round1` 의 라운드 1 리뷰 판정서(`.crew/reviews/round1-RPC.md`, PASS_WITH_NOTES)가 지적한 9건을 처리했다. 지적별 커밋 1개, 되돌리면 실패하는 회귀 테스트를 동반한다.
+
+| 지적 | 커밋 | 내용 |
+| --- | --- | --- |
+| 1 — `MaxConnections = null` 매핑 회귀 | 이 커밋 | `0 = 무제한` 이 전송 옵션에 `int.MaxValue` 로 나간다(2.8.0 은 `null` 을 `?? DefaultMaxConnections`(1000)로 해석) + 계약을 잘못 전파한 문서 6곳 정정 |
+
+- **지적 1 (기능 회귀)** — `HubSessionFactory.CreateTransportOptions(..., maxConnections: 0)` 이 `RudpTransportOptions.MaxConnections = null` 을 실었다. Communication 2.7.1 에는 `??` 보정이 없어 `null` 이 곧 무제한이었지만, 2.8.0 은 `options?.MaxConnections ?? DefaultMaxConnections` 로 해석하고 설정자도 0 을 거부한다 — 즉 `RpcEndpointOptions.MaxConnections = 0`(문서화된 무제한)이 **1000 으로 캡**되고, 그마저도 DRPC 기본 상한 1024 **보다 낮았다**. 전송 옵션에는 `int.MaxValue` 를 싣는다(유일하게 실질 무제한인 정수 상한). `HubSessionFactoryTests.Transport_options_max_connections_maps_and_defaults` 가 `int.MaxValue` 와 "전송 기본 1000 보다 크다"를 함께 고정한다. 와이어 포맷·공개 시그니처 무변경.
 
 ## 2026-11-28 — Round 1 보완: ARCH-001 핀 상향·평문 기본 경로 옵션 + Release 경고 6→0
 
@@ -17,7 +27,7 @@ updated: 2026-11-28
 | RPC-ARCH-001 | S2 | `7964979` | E2E `RudpLoopbackTests.Default_plaintext_listener_starts_and_serves_without_a_key_or_tls` + `dotnet list package --include-transitive` |
 | Release 경고 6→0 | — | `7964979`·이 커밋 | `dotnet build DRPC.slnx -c Release` 경고 0 / 오류 0 |
 
-- **RPC-ARCH-001 (S2)** — `Directory.Build.props` 핀을 MessageProtocol **3.2.2**·Communication **2.8.0** 으로 올렸다. 핀 상향 직후 키/TLS 없는 `ListenAsync` 가 Communication 2.8.0 의 fail-closed 가드에서 `InvalidOperationException`(`Refusing to start a plaintext RUDP listener with the public default connection key ...`)으로 죽는 것을 E2E 로 먼저 재현했다. 2.8.0 어셈블리(ilspycmd)에서 실제 옵션 `RudpTransportOptions.AllowInsecurePlaintextDefaults`(기본 `false`)를 확인하고, `RpcEndpointOptions.AllowInsecurePlaintextDefaults` 로 동일 이름을 노출하되 **기본 `true`** 로 기존 동작(키 없는 로컬/사설망 연결)을 유지했다. `false` 는 전송의 fail-closed 기본을 따른다([[../03-Reference/Configuration|Configuration]]). 2.8.0 의 `MaxConnections` 기본 1000 변경은 `0 = 무제한` 계약을 지키도록 `null` 을 명시해 기존 테스트 2건 회귀를 복구했다.
+- **RPC-ARCH-001 (S2)** — `Directory.Build.props` 핀을 MessageProtocol **3.2.2**·Communication **2.8.0** 으로 올렸다. 핀 상향 직후 키/TLS 없는 `ListenAsync` 가 Communication 2.8.0 의 fail-closed 가드에서 `InvalidOperationException`(`Refusing to start a plaintext RUDP listener with the public default connection key ...`)으로 죽는 것을 E2E 로 먼저 재현했다. 2.8.0 어셈블리(ilspycmd)에서 실제 옵션 `RudpTransportOptions.AllowInsecurePlaintextDefaults`(기본 `false`)를 확인하고, `RpcEndpointOptions.AllowInsecurePlaintextDefaults` 로 동일 이름을 노출하되 **기본 `true`** 로 기존 동작(키 없는 로컬/사설망 연결)을 유지했다. `false` 는 전송의 fail-closed 기본을 따른다([[../03-Reference/Configuration|Configuration]]). 2.8.0 의 `MaxConnections` 기본 1000 변경은 `0 = 무제한` 계약을 지키도록 기존 테스트 2건 회귀를 복구했다 — ** 단 그때 실은 `null` 은 2.8.0 이 `?? DefaultMaxConnections`(1000)로 해석해 무제한 리스너를 1000 으로 캡했다(리뷰 지적 1). 2026-11-29 절에서 `int.MaxValue` 매핑으로 수정했다.
 - **Release 경고 6→0** — (1) Benchmarks `CS0067`: `BenchSession.Disconnect()` 가 `Disconnected` 를 실제로 발생시키도록 수정. (2) Sandbox.Server·E2E `SYSLIB0057`: `new X509Certificate2(pfx, ...)` → `X509CertificateLoader.LoadPkcs12(...)`. (3) 생성 허브 `CS8629` ×2: `RpcPayload.EmitWrite` 의 nullable 분기가 `if (x.HasValue) { T v = x.Value; }` 로 리스트 인덱서를 두 번 평가하던 것을 `if (x is { } __value)` 로 바꿔 흐름 분석이 값을 증명하게 했다(생성 결과는 동일 의미, 생성기 테스트 기대 문자열 갱신). (4) `xUnit2017`: `Assert.True(list.Contains(x))` → `Assert.Contains(x, list)`. 전역 `NoWarn`·`#pragma` 억제는 추가하지 않았다.
 - **게이트** — `dotnet build DRPC.slnx -c Release` **경고 0 / 오류 0**, `dotnet test DRPC.slnx -c Release --no-build` **238 통과 / 0 실패**(생성기 100·Shared 83·E2E 55). 회귀 테스트는 수정 전 실패를 실측했다.
 

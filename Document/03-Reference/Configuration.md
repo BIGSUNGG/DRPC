@@ -21,7 +21,7 @@ DRPC가 노출하는 런타임 옵션 요약. 전송 스택의 전체 옵션 원
 | `ConnectionKey` | 접속 키. `null`/빈 문자열이면 전송 기본 키(공개 상수) — 인증 아님 | `null` |
 | `ConnectTimeoutMs` | 클라이언트 연결 시도 상한(ms). 0=전송 기본(약 5초), 음수 거부 | `0` |
 | `DisconnectTimeoutMs` | 끊김 판정 창(ms). 0=전송 기본(5000ms), 음수 거부 | `0` |
-| `MaxConnections` | 서버 동시 수락 상한. 0=무제한(전송의 1000 기본을 **명시적 null** 로 해제), 음수 거부 | `1024`(`DefaultMaxConnections`) |
+| `MaxConnections` | 서버 동시 수락 상한. 0=무제한(전송 옵션에 **`int.MaxValue`** 로 실어 보낸다 — Communication 2.8.0 은 `null` 을 `?? DefaultMaxConnections`(1000)로 해석하므로 null 은 무제한이 아니다), 음수 거부 | `1024`(`DefaultMaxConnections`) |
 | `EnableCrc32c` | 패킷 무결성(CRC32c). 양단 일치 필수, 검출 전용 | `false` |
 | `AllowInsecurePlaintextDefaults` | 평문 + 공개 기본 키 리스너 시작 허용. 아래 §평문 기본 경로 참고 | `true` |
 | `ServerCertificate` | 서버 DTLS 1.2 인증서 | `null`(평문) |
@@ -69,8 +69,9 @@ RudpTransportOptions CreateTransportOptions(
 ```
 
 `RpcEndpointOptions` 를 거치지 않고 직접 전송 옵션을 만드는 수동 조립 경로다. 마지막 인자도 기본값이
-`true` 라 기존 호출처는 무변경 호환이다. `maxConnections = 0` 은 전송의 1000 기본값을 `null` 로 덮어써
-DRPC 문서의 "무제한" 의미를 유지한다.
+`true` 라 기존 호출처는 무변경 호환이다. `maxConnections = 0` 은 전송 옵션에 `int.MaxValue` 를 실어
+DRPC 문서의 "무제한" 의미를 유지한다(정수 상한을 넘는 값만 실질 무제한이다 — Communication 2.8.0 은 `null` 을
+`?? DefaultMaxConnections`(1000)로 해석하고 0 은 설정자에서 거부한다).
 
 ## 관련
 

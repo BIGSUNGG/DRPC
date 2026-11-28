@@ -17,7 +17,8 @@ public static class RpcHost
     /// Accepts up to <see cref="RpcEndpointOptions.DefaultMaxConnections"/> concurrent connections (the transport
     /// stack defaults otherwise apply). Pass an explicit cap through the
     /// <see cref="ListenAsync{THub}(int, int, string?, Func{IMessageChannel, THub}, Func{THub, Task}?, CancellationToken)"/> overload
-    /// or 0 through <see cref="RpcEndpointOptions.MaxConnections"/> to restore unlimited accepts.
+    /// or 0 through <see cref="RpcEndpointOptions.MaxConnections"/> to restore unlimited accepts (0 reaches the transport
+    /// as <c>int.MaxValue</c>: Communication 2.8.0 resolves a null cap as its own 1000 default, so null would re-cap it).
     /// </summary>
     /// <param name="port">Port to bind.</param>
     /// <param name="connectionKey">Shared connection key, or null for the transport layer's default key
@@ -40,7 +41,7 @@ public static class RpcHost
     /// When <paramref name="maxConnections"/> is positive, caps concurrently accepted
     /// connections (protection against connection-exhaustion attacks — once the cap is hit,
     /// new connection attempts are rejected immediately while accepting continues).
-    /// 0 means unlimited (restores the previous behavior).
+    /// 0 means unlimited (restores the previous behavior, sent to the transport as <c>int.MaxValue</c>).
     /// </summary>
     /// <param name="port">Port to bind.</param>
     /// <param name="maxConnections">Maximum concurrent accepted connections; 0 for unlimited.</param>
@@ -74,7 +75,7 @@ public static class RpcHost
     /// <see cref="RpcEndpointOptions"/>. Both endpoints must use the same CRC32c setting
     /// (wire incompatibility otherwise). The connection cap defaults to the finite
     /// <see cref="RpcEndpointOptions.DefaultMaxConnections"/>; set <see cref="RpcEndpointOptions.MaxConnections"/> = 0
-    /// to accept without limit.
+    /// to accept without limit (sent as the transport's <c>int.MaxValue</c> — 2.8.0 reads a null cap as 1000).
     /// </summary>
     /// <param name="port">Port to bind.</param>
     /// <param name="endpointOptions">Transport options to apply.</param>

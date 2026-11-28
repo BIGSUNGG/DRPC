@@ -62,11 +62,18 @@ public class HubSessionFactoryTests
     [Fact]
     public void Transport_options_max_connections_maps_and_defaults()
     {
-        // Default and explicit 0 mean unlimited (null) — only a positive value sets a cap.
-        Assert.Null(HubSessionFactory.CreateTransportOptions(null).MaxConnections);
-        Assert.Null(HubSessionFactory.CreateTransportOptions(null, 0, 0).MaxConnections);
+        // Default and explicit 0 mean unlimited; a positive value is the cap. Unlimited must go out as int.MaxValue:
+        // Communication 2.8.0 resolves the transport's MaxConnections as `options?.MaxConnections ??
+        // RudpTransportOptions.DefaultMaxConnections` (1000), so null would silently cap a DRPC unlimited listener.
+        Assert.Equal(int.MaxValue, HubSessionFactory.CreateTransportOptions(null).MaxConnections);
+        Assert.Equal(int.MaxValue, HubSessionFactory.CreateTransportOptions(null, 0, 0).MaxConnections);
         Assert.Equal(1, HubSessionFactory.CreateTransportOptions(null, 0, 1).MaxConnections);
         Assert.Equal(64, HubSessionFactory.CreateTransportOptions("game-key", 0, 64).MaxConnections);
+
+        // Pin against the transport's own default, not just the literal: a regression to null resolves to the cap.
+        Assert.True(
+            HubSessionFactory.CreateTransportOptions(null).MaxConnections is int unlimited
+            && unlimited > Communication.Network.RUDP.RudpTransportOptions.DefaultMaxConnections);
     }
 
     [Fact]

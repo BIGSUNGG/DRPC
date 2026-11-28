@@ -44,8 +44,8 @@ public static class HubSessionFactory
     /// A positive <paramref name="maxConnections"/> caps concurrently accepted connections (at the cap,
     /// new connection attempts are rejected immediately while accepts continue;
     /// Communication 2.0.1 <c>RudpTransportOptions.MaxConnections</c> — server side only);
-    /// 0 (default) means unlimited, negative values are rejected. (Communication 2.8.0's own default is 1000, so
-    /// 0 is applied explicitly as <c>null</c> to keep DRPC's documented unlimited meaning.)
+    /// 0 (default) means unlimited, negative values are rejected. (Communication 2.8.0 resolves a null cap as its own
+    /// 1000 default, so 0 is applied as <c>int.MaxValue</c> — the only bound the transport treats as unlimited.)
     /// A positive <paramref name="disconnectTimeoutMs"/> sets the disconnect-detection window
     /// (Communication <c>RudpTransportOptions.DisconnectTimeout</c>); 0 (default) keeps the transport
     /// stack default (5000 ms), negative values are rejected.
@@ -92,15 +92,9 @@ public static class HubSessionFactory
             options.ConnectTimeout = connectTimeoutMs;
         }
 
-        if (maxConnections > 0)
-        {
-            options.MaxConnections = maxConnections;
-        }
-        else
-        {
-            // Communication 2.8.0 defaults this to 1000; 0 still means unlimited in DRPC's contract.
-            options.MaxConnections = null;
-        }
+        // Communication 2.8.0 reads RudpTransportOptions.MaxConnections as `options?.MaxConnections ?? DefaultMaxConnections`,
+        // so null (and the transport's rejected 0) means 1000, not unlimited — int.MaxValue is the only unlimited bound.
+        options.MaxConnections = maxConnections > 0 ? maxConnections : int.MaxValue;
 
         if (disconnectTimeoutMs > 0)
         {

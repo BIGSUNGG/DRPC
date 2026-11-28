@@ -319,7 +319,7 @@ int result = await hub.AddAsync(2, 3, cts.Token);   // trailing token on any rou
 | `hub.MaxPendingCalls` | Outbound in-flight | 256 | New calls fail fast with `InvalidOperationException` (no queuing) |
 | `RpcEndpointOptions.MaxConnections` / `RpcHost.ListenAsync(port, maxConnections, ...)` | Accepted connections | 1024 | Excess connects rejected immediately (exhaustion-attack defense) |
 
-Assign `0` to any of the three to accept without a limit (the pre-hardening behavior); the cap check is skipped entirely. Raising a cap is just an explicit value — production servers usually leave the defaults and tune from metrics.
+Assign `0` to any of the three to accept without a limit (the pre-hardening behavior); the cap check is skipped entirely. `MaxConnections = 0` reaches the transport as `int.MaxValue`: Communication 2.8.0 resolves the transport's `MaxConnections` as `?? DefaultMaxConnections`, so `null` is 1000, not unlimited. Raising a cap is just an explicit value — production servers usually leave the defaults and tune from metrics.
 
 **Graceful shutdown (opt-in).** `Dispose()` stays immediate: it does not wait for handlers that are already running. To finish in-flight work first:
 
@@ -383,7 +383,7 @@ await using var handle = await RpcHost.ListenAsync<GameServerHub>(9050, 100, "se
 ```
 
 - `RpcHost.ListenAsync<THub>(port, connectionKey, hubFactory, onConnected, ct)` is the no-cap overload (the listen-side cap is still the finite `RpcEndpointOptions.DefaultMaxConnections` = 1024); `onConnected` may be `null`.
-- Options-batch variants bundle everything: `RpcClient.ConnectWithOptionsAsync<THub>(host, port, RpcEndpointOptions, hubFactory, ct)` and `RpcHost.ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — key, connect timeout, `MaxConnections`, CRC32c, `AllowInsecurePlaintextDefaults`, and DTLS in one object. `MaxConnections = 0` there restores unlimited accepts.
+- Options-batch variants bundle everything: `RpcClient.ConnectWithOptionsAsync<THub>(host, port, RpcEndpointOptions, hubFactory, ct)` and `RpcHost.ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — key, connect timeout, `MaxConnections`, CRC32c, `AllowInsecurePlaintextDefaults`, and DTLS in one object. `MaxConnections = 0` there restores unlimited accepts (sent to the transport as `int.MaxValue`, not `null` — 2.8.0 reads `null` as its 1000 default).
 
 ### Error hygiene & recovery
 

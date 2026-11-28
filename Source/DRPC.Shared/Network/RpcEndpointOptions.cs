@@ -38,8 +38,9 @@ public sealed class RpcEndpointOptions
     /// <summary>
     /// Server-side cap on concurrently accepted connections. At the cap, connection attempts are rejected
     /// immediately while accepts continue (defends against connection-exhaustion attacks).
-    /// Default 1024 (<see cref="DefaultMaxConnections" />); 0 means unlimited (the previous default). Negative
-    /// values are rejected.
+    /// Default 1024 (<see cref="DefaultMaxConnections" />); 0 means unlimited (the previous default), which is sent to the
+    /// transport as <c>int.MaxValue</c> — Communication 2.8.0 reads a null cap as its own 1000 default, so null would cap
+    /// an unlimited listener. Negative values are rejected.
     /// </summary>
     public int MaxConnections { get; set; } = DefaultMaxConnections;
 
