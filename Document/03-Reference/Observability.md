@@ -18,12 +18,14 @@ OpenTelemetry 등 어떤 수집기든 이름만 구독하면 된다.
 | --- | --- | --- | --- | --- |
 | `rpc.calls.started` | Counter | 건 | `hub` | 수신 호출 디스패치 시작(거절 전 단계 통과) |
 | `rpc.calls.completed` | Counter | 건 | `hub`, `status` | 종료. `status` = `ok`·`cancelled`·`error` |
-| `rpc.calls.failed` | Counter | 건 | `hub`, `code` | 실패. `code` = `RpcErrorCode` 값(십진 문자열) 또는 `send_failed` |
+| `rpc.calls.failed` | Counter | 건 | `hub`, `code` | 실패. `code` = `RpcErrorCode` 값(십진 문자열) 또는 `send_failed`(응답을 전송 계층에 쓰지 못한 로컬 실패 — 와이어 코드가 없다) |
 | `rpc.requests.dropped` | Counter | 건 | `reason` | 디스패치 전 거절·폐기 |
 | `rpc.call.duration` | Histogram | ms | `hub`, `method` | 수신 호출 처리 시간(시작~응답 결정) |
 | `rpc.calls.active` | UpDownCounter | 건 | `hub` | 진행 중 수신 호출(+1 시작 / -1 종료) |
 | `rpc.connections.active` | UpDownCounter | 건 | `endpoint` | 살아있는 연결. 서버는 `*:<port>`(리스너는 자기 호스트를 모른다), 클라이언트는 실제 접속 `host:port` |
 | `rpc.peer.contract_mismatch` | Counter | 건 | — | hello 버전·해시 불일치(R2-F04). 호출은 계속 허용된다 |
+
+응답을 피어에게 전달하지 못한 경우(전송 예외)는 `rpc.calls.failed{code=send_failed}` 와 `rpc.calls.completed{status=error}` 가 함께 남는다 — 호출은 실패했고 그 실패가 성공으로 중복 기록되지 않는다.
 
 `rpc.requests.dropped` 의 `reason` 값: `draining`(그레이스풀 종료), `table_not_ready`(등록표 게시 전), `overloaded`(`MaxConcurrentIncoming` 초과·슬롯 고갈), `unauthorized`(`AuthorizeRequestAsync` 거부), `unknown_method`(등록되지 않은 MethodId), `deadline_expired`(도착 시점에 예산 소진), `receiver_filter`(수신자 필터가 거절), `receiver_filter_error`(필터가 예외).
 

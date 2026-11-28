@@ -118,8 +118,8 @@ public abstract class ServerHub<TSPD, TCPD> : HubBase<TSPD, TCPD> { /* 위와 �
 | `protected Task ProcessRequestAsync(ProcedureCallRequestMessage message)` | 수신 요청 디스패치(예외 방화벽 포함). 테스트 이중 관측용 시임 — 사용자 코드 직접 호출 비대상(생성 스텁도 호출하지 않는다) |
 | `protected void SetMethodTable(Dictionary<int, Func<byte[], Task<byte[]>>> methodCallActions, Dictionary<int, RpcDeliveryMode> methodDeliveryModes)` | 생성된 수신 등록표(`MethodCallActions`/`MethodDeliveryModes`)를 **한 단계로 게시** — 완성된 표로 교체(병합 아님)하므로 수신 스레드가 부분 구축 상태를 관측하지 않는다. 생성 `RegisterRpcHandlers()` 가 호출. null 인자는 `ArgumentNullException` |
 | `long ConnectionId { get; }` | 이 허브가 나타내는 연결 id — 허브 하나가 세션 하나를 소유하므로 서버에서는 피어 연결, 클라이언트에서는 자기 연결이다. 프로세스 로컬 단조 증가, 수명 동안 불변, 0 미사용. 수신자 필터의 첫 인자(R2-F11) |
-| `void AttachEndpointOptions(RpcEndpointOptions endpointOptions)` | 옵션을 허브에 붙이는 런타임 배선 — 생성된 `ConnectAsync`/`ListenAsync` 가 허브 생성 직후 호출한다. 수동 조립에서만 직접 호출 필요. `PeerFeatures` 를 채우고 수신자 필터를 등록한다(null 이면 `ArgumentNullException`) |
-| `protected void PublishContract(string contractDescriptor)` | 이 허브의 계약 선언과 피어 hello(id 3) 송신. 생성 `RegisterRpcHandlers()` 가 호출. 호출하지 않는 허브는 구버전 피어와 동일하게 동작(hello 없음 = 기능 전부 비활성) |
+| `void AttachEndpointOptions(RpcEndpointOptions endpointOptions)` | 옵션을 허브에 붙이는 런타임 배선 — 생성된 `ConnectAsync`/`ListenAsync` 가 허브 생성 직후 호출한다. 수동 조립에서만 직접 호출 필요. `PeerFeatures` 를 채우고 수신자 필터를 등록하며, `EnableFeatureNegotiation` 이 켜져 있고 계약이 이미 게시됐으면 보류된 hello 를 송신한다(null 이면 `ArgumentNullException`) |
+| `protected void PublishContract(string contractDescriptor)` | 이 허브의 계약 선언과 피어 hello(id 3) 송신 — 단 `EnableFeatureNegotiation` 이 켜졌을 때만. 생성 `RegisterRpcHandlers()` 가 호출. 호출하지 않는 허브는 구버전 피어와 동일하게 동작(hello 없음 = 스스로는 협상하지 않음) |
 | `protected void PublishMethodTable(Dictionary<int, Func<byte[], Task<byte[]>>> actions, Dictionary<int, RpcDeliveryMode> modes, Dictionary<int, string>? methodNames, bool usesCallContext)` | `SetMethodTable` 의 확장 게시 — 메서드 이름표(메트릭 `method` 태그)와 `RpcCallContext` 사용 여부를 함께 게시한다. 생성 코드 전용 |
 | `protected bool ShouldSendToPeer(string methodName)` | 생성된 one-way 스텁이 호출하는 수신자 판정. 필터 없으면 항상 true(동작 불변) |
 | `protected RpcCallContext CurrentCallContext { get; }` | 진행 중 수신 호출의 컨텍스트(`CallId`·`CancellationToken`·`Deadline`). 생성 스텁이 핸들러에 전달 |
@@ -188,7 +188,7 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | 5 | `ProcedureCallRequestMessageV2` | `long CallId`, `int MethodId`, `byte[] ParameterData`, `long DeadlineUnixMs` | 취소·예산을 실은 요청(`DeadlineUnixMs = 0` → 무제한) |
 | 6 | `ProcedureCallCancelMessage` | `long CallId` | 진행 중 호출 취소 |
 
-기존 V1 요청(id 0)·응답(1)·오류(2) 레이아웃은 그대로이며, 협상이 비활성이면 V1 이 나간다.
+기존 V1 요청(id 0)·응답(1)·오류(2) 레이아웃은 그대로이며, 협상이 비활성이면 V1 이 나간다. hello(3)·ack(4)은 `EnableFeatureNegotiation` 이 켜졌거나 피어가 hello 를 보냈을 때만 와이어에 나타난다.
 
 ### 피어 계약 협상 (F04)
 
@@ -197,11 +197,12 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | `RpcContract.Version` | 계약 레이아웃 버전 상수(현재 `2`) |
 | `RpcPeerFeatures` · `RpcContract.LocalFeatures` | 기능 비트 — `Cancellation`(0x1), `DeadlineBudget`(0x2) |
 | `RpcContract.ComputeHash(string)` | 16 hex 계약 해시(FNV-1a 64) |
-| `RpcEndpointOptions.PeerFeatures` | 협상 결과(양쪽 교집합). hello 이전이거나 구버전 피어면 `None` |
+| `RpcEndpointOptions.EnableFeatureNegotiation` | **기본 `false`** = hello·ack 을 한 번도 송신하지 않는다(3.7.0 피어와 혼용 배포 안전). `true` 면 `PublishContract`/`AttachEndpointOptions` 시점에 hello 를 보내고 ack 를 기다린다. 활성화는 모든 피어가 3.8 이상일 때만 |
+| `RpcEndpointOptions.PeerFeatures` | 협상 결과(양쪽 교집합). 협상 전·미수신이면 `None`. 수신한 hello 에는 옵션과 무관하게 ack 로 답하고 그 피어에 대해 기능을 활성화한다 |
 | `RpcEndpointOptions.RejectContractMismatch` | 기본 `false` = 버전·해시 불일치여도 **호출 허용** + `rpc.peer.contract_mismatch` 카운터 + Trace 경고 1회. `true` 면 불일치 시 접속을 끊는다 |
 | `IHubBase.OnReceivePeerHelloMessage/…AckMessage` | 새 수신 진입점 — 빈 본문 DIM 이라 기존 구현체 수정 불필요 |
 
-계약 해시는 **두 계약 선언 인터페이스 전체**(수신·송신 MethodId + 시그니처 해시, 정렬 집계)를 덮는다. 한쪽만 해싱하면 모든 쌍이 불일치로 판정되기 때문이다. hello 는 `PublishContract` 를 호출한 허브만 보낸다.
+계약 해시는 **두 계약 선언 인터페이스 전체**(수신·송신 MethodId + 시그니처 해시, 정렬 집계)를 덮는다. 한쪽만 해싱하면 모든 쌍이 불일치로 판정되기 때문이다. hello 송신은 `EnableFeatureNegotiation` 옵트인을 따른다 — 거부(`RejectContractMismatch`) 로 끊긴 경로에서는 ack 도 보내지 않는다.
 
 ### 취소·예산 (F02, 협상 활성 시에만)
 
@@ -222,7 +223,7 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | `RpcEndpointOptions.ReconnectPolicy` | 후보 전체를 한 번 도는 라운드 사이 백오프(`Communication.Shared.Reconnect.ReconnectPolicy` 타입 그대로 소비). `null`(기본) = 1회 시도 후 기존 `InvalidOperationException` |
 | `RpcClient.CurrentEndpoint` | 마지막 성공 후보(정적 — 접속 표면이 정적) |
 
-와이어 무변경. 재시도 루프는 DRPC 가 직접 구현했고, 동시 접속 호출은 **정책 루프만** 게이트로 직렬화해 중복 루프를 막는다(정책 없는 기존 경로는 게이트를 잡지 않아 동작·예외가 그대로다).
+와이어 무변경. 재시도 루프는 DRPC 가 직접 구현했고, 동시 접속 호출은 **목적지(후보 집합)별** 게이트로 직렬화해 같은 곳으로 가는 중복 루프만 막는다(다른 목적지끼리는 서로 기다리지 않고, 정책 없는 기존 경로는 게이트를 잡지 않아 동작·예외가 그대로다). `ReconnectPolicy.MaxAttempts` 는 **연속 접속 실패 수**를 센다 — 한 라운드(후보 전부 순회)를 한 번으로 세지 않고, 실패할 때마다 1씩 증가해 상한에 닿으면 예외다.
 
 ### 수신자 필터 (F11)
 

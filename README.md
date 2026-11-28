@@ -329,7 +329,7 @@ Rules that matter:
 
 ## Connection Options
 
-`RpcEndpointOptions` bundles endpoint settings (all default to unset except the finite cap): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, default `RpcEndpointOptions.DefaultMaxConnections` = 1024; 0 = unlimited, the previous behavior — sent to the transport as `int.MaxValue`, since Communication 2.8.0 reads a null cap as 1000), `EnableCrc32c`, `AllowInsecurePlaintextDefaults` (server-side; default `true` keeps keyless plaintext listeners working, `false` makes the transport refuse them), the TLS fields above, and — since round 2 — `Endpoints`, `ReconnectPolicy`, `ReceiverFilter`, `RejectContractMismatch`, plus the read-only negotiated `PeerFeatures`. Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
+`RpcEndpointOptions` bundles endpoint settings (all default to unset except the finite cap): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, default `RpcEndpointOptions.DefaultMaxConnections` = 1024; 0 = unlimited, the previous behavior — sent to the transport as `int.MaxValue`, since Communication 2.8.0 reads a null cap as 1000), `EnableCrc32c`, `AllowInsecurePlaintextDefaults` (server-side; default `true` keeps keyless plaintext listeners working, `false` makes the transport refuse them), the TLS fields above, and — since round 2 — `Endpoints`, `ReconnectPolicy`, `ReceiverFilter`, `RejectContractMismatch`, `EnableFeatureNegotiation` (off by default: no hello leaves the endpoint, which is what keeps a mixed 3.7.0 fleet working), plus the read-only negotiated `PeerFeatures`. Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
 
 For code that composes hubs manually instead of using generated wiring, `RpcClient.ConnectAsync<THub>` (with a connect-timeout overload) and `RpcHost.ListenAsync<THub>` (with a `maxConnections` overload) are the underlying helpers.
 
@@ -362,12 +362,14 @@ private partial async Task<int> WaitForCancel_Implementation(int delayMs, RpcCal
 
 ## Peer Contract Negotiation
 
-On connect both ends send a `RpcPeerHelloMessage` carrying `RpcContract.Version`, a feature bitmask, and a 16-hex contract hash aggregated over every `[RemoteProcedure]` in the two declaration interfaces. The peer answers with `RpcPeerHelloAckMessage`.
+On connect, **an endpoint that opted into negotiation** sends a `RpcPeerHelloMessage` carrying `RpcContract.Version`, a feature bitmask, and a 16-hex contract hash aggregated over every `[RemoteProcedure]` in the two declaration interfaces. The peer answers with `RpcPeerHelloAckMessage`.
 
+- Negotiation is **opt-in**: `RpcEndpointOptions.EnableFeatureNegotiation = true` (default `false`). With the default no endpoint initiates a hello, so the wire is byte-for-byte the 3.7.0 one while the peer stays quiet — a mixed deployment (a new endpoint next to a 3.7.0 peer) works in both directions, and `PeerFeatures` stays `None`. `Sandbox/mixed-version-check.sh` runs that pairing against the last release tag.
+- Enable it only when every peer runs 3.8 or later. A 3.7.0 peer cannot parse message id 3 and drops the session, and that is precisely why the default sends nothing.
+- Receiving is unconditional: an endpoint answers a hello with an ack even when its own `EnableFeatureNegotiation` is `false`, and activates the shared features for that peer. Answering is always safe because only a build that knows message ids 3 and 4 sends a hello, so a 3.8 fleet can also be rolled out one side at a time — the side that keeps the default never initiates, but it does answer.
 - Features activate on the **intersection**: `RpcPeerFeatures.Cancellation` (0x1) and `RpcPeerFeatures.DeadlineBudget` (0x2). Read the result from `RpcEndpointOptions.PeerFeatures`.
 - A version or hash mismatch does **not** block calls: it increments `rpc.peer.contract_mismatch` and emits one trace warning. Set `RpcEndpointOptions.RejectContractMismatch = true` to refuse the connection instead — handy in tests and closed fleets.
-- Older peers never send a hello, and nothing waits for one: no hello means every feature stays off and V1 messages are used, exactly as before round 2.
-- Only hubs whose generated `RegisterRpcHandlers()` ran `PublishContract` send a hello, so hand-composed hubs and test doubles behave like legacy peers.
+- Only a hub whose generated `RegisterRpcHandlers()` ran `PublishContract` has a contract to announce, so hand-composed hubs and test doubles never start negotiation on their own.
 
 ## Multi-Endpoint Failover
 

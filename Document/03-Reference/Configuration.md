@@ -31,6 +31,7 @@ DRPC가 노출하는 런타임 옵션 요약. 전송 스택의 전체 옵션 원
 | `Endpoints` | 장애 조치 후보 목록(`IReadOnlyList<RpcEndpoint>`). 설정하면 connect 인자의 `host`/`port` 를 무시한다 | `null` |
 | `ReconnectPolicy` | 후보 전체를 한 번 도는 라운드 사이 백오프(`Communication.Shared.Reconnect.ReconnectPolicy`) | `null` |
 | `ReceiverFilter` | one-way 송신 수신자 술어 `(connectionId, hubName, methodName) -> bool` | `null` |
+| `EnableFeatureNegotiation` | hello(3)/ack(4) 협상 옵트인. `false` 면 한 번도 송신하지 않아 3.7.0 피어와 혼용 배포가 안전하다(수신한 hello 에는 옵션과 무관하게 ack 로 답한다). 모든 피어가 3.8 이상일 때만 켜라 | `false` |
 | `PeerFeatures` | 협상 결과(교집합) — 허브가 채우는 **읽기 전용** 값 | `None` |
 | `RejectContractMismatch` | 계약 버전·해시 불일치 시 접속 거부 | `false` |
 
@@ -59,11 +60,11 @@ using GameClientHub hub = await GameClientHub.ConnectAsync("ignored", 0, options
 Console.WriteLine(RpcClient.CurrentEndpoint); // 10.0.0.5:7777 등 실제로 붙은 후보
 ```
 
-- 후보를 순서대로 시도하고, 한 라운드가 전부 실패하면 `NextDelay` 만큼 대기한 뒤 처음부터 다시 돈다. `MaxAttempts` 는 **성공 없는 라운드 수** 상한(`null` = 취소 전까지 무한).
+- 후보를 순서대로 시도하고, 한 라운드가 전부 실패하면 `NextDelay` 만큼 대기한 뒤 처음부터 다시 돈다. `MaxAttempts` 는 **연속 접속 실패 수** 상한(`null` = 취소 전까지 무한) — 라운드가 아니라 실패한 후보 시도마다 1씩 오르므로 `NextDelay(attempt)` 도 `Communication.Shared` 문서의 "연속 실패" 의미를 그대로 따릅니다.
 - 성공하면 attempt 가 리셋된다. 실패 라운드가 상한에 닿으면 `InvalidOperationException`("Failed to connect to server after N attempt(s) over M endpoint(s).").
 - `ReconnectPolicy = null`(기본) 이면 예전과 똑같이 **1회 시도 후 `InvalidOperationException`** 이다 — 재시도도 대기도 없다.
 - 각 후보 시도에는 `ConnectTimeoutMs` 가 걸린다. 정책 대기는 취소 가능하므로 취소/Dispose 경로에서 즉시 빠져나온다.
-- 정책 루프만 프로세스 게이트로 직렬화된다 — 동시에 여러 `ConnectAsync` 를 호출해도 후보를 도는 중복 루프가 생기지 않는다.
+- 재시도 루프는 **목적지(정렬된 후보 집합 `host:port` 목록)별** 게이트로 직렬화된다 — 같은 곳으로 가는 `ConnectAsync` 를 동시에 호출해도 중복 루프가 생기지 않고, 다른 목적지끼리는 서로 기다리지 않는다(전역 락을 쓰면 무관한 클라이언트가 뒤로 밀린다).
 
 ## 수신자 필터 (관심도 훅)
 

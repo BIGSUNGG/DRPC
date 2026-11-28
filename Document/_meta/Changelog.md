@@ -8,6 +8,19 @@ updated: 2026-11-29
 
 # Changelog
 
+## 2026-11-29 — 라운드 2 리뷰 BLOCK 해소: 기능 협상을 **옵트인**으로 전환 (혼용 배포 안전)
+
+라운드 2 리뷰 판정서(`.crew/reviews/round2-RPC.md`, BLOCK)의 지적을 처리했다. 좌표사 결정: 혼용 배포 안전이 우선이므로 **기능 협상을 옵트인**으로 바꾼다. 커밋 접두 `fix(RPC)-F04:`, 브랜치 `feature/round2`.
+
+- **BLOCK — 혼용 배포 불가** — 라운드 2 구현은 새 허브가 생성자에서(계약 게시 직후) **무조건** hello(id 3)를 보냈다. 3.7.0 피어는 그 프레임을 역직렬화하지 못해(`Message type with ID 553648131 is not registered`) 세션을 스스로 끊었고, 양방향 모두 첫 호출조차 성립하지 않았다. `RpcEndpointOptions.EnableFeatureNegotiation`(기본 `false`)을 추가해 **기본값에서는 hello·ack 이 와이어에 한 번도 나가지 않게** 했다 — `PeerFeatures == None`, V1 경로·바이트 레이아웃이 3.7.0 과 동일하다. 혼용 배포 조건: **기본값 그대로면 3.7.0 피어와 양방향 통신**, 협상을 쓰려면 모든 피어가 3.8 이상이어야 한다(3.8 끝끼리는 한쪽만 켜도 되지만, 켜지 않은 쪽은 스스로 시작하지 않고 상대 hello 에만 ack 한다).
+- **송신 시점** — 생성자는 옵션을 알기 전에 `PublishContract` 를 실행하고, 옵션은 접속/리스너 수락 직후 `AttachEndpointOptions` 로 도착한다. `SendHello` 가 옵션을 첫 검사로 보고(보류 시 `_helloSent` 를 소모하지 않는다), `AttachEndpointOptions` 가 계약이 이미 게시됐고 옵션이 켜졌으면 보류된 hello 를 송신한다.
+- **수신은 무조건** — 받은 hello 는 옵션과 무관하게 ack 로 응답하고 그 피어에 대해 기능을 활성화한다(hello 를 보내는 빌드는 id 3·4 를 아는 신버전뿐이라 안전). 거부 경로(`RejectContractMismatch`)에서는 `Disconnect()` 뒤 ack 를 보내지 않는다 — `Negotiate` 끝의 도달 불가 `if (_contractMismatchRejected) return;` 죽은 코드도 제거했다.
+- **F01 잔여 2건** — (a) `rpc.calls.failed` 의 `code` 는 `RpcErrorCode` 십진 문자열이거나 전송 실패 로컬 사유 `send_failed` 라는 것을 계기 설명·문서에 명시(와이어 코드가 없는 실패라 코드 값으로 바꾸지 않았다). (b) 응답 전송이 실패하면 종전에는 `failed{send_failed}` 와 `completed{status=ok}` 가 같이 남았다 — `SendOrRecordAsync` 가 전달 성공 여부를 돌려주고 `status` 가 `ok`/`error` 로 갈린다.
+- **F10 잔여 2건** — (a) `MaxAttempts` 를 라운드(후보 전체 순회) 대신 **연속 접속 실패 수**로 세어 `Communication.Shared.Reconnect` 문서 의미와 맞췄다(`NextDelay(consecutiveFailures - 1)`, 예외 문구도 같은 수). (b) 프로세스 전역 `static SemaphoreSlim ConnectGate` 를 **목적지별** 게이트(`ConcurrentDictionary<destinations, SemaphoreSlim>`)로 바꿔 무관한 클라이언트끼리 머리 막힘(head-of-line)이 사라졌다.
+- **회귀 그물** — E2E `RpcNegotiationOptInTests` 가 기본 옵션의 실제 왕복에서 세션 직렬화 경계를 감싸 hello/ack 프레임이 **한 번도** 송신되지 않음을 고정하고, 옵트인 대조군·비옵트인 측의 ack 응답도 함께 고정한다. `Sandbox/mixed-version-check.sh` 는 `git archive v3.7.0` 트리를 임시로 풀어 구버전/신버전 서버·클라이언트를 양방향 실행하고 `Add(2,3)==5` 와 서버→클라이언트 `EchoSum==7.75` 를 확인한다(실측 출력: `.crew/audit/round2/RPC_mixed_evidence.txt`).
+- **문서 정정** — `README.md`·`skills/drpc/SKILL.md`·`Document/02-Architecture/Overview.md`·`Document/03-Reference/{Public-API,Configuration,Observability,Performance}.md` 의 "exactly as before" 문장을 옵트인 사실과 일치하게 고쳤고, 스펙 `.crew/audit/round2/RPC_r2.md` §F04-2·4·5 도 같은 결론으로 정리했다.
+- **게이트** — `dotnet build DRPC.slnx -c Release --no-incremental` 경고 0/오류 0, `dotnet test DRPC.slnx -c Release --no-build` **292 통과**(106 생성기 / 114 단위 / 72 E2E)·실패 0·건너뜀 0, 혼용 스크립트 양방향 성공.
+
 ## 2026-11-29 — 라운드 2 기능 추가 (F04 계약 협상 · F02 취소/예산 · F01 관측성 · F10 다중 엔드포인트 · F11 수신자 필터)
 
 브랜치 `feature/round2`(main `1138d92` 에서 분기). 항목별 커밋 1개, 되돌리면 실패하는 회귀 테스트를 동반한다.
@@ -15,7 +28,7 @@ updated: 2026-11-29
 
 | 항목 | 커밋 | 내용 |
 | --- | --- | --- |
-| F04 | `78bad53` | 피어 hello/ack(id 3·4), `RpcContract`(Version 2·FNV-1a 64 해시), 기능 교집합(`Cancellation`·`DeadlineBudget`), 불일치 카운터·Trace·`RejectContractMismatch`, `PeerFeatures`·`AttachEndpointOptions`, 생성기 `PublishContract`/`PublishMethodTable`. hello 없는 구버전 피어 경로 고정 테스트 포함 |
+| F04 | `78bad53` | 피어 hello/ack(id 3·4), `RpcContract`(Version 2·FNV-1a 64 해시), 기능 교집합(`Cancellation`·`DeadlineBudget`), 불일치 카운터·Trace·`RejectContractMismatch`, `PeerFeatures`·`AttachEndpointOptions`, 생성기 `PublishContract`/`PublishMethodTable`. **hello 송신은 이후 BLOCK 해소 항목에서 `EnableFeatureNegotiation` 옵트인(기본 `false`)으로 바뀌었다** |
 | F02 | `ebd718f` | V2 요청(id 5)·취소(id 6)·`RpcCallContext`(CallContext 옵트인), 송신 취소 → 로컬 종료 + cancel 1회, 수신 예산 CTS·예산 0 즉시 `Timeout`, 취소 응답 정확 1회·슬롯 회수, `RpcErrorCode.Cancelled`(8) |
 | F01 | `b349ae2` | 수신 계측 지점(Meter·ActivitySource), `rpc.calls.*`·`rpc.call.duration`·`rpc.requests.dropped`·`rpc.connections.active`, RpcHost 연결 게이지, Observability 레퍼런스 문서 신설 |
 | F10 | `b54996a` | `RpcEndpoint`·`Endpoints`·`ReconnectPolicy`(COM 2.9.0 타입 그대로 소비), 후보 순회·백오프·취소 가능 대기·`RpcClient.CurrentEndpoint`, 클라이언트 `endpoint` 태그 |
