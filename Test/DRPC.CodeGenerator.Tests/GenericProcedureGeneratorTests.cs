@@ -386,4 +386,51 @@ public class GenericProcedureGeneratorTests
             && d.GetMessage().Contains("100000000 instantiations exceed the cap of 64"));
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"generation took {stopwatch.Elapsed} — the rows were built before the cap check");
     }
+
+    [Fact]
+    public void Overflowing_cartesian_product_is_rejected_without_building_any_rows()
+    {
+        // RPC-PERF-001 follow-up: eight slots of 10 000 types describe 10^32 rows, which overflows Int64. Multiplying
+        // naively wraps to a negative count, so the old order (build the rows, then check) enumerated zero rows and
+        // reported nothing at all — a deterministic lie instead of the OOM the four-slot test above would produce.
+        // The product must saturate, so the contract is rejected before a single row exists.
+        var source = new System.Text.StringBuilder();
+        source.AppendLine("using DRPC;");
+        source.AppendLine("using DRPC.Client.Network;");
+        source.AppendLine("using DRPC.Shared.Interface;");
+        source.AppendLine("using System.Collections.Generic;");
+        source.AppendLine("using System.Threading.Tasks;");
+        for (int i = 0; i < 10000; i++)
+        {
+            source.AppendLine($"public enum E{i} {{ A, B }}");
+        }
+
+        source.AppendLine("public interface ITestServerProcedures : IServerProcedureDeclarations");
+        source.AppendLine("{");
+        source.AppendLine("    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 9)]");
+        for (int slot = 0; slot < 8; slot++)
+        {
+            source.Append("    [GenericProcedure(").Append(slot);
+            for (int i = 0; i < 10000; i++)
+            {
+                source.Append(", typeof(E").Append(i).Append(')');
+            }
+
+            source.AppendLine("]");
+        }
+
+        source.AppendLine("    T1 Blend<T1, T2, T3, T4, T5, T6, T7, T8>(T2 first, T3 second, T4 third, T5 fourth, T6 fifth, T7 sixth, T8 seventh);");
+        source.AppendLine("}");
+        source.AppendLine("public interface ITestClientProcedures : IClientProcedureDeclarations { }");
+        source.AppendLine("public partial class TestClientHub : ClientHub<ITestServerProcedures, ITestClientProcedures> { }");
+        string text = source.ToString();
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var result = GeneratorHarness.Run(text);
+        stopwatch.Stop();
+
+        Assert.Contains(result.Diagnostics, d => d.Id == "DRPCGEN009"
+            && d.GetMessage().Contains("exceed the cap of 64"));
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(30), $"generation took {stopwatch.Elapsed} — a wrapped count reached the row builder");
+    }
 }

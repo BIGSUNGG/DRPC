@@ -251,9 +251,32 @@ internal sealed class GenericMethodMetadata
         return true;
     }
 
-    /// <summary>Number of rows the cartesian product describes — the same product <see cref="Cartesian"/> enumerates, without building it.</summary>
+    /// <summary>
+    /// Number of rows the cartesian product describes — the same product <see cref="Cartesian"/> enumerates, without building it.
+    /// Saturates at <see cref="long.MaxValue"/>: eight slots of ten thousand types describe 10^32 rows, and a wrapping
+    /// product could land under the cap (or on zero) and skip the diagnostic entirely. Only the cap comparison matters
+    /// above the cap — a saturated count never reaches <see cref="Cartesian"/>, so its loop bound stays exact.
+    /// </summary>
     static long InstantiationCount(IReadOnlyList<ITypeSymbol>[] slots)
-        => slots.Aggregate(1L, static (acc, s) => acc * s.Count);
+    {
+        long total = 1;
+        foreach (var slot in slots)
+        {
+            if (slot.Count == 0)
+            {
+                return 0;
+            }
+
+            if (total > long.MaxValue / slot.Count)
+            {
+                return long.MaxValue;
+            }
+
+            total *= slot.Count;
+        }
+
+        return total;
+    }
 
     /// <summary>Odometer (last slot spins fastest). Row-major order with slot 0 slowest.</summary>
     static IEnumerable<ITypeSymbol[]> Cartesian(IReadOnlyList<ITypeSymbol>[] slots)
