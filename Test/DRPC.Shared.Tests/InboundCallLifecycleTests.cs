@@ -325,6 +325,137 @@ public class InboundCallLifecycleTests
         Assert.Equal(1, Volatile.Read(ref reentries));
         Assert.Equal(1, session.DisconnectCount);
     }
+
+    /// <summary>
+    /// PERF(3.8.1): the V2 boundary passed cancellable:true for every id, so a one-way request (id 0) paid for a CallState,
+    /// its CancellationTokenSource and an _inFlightCalls insert that no reader could ever observe — id 0 has no answer
+    /// channel and no peer cancel can name it. The handler must still run and hold its concurrency slot, while the
+    /// in-flight table stays empty for the whole call, so the count is read while the handler is suspended (pre-fix: 1).
+    /// </summary>
+    [Fact]
+    public async Task One_way_request_runs_its_handler_without_registering_an_in_flight_call()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int handled = 0;
+
+        hub.PublishForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>
+            {
+                [1] = async _ =>
+                {
+                    started.TrySetResult(true);
+                    await release.Task;
+                    Interlocked.Increment(ref handled);
+                    // The returned bytes are discarded: a one-way call has nowhere to send them.
+                    return new byte[] { 9 };
+                },
+            },
+            new Dictionary<int, RpcDeliveryMode> { [1] = RpcDeliveryMode.ReliableOrdered });
+
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessageV2(0, 1, Payload, 0));
+
+        await WaitForAsync(() => started.Task.IsCompleted, "the one-way handler never started");
+        Assert.Equal(0, InFlightCallCount(hub));
+        Assert.Equal(1, hub.InFlightRequestCount);
+
+        release.TrySetResult(true);
+        await WaitForAsync(() => Volatile.Read(ref handled) == 1 && hub.InFlightRequestCount == 0,
+            "the one-way handler never finished");
+
+        Assert.Equal(0, InFlightCallCount(hub));
+        Assert.Equal(0, hub.InFlightRequestCount);
+        Assert.Empty(session.Sent);
+    }
+
+    /// <summary>
+    /// The one-way skip is enforced at the registration point, not only at the V2 boundary: an envelope that claims
+    /// cancellable:true for id 0 — what the pre-fix boundary produced — is refused the CallState as well. The count is read
+    /// while the handler is suspended, because a wrongly tracked call is removed again by the time the dispatch returns.
+    /// </summary>
+    [Fact]
+    public async Task Cancellable_envelope_for_call_id_zero_registers_nothing()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        hub.PublishForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>
+            {
+                [1] = async _ =>
+                {
+                    started.TrySetResult(true);
+                    await release.Task;
+                    return new byte[] { 9 };
+                },
+            },
+            new Dictionary<int, RpcDeliveryMode> { [1] = RpcDeliveryMode.ReliableOrdered });
+
+        Task dispatch = hub.DispatchForTest(new HubBase.RequestEnvelope(0, 1, Payload, 0, cancellable: true));
+
+        await WaitForAsync(() => started.Task.IsCompleted, "the one-way handler never started");
+        Assert.Equal(0, InFlightCallCount(hub));
+
+        release.TrySetResult(true);
+        await dispatch;
+
+        Assert.Equal(0, InFlightCallCount(hub));
+        Assert.Empty(session.Sent);
+    }
+
+    /// <summary>
+    /// A one-way request holds no CallState, so the spent-deadline drop has to be decided from the envelope — otherwise it
+    /// would be the one path that ran a handler whose budget was already gone (the drop it used to get through
+    /// <c>CallState.Expired</c>).
+    /// </summary>
+    [Fact]
+    public async Task One_way_request_past_its_deadline_never_runs_the_handler()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        int handled = 0;
+
+        hub.PublishForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>
+            {
+                [1] = _ =>
+                {
+                    Interlocked.Increment(ref handled);
+                    return Task.FromResult(new byte[] { 9 });
+                },
+            },
+            new Dictionary<int, RpcDeliveryMode> { [1] = RpcDeliveryMode.ReliableOrdered });
+
+        long spent = DateTimeOffset.UtcNow.AddSeconds(-1).ToUnixTimeMilliseconds();
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessageV2(0, 1, Payload, spent));
+        // Settle, so a handler started later by mistake is also caught.
+        await Task.Delay(50);
+
+        Assert.Equal(0, Volatile.Read(ref handled));
+        Assert.Equal(0, InFlightCallCount(hub));
+        Assert.Empty(session.Sent);
+    }
+
+    /// <summary>
+    /// The receive boundary starts the dispatch itself, so its completion can only be observed by polling.</summary>
+    static async Task WaitForAsync(Func<bool> condition, string failure)
+    {
+        for (int attempt = 0; attempt < 500; attempt++)
+        {
+            if (condition())
+            {
+                return;
+            }
+
+            await Task.Delay(10);
+        }
+
+        Assert.True(condition(), failure);
+    }
 }
 
 /// <summary>

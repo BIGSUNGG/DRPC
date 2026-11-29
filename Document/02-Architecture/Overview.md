@@ -102,7 +102,7 @@ DRPC.Shared  HubBase ── ISession.SendAsync(msg, RudpSendOptions) ──▶ C
 
 라운드 2 확장의 구멍 7건을 코드로 메웠고 공개 표면은 그대로다(add-only 유지, 옵션 속성 삭제 0).
 
-- **수신 상태 수명** — in-flight 등록이 **권한 확인 이전**으로 올라갔다(`RequestEnvelope` 단위). 그래서 `AuthorizeRequestAsync` 가 결정하는 동안 도착한 cancel(id 6)도 핸들러 토큰에 전달된다. 등록·해제는 인스턴스 단위(`ConcurrentDictionary` 의 `TryAdd` + `ICollection.Remove(KVP)`)이므로 같은 CallId 의 두 번째 요청은 `ValidationFailed` 로 거부되고 살아 있는 호출의 상태·토큰을 건드리지 않는다.
+- **수신 상태 수명** — in-flight 등록이 **권한 확인 이전**으로 올라갔다(`RequestEnvelope` 단위). 그래서 `AuthorizeRequestAsync` 가 결정하는 동안 도착한 cancel(id 6)도 핸들러 토큰에 전달된다. 등록·해제는 인스턴스 단위(`ConcurrentDictionary` 의 `TryAdd` + `ICollection.Remove(KVP)`)이므로 같은 CallId 의 두 번째 요청은 `ValidationFailed` 로 거부되고 살아 있는 호출의 상태·토큰을 건드리지 않는다. **일방 요청(`CallId == 0`)은 등록 대상이 아니다** — 응답 채널도 id 0 을 지목하는 피어 취소도 없으므로 `CallState`·`CancellationTokenSource`·딕셔너리 삽입 없이 핸들러만 실행한다(`BeginInboundCall` 한 곳에서 강제, v3.8.1 PERF). 그 핸들러의 토큰은 `CancellationToken.None` 이다.
 - **끊김 = 토큰 취소** — `Disconnect()`·`NotifyDisconnected` 가 pending 대기표를 실패시키는 것에 더해 in-flight 수신 토큰을 모두 취소한다(`RemoteCancelled` 표시 → `CancellationTokenSource.Cancel()`, 남은 예외는 삼킨다). 기다리지 않으므로 `Dispose` 지연은 늘지 않는다.
 - **호출 id 경계** — 응답의 `CallId` 는 32비트(`uint`)라 수신측이 0..`uint.MaxValue` 밖의 V2 요청 id 를 거부하고 그 피어를 끊는다(잘린 응답이 다른 대기표를 완료시키는 사고 방지). 경계값 `uint.MaxValue` 는 정상 처리된다.
 - **계약 평가 게이트** — `PublishContract` 와 hello 수신이 동시에 들어와도 `lock (_contractGate)` 안에서 모든 쓰기·비교·`_contractEvaluated=1` 이 일어나므로, 두 진입점 중 늦은 쪽이 반드시 결론을 남긴다. `Disconnect()` 는 락 밖에서 호출해 사용자 `Disconnected` 핸들러가 허브를 다시 만져도 교착이 없다.

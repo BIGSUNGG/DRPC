@@ -8,6 +8,18 @@ updated: 2026-11-29
 
 # Changelog
 
+## 2026-11-29 — v3.8.1 CI 실패 해소: 일방 수신 경로 등록 제거·디스패치 박스 216→168 B (예산 상향 없음)
+
+`DRPC.Shared.Tests` 의 할당 게이트 `IncomingDispatchOfSuspendingImplementation_StaysWithinAllocationBudget` 가 CI(ubuntu) 에서 `805 B / 예산 780 B` 로 실패했다. **예산을 올리지 않고 할당을 줄이는 쪽으로** 해소했다(브랜치 `audit/round3`, 커밋 접두 `fix(RPC)-PERF:`).
+
+- **원인은 라운드 3 이 박스에 얹은 필드** — 계측 로컬 7개(F01)·`callState`(F02)·`cancelled`·try/finally wrap 이 누적되어 디스패치 상태머신 박스가 병합 시점 128 B → **216 B/24필드**가 됐다. 수정 전 트리에서 같은 테스트를 5회 격리 실행하면 772·763·714·**785(실제 실패)**·766 B — 게이트에 여유가 없었다(런 간 ±80 B).
+- **일방 요청(`CallId == 0`)은 in-flight 추적을 건너뛴다** — `CallState`·`CancellationTokenSource`·`_inFlightCalls` 삽입 없음. 응답 채널도, id 0 을 지목하는 피어 취소도 존재하지 않으므로 등록은 아무도 읽을 수 없는 비용이었다. 강제 지점은 `BeginInboundCall` 한 곳(`CallId == 0` → null)과 V2 수신 경계(`cancellable: message.CallId != 0`) — 진입로가 낡은 플래그를 넘겨도 규칙이 사라지지 않는다. 핸들러 실행·예외 격리·계측·`MaxConcurrentIncoming` 슬롯은 그대로다.
+- **계측 7필드 → 조건부 `InboundCallMetrics` 객체** — 수집기가 붙었을 때만 할당되고(`RpcMetrics.AnyListener` — 메트릭 또는 트레이스 수집기), 붙지 않은 기본 경로는 참조 1개만 낸다. 이름 해석(`MethodNameOf`)도 같은 가드 안에서만 하므로 등록 이름표 없는 허브에서 `"#id"` 문자열이 매 요청 할당되지 않는다(구현 중 실측으로 잡은 자체 회귀). `cancelled`/`mode` 로컬은 패턴 매치와 `table` 스냅샷 재계산으로 대체해 박스 필드 2개를 지웠다.
+- **계약 변화 1건(문서 반영)** — 일방 호출의 핸들러 토큰은 이제 `CancellationToken.None` 이다(등록이 없으므로 세션 끊김이 취소할 대상도 없다). 원격 cancel 은 id 0 을 지목할 수 없고, 끊김은 `hub.IsDisconnected`/`Disconnected` 로 관찰한다 — `RpcCallContext` XML·Feature-Spec·Architecture/Overview·Known-Issues·README·SKILL 에 명시. 만료 데드라인 drop 은 `CallState.Expired` 대신 봉투 재판독으로 유지했다(`One_way_request_past_its_deadline_never_runs_the_handler`).
+- **회귀 고정·되뒬림 프로브** — `One_way_request_runs_its_handler_without_registering_an_in_flight_call`(핸들러 중지 중 `_inFlightCalls` = 0, 응답 0건), `Cancellable_envelope_for_call_id_zero_registers_nothing`(등록 지점 단위), `One_way_request_past_its_deadline_never_runs_the_handler`. 프로브: 두 가드를 되돌리면 첫 두 테스트가 `Expected: 0 / Actual: 1` 로, 만료 보존을 되돌리면 세 번째가 핸들러 실행 1건으로 실패.
+- **측정** — 상태머신 박스 **216 B/24필드 → 168 B/16필드**, 게이트 테스트 `--filter AllocationBudget` 3회 중앙값 **750 → 689 B**(최악 710 = 9.0 % 여유), 격리 5회 중앙값 766 → 687 B. 양방향 경로는 불변(352/352/104/416/32 B). 상세: `03-Reference/Performance.md` 2026-11-29 항목.
+- **게이트** — `dotnet build DRPC.slnx -c Release --no-incremental` 경고 0/오류 0, `dotnet test DRPC.slnx -c Release --no-build` **309 통과**(106 생성기 / 130 단위 / 73 E2E)·실패 0·건너뜀 0, `Sandbox/mixed-version-check.sh` PASS(v3.7.0 양방향, 일방 메시지 포함).
+
 ## 2026-11-29 — 라운드 3 재검토 BLOCK 1건·NOTE 4건 해소 (인바운드 등록 누수·회귀 고정·문구 정합)
 
 재검토 판정서(`.crew/reviews/round3-RPC.md`, **BLOCK**)의 차단 사유와 NOTE-1·2·3·4 를 처리했다. 브랜치 `audit/round3`, 커밋 접두 `fix(RPC)-ARCH-0xx:`. 직전 수정 보고(`.crew/audit/round3/RPC_fix_report.md`) §7 의 "조기 반환도 `finally` 가 등록을 정리한다"는 서술은 사실이 아니었다 — 코드가 아니라 그 서술에 코드를 맞췄다.

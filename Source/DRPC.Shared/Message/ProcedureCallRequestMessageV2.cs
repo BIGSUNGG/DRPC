@@ -11,7 +11,7 @@ namespace DRPC.Shared.Message;
 [MessageProtocol.Message(MessageProtocol.MessageKind.Standalone, 5, MessageProtocol.MessageCategory.Category1)]
 public partial class ProcedureCallRequestMessageV2
 {
-    /// <summary>Call identifier. Never 0 — this message always expects a response.</summary>
+    /// <summary>Call identifier. 0 means a one-way request: the peer expects no response and cannot cancel it.</summary>
     public long CallId { get; private set; }
 
     /// <summary>The <c>[RemoteProcedure]</c> MethodId.</summary>

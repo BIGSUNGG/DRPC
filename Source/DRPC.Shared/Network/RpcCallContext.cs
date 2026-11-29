@@ -9,7 +9,9 @@ namespace DRPC.Shared.Network;
 /// <remarks>
 /// The struct is read-only and carries no state beyond the three values, so a handler that ignores it pays nothing.
 /// <see cref="CancellationToken"/> is cancelled when the caller cancels, when the deadline passes, or when the session
-/// drops; <see cref="Deadline"/> is <c>null</c> when the caller sent no deadline.
+/// drops; <see cref="Deadline"/> is <c>null</c> when the caller sent no deadline. A one-way call (call id 0) is not
+/// registered for cancellation — nothing can answer it and no peer cancel can name it — so its token is
+/// <see cref="CancellationToken.None"/>; observe <c>HubBase.IsDisconnected</c> there instead.
 /// </remarks>
 public readonly struct RpcCallContext
 {
@@ -24,7 +26,8 @@ public readonly struct RpcCallContext
     /// <summary>The calling peer's call id (0 for a one-way call).</summary>
     public long CallId { get; }
 
-    /// <summary>Cancelled when the call is abandoned — by the caller, by the deadline, or by a dropped connection.</summary>
+    /// <summary>Cancelled when the call is abandoned — by the caller, by the deadline, or by a dropped connection.
+    /// <see cref="CancellationToken.None"/> for a one-way call (id 0), which is not tracked.</summary>
     public CancellationToken CancellationToken { get; }
 
     /// <summary>The caller's deadline, or <c>null</c> when the call carried none.</summary>

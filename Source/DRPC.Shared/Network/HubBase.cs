@@ -714,7 +714,10 @@ public abstract class HubBase : IHubBase, IDisposable
     /// <summary>Registers the call for cancellation/deadline tracking, or reports that it must not run at all.</summary>
     CallState? BeginInboundCall(RequestEnvelope envelope)
     {
-        if (!envelope.Cancellable)
+        // A one-way request (call id 0) can be neither answered nor cancelled, so it holds no state: no CallState, no
+        // CancellationTokenSource, no deadline timer, no dictionary entry. Both request layouts end up here and the rule is
+        // enforced here, so it cannot be lost by an entry point handing over a stale flag.
+        if (!envelope.Cancellable || envelope.CallId == 0)
         {
             return null;
         }
@@ -1091,8 +1094,12 @@ public abstract class HubBase : IHubBase, IDisposable
             return;
         }
 
+        // One-way requests arrive through this layout too, and id 0 says so: there is no response channel to answer on and
+        // no peer-side cancel that could ever name the call, so nothing is registered for it. Passing cancellable:true for
+        // id 0 charged every one-way request a CallState, its CancellationTokenSource and a dictionary insert that no
+        // reader could ever observe (PERF, 3.8.1).
         _ = ProcessRequestAsync(new RequestEnvelope(message.CallId, message.MethodId, message.ParameterData,
-            message.DeadlineUnixMs, cancellable: true));
+            message.DeadlineUnixMs, cancellable: message.CallId != 0));
     }
 
     /// <summary>
@@ -1145,15 +1152,11 @@ public abstract class HubBase : IHubBase, IDisposable
     {
         CallState? callState = null;
 
-        // F01: the metric locals live outside the try so the single finally reports every exit path. They stay empty
-        // (and allocate nothing) while no listener is attached, because RpcMetrics.Enabled is one static field read.
-        string metricsHub = string.Empty;
-        string metricsMethod = string.Empty;
-        long metricsStarted = 0;
-        bool metricsOn = false;
-        System.Diagnostics.Activity? metricsActivity = null;
-        string? metricsStatus = null;
-        string? metricsCode = null;
+        // Instrumentation state for this call lives on the heap, in one object allocated only while a collector is
+        // attached; with no listener it stays null and costs this state machine's box a single reference. Its seven
+        // locals (hub, method, start timestamp, flag, activity, status, code) used to be box fields of their own, paid by
+        // every suspending dispatch whether or not anything was listening.
+        Observability.InboundCallMetrics? metrics = null;
 
         try
         {
@@ -1303,10 +1306,10 @@ public abstract class HubBase : IHubBase, IDisposable
                     return;
                 }
 
-                RpcDeliveryMode mode = ResolveMode(table, envelope.MethodId);
-
                 // Expiry is decided before the add, so an expired call was never registered (EndInboundCall ignores it).
-                if (callState is { Expired: true })
+                // A one-way request (id 0) holds no state at all, so its budget — when the sender set one — is re-read
+                // here; without this it would be the one path that runs past a spent deadline.
+                if (callState is { Expired: true } || (oneWay && RemainingBudgetMs(envelope.DeadlineUnixMs) == 0))
                 {
                     // The budget was already gone on arrival: the handler never runs, the call is answered once.
                     Observability.RpcMetrics.RequestDropped("deadline_expired");
@@ -1314,26 +1317,18 @@ public abstract class HubBase : IHubBase, IDisposable
                     if (!oneWay)
                     {
                         await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.Timeout,
-                            "The call's deadline had already passed when it arrived.", mode).ConfigureAwait(false);
+                            "The call's deadline had already passed when it arrived.", ResolveMode(table, envelope.MethodId)).ConfigureAwait(false);
                     }
 
                     return;
                 }
 
-                // Both listeners are checked: a trace collector alone must still get the per-call activity, a metric
-                // collector alone the counters. Each RpcMetrics entry point then no-ops for the one it does not own.
-                if (Observability.RpcMetrics.Enabled || Observability.RpcMetrics.ActivitySource.HasListeners())
+                // Null while nothing listens — the state the wire path runs in by default, and the one that must allocate
+                // nothing. The guard is repeated here so the method name, which allocates a "#id" tag for a hand-built
+                // registration table, is only resolved when a collector will actually read it.
+                if (Observability.RpcMetrics.AnyListener)
                 {
-                    metricsOn = true;
-                    metricsHub = MetricHubName;
-                    metricsMethod = MethodNameOf(table, envelope.MethodId);
-                    metricsStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-                    metricsActivity = Observability.RpcMetrics.StartCall(
-                        metricsHub,
-                        metricsMethod,
-                        System.Diagnostics.Activity.Current?.Context ?? default);
-                    Observability.RpcMetrics.CallStarted(metricsHub);
-                    Observability.RpcMetrics.CallActiveDelta(1, metricsHub);
+                    metrics = Observability.InboundCallMetrics.TryBegin(MetricHubName, MethodNameOf(table, envelope.MethodId));
                 }
 
                 byte[] result;
@@ -1360,24 +1355,27 @@ public abstract class HubBase : IHubBase, IDisposable
 
                 if (!oneWay)
                 {
-                    bool delivered = await SendOrRecordAsync(new ProcedureCallResponseMessage(envelope.ResponseCallId, result), mode, metricsHub)
-                        .ConfigureAwait(false);
+                    // The mode is resolved here rather than held across the handler's await: it is the same table snapshot
+                    // either way, and a local that lives through the suspension point is a field of this box.
+                    bool delivered = await SendOrRecordAsync(new ProcedureCallResponseMessage(envelope.ResponseCallId, result),
+                        ResolveMode(table, envelope.MethodId), metrics?.Hub ?? string.Empty).ConfigureAwait(false);
 
                     // An answer that never left the transport is not a completed call: the same failure-routed outcome the
                     // error paths report, so rpc.calls.completed and rpc.calls.failed never disagree about one call.
-                    metricsStatus = delivered ? "ok" : "error";
+                    metrics?.Ended(delivered ? "ok" : "error");
                 }
                 else
                 {
-                    metricsStatus = "ok";
+                    metrics?.Ended("ok");
                 }
             }
-            catch (OperationCanceledException) when (callState is { } cancelled && cancelled.Source.IsCancellationRequested)
+            catch (OperationCanceledException) when (callState is { Source.IsCancellationRequested: true })
             {
-                // Exactly one answer either way — it usually arrives after the caller already gave up waiting.
-                int code = Volatile.Read(ref cancelled.RemoteCancelled) != 0 ? RpcErrorCode.Cancelled : RpcErrorCode.Timeout;
-                metricsStatus = code == RpcErrorCode.Cancelled ? "cancelled" : "error";
-                metricsCode = MetricsCode(code);
+                // Exactly one answer either way — it usually arrives after the caller already gave up waiting. The filter
+                // above already proved callState non-null, and binding its pattern to a variable would hoist that variable
+                // into this box for the whole suspension.
+                int code = Volatile.Read(ref callState!.RemoteCancelled) != 0 ? RpcErrorCode.Cancelled : RpcErrorCode.Timeout;
+                metrics?.Ended(code == RpcErrorCode.Cancelled ? "cancelled" : "error", MetricsCode(code));
 
                 if (!oneWay)
                 {
@@ -1391,8 +1389,7 @@ public abstract class HubBase : IHubBase, IDisposable
             catch (RpcValidationFailedException ex)
             {
                 // Validation rejection is an expected outcome (not an implementation bug) — error response only. One-way has no response channel, so it is skipped.
-                metricsStatus = "error";
-                metricsCode = MetricsCode(RpcErrorCode.ValidationFailed);
+                metrics?.Ended("error", MetricsCode(RpcErrorCode.ValidationFailed));
 
                 if (!oneWay)
                 {
@@ -1403,8 +1400,7 @@ public abstract class HubBase : IHubBase, IDisposable
             {
                 // Server-side observation — always logged regardless of whether/how it is sent remotely (no console dependency — Trace only).
                 System.Diagnostics.Trace.TraceError($"RPC method {envelope.MethodId} (call {envelope.ResponseCallId}) unhandled: {ex}");
-                metricsStatus = "error";
-                metricsCode = MetricsCode(RpcErrorCode.Unhandled);
+                metrics?.Ended("error", MetricsCode(RpcErrorCode.Unhandled));
 
                 if (oneWay)
                 {
@@ -1431,36 +1427,10 @@ public abstract class HubBase : IHubBase, IDisposable
                 // keep its CTS (and deadline timer) for the hub's lifetime and permanently block that id).
                 EndInboundCall(envelope.CallId, callState);
 
-                // metricsOn, not metricsStatus: a listener on some other instrument (or one attached after the call
-                // started) still leaves the status to be set on the success path, and reporting that as a completed
-                // call records an uptime-sized duration and a start-less active-gauge decrement.
-                if (metricsOn && metricsStatus is not null)
-                {
-                    double elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - metricsStarted)
-                        * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                    Observability.RpcMetrics.CallDuration(elapsedMs, metricsHub, metricsMethod);
-                    Observability.RpcMetrics.CallCompleted(metricsHub, metricsStatus);
-                    Observability.RpcMetrics.CallActiveDelta(-1, metricsHub);
-
-                    if (metricsCode is not null)
-                    {
-                        Observability.RpcMetrics.CallFailed(metricsHub, metricsCode);
-                    }
-
-                    if (metricsActivity is not null)
-                    {
-                        if (metricsStatus == "ok")
-                        {
-                            metricsActivity.SetStatus(System.Diagnostics.ActivityStatusCode.Ok);
-                        }
-                        else
-                        {
-                            metricsActivity.SetStatus(System.Diagnostics.ActivityStatusCode.Error, metricsCode);
-                        }
-
-                        metricsActivity.Dispose();
-                    }
-                }
+                // The one exit point that reports the call; a scope that recorded no outcome (a listener attached after
+                // the call started) reports nothing, so a completed call never carries an uptime-sized duration or an
+                // active-gauge decrement whose matching increment never happened.
+                metrics?.Report();
 
                 EndInFlightRequest();
 

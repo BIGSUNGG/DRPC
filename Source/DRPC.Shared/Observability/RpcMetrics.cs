@@ -58,6 +58,13 @@ public static class RpcMetrics
     /// <summary>True when something is listening to the <c>DRPC</c> meter — the guard every hot-path instrumentation point checks.</summary>
     public static bool Enabled => CallsStarted.Enabled;
 
+    /// <summary>
+    /// True when either collector is attached: a trace collector alone must still get the per-call activity, a metric
+    /// collector alone the counters. Hot paths read this before they resolve a tag value — naming a method allocates for a
+    /// hand-built registration table, and no collector means no tag is ever built.
+    /// </summary>
+    internal static bool AnyListener => Enabled || ActivitySource.HasListeners();
+
     /// <summary>Records an inbound dispatch that started a handler.</summary>
     public static void CallStarted(string hub)
     {

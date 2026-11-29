@@ -91,6 +91,22 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*HubBenchmarks
 
 ## 변경 이력
 
+- 2026-11-29 **CI 게이트 실패(805 B) 해소 — 수신 상태머신 박스 216 B → 168 B, 일방 요청은 등록하지 않는다.** `DRPC.Shared.Tests` CI 가 `AllocationBudgetTests.IncomingDispatchOfSuspendingImplementation_StaysWithinAllocationBudget` 에서 `805 B / 예산 780 B` 로 붉어졌다. 원인은 예산이 아니라 **라운드 3 이 박스에 얹은 필드**였다 — 계측 로컬 7개(F01)·`callState`(F02)·`cancelled`·try/finally wrap 이 누적되어 디스패치 상태머신 박스가 2026-11-11 병합 시점 128 B 에서 **216 B/24필드**로 커졌다. 수정 전 트리에서 같은 테스트를 5회 격리 실행하면 772·763·714·**785(실제 실패)**·766 B — 게이트에 여유가 없다(런 간 ±80 B, 계층·JIT 워밍업 문맥 의존).
+
+  | 측정 | 수정 전 | 수정 후 | 비고 |
+  | --- | ---: | ---: | --- |
+  | 상태머신 박스(`<ProcessRequestAsync>d__119`) | 216 B / 24필드 | **168 B / 16필드** | −48 B, 필드 목록으로 확인 |
+  | 게이트 테스트, 격리 5회 중앙값 | 766 B | **687 B** | 최악 712 B (예산 대비 8.7 % 여유) |
+  | 게이트 테스트, `--filter AllocationBudget` 3회 중앙값 | 750 B | **689 B** | 최악 710 B (9.0 % 여유) |
+  | 임시 프로브(일방 디스패치 5000콜 평균) | 746.7 B | **703.9 B** | −42.8 B |
+
+  - 일방 요청(`CallId == 0`)은 **등록 자체를 건너뛴다** — `CallState`·`CancellationTokenSource`·`_inFlightCalls` 삽입 없음(응답 채널도, id 0 을 지목하는 피어 취소도 존재하지 않는다). 강제 지점은 `BeginInboundCall` 한 곳(`CallId == 0` → null)과 V2 수신 경계(`cancellable: message.CallId != 0`). 핸들러 실행·예외 격리·계측·동시성 슬롯은 그대로다.
+  - 계측 7필드는 **수집기가 붙었을 때만** 할당되는 `InboundCallMetrics` 객체 하나로 옮겼다(`RpcMetrics.AnyListener` 가드). 붙지 않은 경로는 참조 1개만 낸다 — "기본 상태가 무할당"이 이 게이트의 전제다. 이름 해석(`MethodNameOf`)도 같은 가드 **안**에서만 한다(밖에서 하면 등록 이름표 없는 허브에서 `"#id"` 문자열이 매 요청 할당된다 — 구현 중 실측으로 잡은 자체 회귀).
+  - `cancelled` 로컬은 `when (callState is { Source.IsCancellationRequested: true })` 패턴 + `Volatile.Read(RemoteCancelled)` 로, `mode` 로컬은 성공·만료 경로에서 한 번 재계산(`table` 스냅샷이라 결과 동일)으로 대체해 두 박스 필드를 지웠다.
+  - **계약 변화 1건** — 일방 호출의 핸들러 토큰은 이제 `CancellationToken.None` 이다(등록이 없으므로 세션 끊김이 취소할 대상도 없다). 원격 cancel 은 id 0 을 지목할 수 없고, 끊김은 `hub.IsDisconnected`/`Disconnected` 로 관찰한다. 만료 데드라인으로 인한 drop 은 `CallState.Expired` 대신 봉투 재판독으로 유지했다.
+  - 회귀 고정: `InboundCallLifecycleTests.One_way_request_runs_its_handler_without_registering_an_in_flight_call`·`Cancellable_envelope_for_call_id_zero_registers_nothing`(둘 다 되돌림 프로브에서 `Expected: 0 / Actual: 1`), `One_way_request_past_its_deadline_never_runs_the_handler`(되돌림 프로브 실패 확인).
+  - 남겨 둔 것: `<>u__2`/`<>u__3` awaiter 슬롯 병합(−16 B, `await (Task)` + `.Result` 꼼수)과 call-context `try/finally` wrap 필드(12 B, AsyncLocal 해제 스레드가 바뀜). 780 B 안에서 여유가 확보된 이상 가독성·동작 위험을 사지 않는다.
+
 - 2026-11-11 **기준선 재측정 완료**(v2.9.1 역사 표 → `394f63c` 실측 기준선). 남아 있던 "기준선 ns 재측정은 별도 작업" 두 건을 이 커밋이 해소한다. 벤치 2종 추가 — `TimeoutScanBenchmarks`(1 Hz 스캔 본문과 허브당 타이머 wakeup 분리)와 `FirewallWrapperBenchmarks`(동기 완료 vs await 구현의 요청당 할당). 결과: 스캔 1k 3.536 µs·5k 17.827 µs·할당 0 B, wakeup 20.31 µs/허브/초(1k), 방화벽 래퍼는 두 구현 모두 104 B → **전역 스캐너 전환 보류**([[../05-Decisions/0006-timeout-scan-per-hub-timer|ADR-0006]]), **래퍼 병합 불필요**.
   (그 "둘 다 104 B"는 **중단이 없는** 구현 두 가지로 잰 값이다 — 아래 2026-11-11 후속 항목이 진짜 중단 경로를 재서 정정했다.)
 
@@ -102,7 +118,7 @@ dotnet run -c Release --project Test/DRPC.Benchmarks -- --filter "*HubBenchmarks
   | `async` + `await Task.CompletedTask` (완료된 await) | 104 B | **104 B** | 무변화 |
   | `async` + `await Task.Yield()` (**실제 중단**) | 438 B | **319 B** | **−119 B (−27 %)** |
 
-  - **정적 검산**(컴파일러 생성 상태머신 크기, `Unsafe.SizeOf` + 박스 정렬): 수신 경로의 박싱은 병합 전 **192 B**(래퍼 48 B 구조체→64 B 박스 + 디스패치 112 B→128 B 박스), 병합 후 **128 B**(디스패치 박스 하나) → 박스만 **−64 B**. 나머지 ≈55 B 는 별도 `Task` 를 await 할 때 그 task 에 등록되는 continuation 레코드로, 박스 계산에는 잡히지 않는다.
+  - **정적 검산**(컴파일러 생성 상태머신 크기, `Unsafe.SizeOf` + 박스 정렬): 수신 경로의 박싱은 병합 전 **192 B**(래퍼 48 B 구조체→64 B 박스 + 디스패치 112 B→128 B 박스), 병합 후 **128 B**(디스패치 박스 하나) → 박스만 **−64 B**. 나머지 ≈55 B 는 별도 `Task` 를 await 할 때 그 task 에 등록되는 continuation 레코드로, 박스 계산에는 잡히지 않는다. *(128 B 는 그 시점의 값이다 — 이후 라운드 3 이 계측·`CallState`·id 검증 필드를 더해 216 B 가 되었고, 2026-11-29 항목이 168 B 로 줄였다.)*
   - 결정: **병합한다**(목표의 "유의미하면 병합" 조건 충족). 방화벽은 사라지지 않는다 — 인라인된 본문 전체를 감싸는 **바깥 catch** 로 남아 있고(모든 탈출 예외 → `Trace.TraceError`), 게이트 획득·해제도 같은 `finally` 안에 있다. 무중단 경로는 104 B 그대로라 핫패스 비용 변화는 0.
   - 게이트: `AllocationBudgetTests.IncomingDispatchOfSuspendingImplementation_StaysWithinAllocationBudget`(중단 경로 요청당 할당 ≤ 780 B) + `HubBaseTests.Incoming_SuspendingImplementationThrows_SendsUnhandledError_AndHubKeepsServing`(중단 후 예외가 응답으로 나가고 슬롯이 반납되는지).
   - **게이트는 병합 자체를 잰다** — 게이트 경로를 **one-way** 요청으로 바꿔 응답 생성을 측정 창에서 제거하고 두 트리를 원문 로그로 남겼다(`artifacts/production-audit/suspending-dispatch-{before,after}.log`, 병합 전 트리는 `git show 47ab8ba^:Source/DRPC.Shared/Network/HubBase.cs` 로 복원). **각 6회, 모든 런에서 테스트가 실제 로드한 DLL 의 심볼을 확인**한 값: 병합 후 **667–720 B** / 병합 전 **811–829 B**. 예산 780 B 는 두 구간 사이(최악 병합 런 위 60 B, 최저 병합 전 런 아래 31 B)이며, 검증 실행에서 **병합 전 트리 832 B → 실패 / 병합 후 708 B → 통과**를 확인했다.
