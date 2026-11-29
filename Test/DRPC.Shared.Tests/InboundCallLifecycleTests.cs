@@ -214,6 +214,51 @@ public class InboundCallLifecycleTests
     }
 
     /// <summary>
+    /// ARCH-017 follow-up: registering before authorization is only safe when every exit path removes the entry again.
+    /// The authorization refusal and the unknown-method return sit outside the handler's try, so their CallState (and the
+    /// deadline timer it may carry) used to stay in the table for the hub's lifetime — a negotiated peer could grow
+    /// server memory without bound by repeating either request, and the leaked id could never be reused.
+    /// </summary>
+    [Fact]
+    public async Task Early_returns_leave_no_registration_behind()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+
+        // Method 1 is refused by the hook; method 99 is authorized but not published, so it takes the unknown-method return.
+        hub.AuthorizeHandler = methodId => Task.FromResult(methodId != 1);
+        hub.PublishForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>
+            {
+                [1] = static _ => Task.FromResult(Array.Empty<byte>()),
+            },
+            new Dictionary<int, RpcDeliveryMode> { [1] = RpcDeliveryMode.ReliableOrdered });
+
+        // A wire deadline is what makes the leak a timer as well as a CTS, so it is part of the reproduction.
+        long deadline = DateTimeOffset.UtcNow.AddSeconds(30).ToUnixTimeMilliseconds();
+        for (int i = 1; i <= 5; i++)
+        {
+            await hub.DispatchForTest(new HubBase.RequestEnvelope(i, 1, Payload, deadline, cancellable: true));
+            await hub.DispatchForTest(new HubBase.RequestEnvelope(100 + i, 99, Payload, deadline, cancellable: true));
+        }
+
+        Assert.Equal(0, InFlightCallCount(hub));
+        Assert.Equal(0, hub.InFlightRequestCount);
+        Assert.Equal(10, session.Sent.OfType<ProcedureCallErrorMessage>().Count());
+    }
+
+    /// <summary>
+    /// The in-flight table has no public surface (deliberately), and the property under test is a hub-lifetime leak, so
+    /// the test reads the field the way the existing HubBase tests read their internals.
+    /// </summary>
+    static int InFlightCallCount(HubBase hub)
+    {
+        var field = typeof(HubBase).GetField("_inFlightCalls",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        return ((System.Collections.ICollection)field.GetValue(hub)!).Count;
+    }
+
+    /// <summary>
     /// ARCH-012: publishing the contract and receiving the peer's hello evaluate the same two fields. The evaluation used
     /// to be able to see the other side's half missing on both threads and lose the check entirely, leaving a mismatched
     /// peer connected under RejectContractMismatch. Both entry points now settle the evaluation under one gate.

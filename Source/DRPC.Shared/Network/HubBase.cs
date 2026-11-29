@@ -1305,7 +1305,7 @@ public abstract class HubBase : IHubBase, IDisposable
 
                 RpcDeliveryMode mode = ResolveMode(table, envelope.MethodId);
 
-                // Registered above (before authorization), so the id is already in flight here.
+                // Expiry is decided before the add, so an expired call was never registered (EndInboundCall ignores it).
                 if (callState is { Expired: true })
                 {
                     // The budget was already gone on arrival: the handler never runs, the call is answered once.
@@ -1356,8 +1356,6 @@ public abstract class HubBase : IHubBase, IDisposable
                     {
                         _callContext.Value = default;
                     }
-
-                    EndInboundCall(envelope.CallId, callState);
                 }
 
                 if (!oneWay)
@@ -1428,6 +1426,11 @@ public abstract class HubBase : IHubBase, IDisposable
             }
             finally
             {
+                // Every path out of the registration — including the authorization and unknown-method returns that skip the
+                // handler — leaves the in-flight table here, so an add and its removal stay symmetric (a leaked entry would
+                // keep its CTS (and deadline timer) for the hub's lifetime and permanently block that id).
+                EndInboundCall(envelope.CallId, callState);
+
                 // metricsOn, not metricsStatus: a listener on some other instrument (or one attached after the call
                 // started) still leaves the status to be set on the success path, and reporting that as a completed
                 // call records an uptime-sized duration and a start-less active-gauge decrement.
