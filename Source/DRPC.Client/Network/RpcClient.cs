@@ -263,25 +263,37 @@ public static class RpcClient
         }
 
         // The connection gauge is tagged with the endpoint this client actually reached, so a failover is visible.
+        // With resume enabled a hub outlives its socket, so the gauge tracks the state, not the event: one increment on
+        // every transition to connected and one decrement on every transition away (a resumable drop is a "connected"
+        // hub that is momentarily dialing, and a give-up drops through the same path as an ordinary disconnect).
         string endpointTag = candidate.Host + ":" + candidate.Port;
+        int connectionActive = 1;
         Shared.Observability.RpcMetrics.ConnectionsActiveDelta(1, endpointTag);
 
-        // Exactly one release per increment, whether the event fires or the session was already gone before the handler
-        // existed (hub construction and option attach take time, and Disconnected fires only once — that used to leave
-        // the gauge at +1 for a client that never connected).
-        int releaseGate = 1;
-        void ReleaseConnection()
+        void SetConnectionActive(bool active)
         {
-            if (Interlocked.Exchange(ref releaseGate, 0) != 0)
+            int previous = Interlocked.Exchange(ref connectionActive, active ? 1 : 0);
+            if (previous != (active ? 1 : 0))
             {
-                Shared.Observability.RpcMetrics.ConnectionsActiveDelta(-1, endpointTag);
+                Shared.Observability.RpcMetrics.ConnectionsActiveDelta(active ? 1 : -1, endpointTag);
             }
         }
 
-        hub.Disconnected += ReleaseConnection;
+        hub.Disconnected += () => SetConnectionActive(false);
         if (hub.IsDisconnected)
         {
-            ReleaseConnection();
+            SetConnectionActive(false);
+        }
+
+        // F08: started after the options are attached (it reads the hub's resume state) and before the hub is returned,
+        // so a drop between connect and the caller's first call still resumes.
+        if (hub.IsSessionResumeEnabled && endpointOptions?.SessionResume is { } resumeOptions)
+        {
+            var driver = new RpcSessionResumeDriver(hub, candidate, transportOptions, resumeOptions);
+            hub.SessionLost += _ => SetConnectionActive(false);
+            driver.Resumed += () => SetConnectionActive(true);
+            hub.AttachSessionResumeDriver(driver);
+            driver.Start();
         }
 
         return hub;

@@ -36,6 +36,16 @@ public interface IHubBase
     {
     }
 
+    /// <summary>Handles the peer's application identity (default: ignored — only identity-configured hubs act on it).</summary>
+    void OnReceivePeerIdentityMessage(RpcPeerIdentityMessage message)
+    {
+    }
+
+    /// <summary>Handles the answer to our identity (default: ignored).</summary>
+    void OnReceivePeerIdentityAckMessage(RpcPeerIdentityAckMessage message)
+    {
+    }
+
     /// <summary>Fails all pending outgoing RPCs with <paramref name="reason"/>.</summary>
     void CancelPendingCalls(Exception reason);
 
@@ -49,4 +59,13 @@ public interface IHubBase
     /// </summary>
     void NotifyDisconnected(Exception? reason, Communication.Shared.Connection.DisconnectReason disconnectReason)
         => NotifyDisconnected(reason);
+
+    /// <summary>
+    /// Final settle of an opt-in session resume that gave up (reconnect attempts exhausted or disposed): fails pending
+    /// calls with <c>SessionLost</c> and raises <c>Disconnected</c> once, so a resumed hub still ends like a normal one.
+    /// </summary>
+    void AbandonSessionResume(string reason)
+    {
+        NotifyDisconnected(new InvalidOperationException(reason));
+    }
 }

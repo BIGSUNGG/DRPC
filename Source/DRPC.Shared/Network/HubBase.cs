@@ -30,7 +30,9 @@ public abstract class HubBase<TSPD, TCPD> : HubBase
 /// </summary>
 public abstract class HubBase : IHubBase, IDisposable
 {
-    readonly ISession _session;
+    // Mutable only so session resume (F08) can rebind this hub to a reconnect's session. Written under Volatile and
+    // only between sessions (the old one is already dead), so hot-path reads stay plain.
+    ISession _session;
 
     /// <summary>One pair of inbound tables, replaced as a unit so a reader that takes the holder once always sees a
     /// matching action/mode pair (two separate reference writes could mix a new table with the previous one under a
@@ -253,6 +255,14 @@ public abstract class HubBase : IHubBase, IDisposable
     public event Action? Disconnected;
 
     /// <summary>
+    /// Raised for every transport drop while <see cref="RpcEndpointOptions.SessionResume"/> is active: the hub keeps
+    /// running and rebinds to a reconnected session, so <see cref="Disconnected"/> does not fire for the gap. Read the
+    /// cause <see cref="LastDisconnectReason"/>. A resume that gives up ends the hub normally (<see cref="Disconnected"/>,
+    /// pending calls failed with <c>SessionLost</c>).
+    /// </summary>
+    public event Action<Exception?>? SessionLost;
+
+    /// <summary>
     /// The last observed disconnection cause (sibling proposal P4 operational signal — identifies
     /// <see cref="DisconnectReason.FlowControl"/> backpressure, etc.). <c>null</c> before disconnection.
     /// Read it inside a <see cref="Disconnected"/> handler (instead of extending event args — keeps the
@@ -390,6 +400,29 @@ public abstract class HubBase : IHubBase, IDisposable
 
         _endpointOptions = endpointOptions;
         Volatile.Write(ref _receiverFilter, endpointOptions.ReceiverFilter);
+
+        // F06/F08 bundles are validated here, once, so a misconfiguration fails at connect time instead of silently
+        // refusing every call later.
+        RpcPeerIdentityOptions? identity = endpointOptions.PeerIdentity;
+        if (identity is not null)
+        {
+            if (!endpointOptions.EnableFeatureNegotiation)
+            {
+                throw new InvalidOperationException(
+                    "RpcEndpointOptions.PeerIdentity requires EnableFeatureNegotiation — without the hello exchange no identity " +
+                    "is ever sent, so a listener that required one would refuse every call it received.");
+            }
+
+            Volatile.Write(ref _identityRequired, identity.IsVerificationRequired ? 1 : 0);
+        }
+
+        if (endpointOptions.SessionResume is { } resume)
+        {
+            _resumeOptions = resume;
+            // Populated before the latch: a call that reads the enabled flag must find the table it registers into.
+            Volatile.Write(ref _resendInfo, new ConcurrentDictionary<uint, ResendDescriptor>());
+            Volatile.Write(ref _resumeEnabled, 1);
+        }
 
         // The generated constructor publishes the contract before this call (RpcClient/RpcHost attach the options right
         // after the hub factory runs), so the hello held back by the option gate is sent here. A contract published later
@@ -559,6 +592,23 @@ public abstract class HubBase : IHubBase, IDisposable
         {
             SendHelloAck();
         }
+
+        if (_contractMismatchRejected)
+        {
+            return;
+        }
+
+        // F06: a listener that requires identity refuses a peer that cannot even negotiate it, instead of admitting it and
+        // refusing every call it makes.
+        if (_identityRequired != 0 && (PeerFeatures & RpcPeerFeatures.PeerIdentity) == 0)
+        {
+            RejectPeerIdentity("The peer does not support peer-identity negotiation.");
+            return;
+        }
+
+        // Identity travels after the ack: both ends now know the shared feature set, so a peer that did not advertise
+        // the identity bit never receives a message id it does not register.
+        SendPeerIdentity();
     }
 
     bool _contractMismatchRejected;
@@ -618,6 +668,367 @@ public abstract class HubBase : IHubBase, IDisposable
         {
             _contractMismatchRejected = true;
             Disconnect();
+        }
+    }
+
+    // ---- peer identity (F06) ----
+
+    /// <summary>
+    /// The peer's application identity as verified against <see cref="RpcPeerIdentityOptions"/>. Null while the identity
+    /// has not been negotiated or the peer presented none. This is not transport authentication — the certificate is the
+    /// communication layer's job; this is what the peer <i>claims</i>, checked against this end's allowlist.
+    /// </summary>
+    public string? PeerId { get; private set; }
+
+    /// <summary>The peer's role as presented, or null when it presented none.</summary>
+    public string? PeerRole { get; private set; }
+
+    /// <summary>Why this peer's identity was refused. Non-null means the session is being closed because of it.</summary>
+    public string? PeerIdentityRejectionReason { get; private set; }
+
+    /// <summary>
+    /// True once the peer's identity was accepted. A peer that presented none stays false — which is what refuses its
+    /// calls when <see cref="RpcPeerIdentityOptions.IsVerificationRequired"/> is on.
+    /// </summary>
+    public bool IsPeerIdentityVerified => Volatile.Read(ref _peerIdentityVerified) != 0;
+
+    int _peerIdentityVerified;
+    int _peerIdentityReceived;
+    int _identitySent;
+    int _identityRequired;
+    int _peerIdentityRejected;
+
+    /// <summary>
+    /// Sends this end's identity once per connection, and only when the peer advertised
+    /// <see cref="RpcPeerFeatures.PeerIdentity"/> and this endpoint configured one. A peer that never advertises it is a
+    /// pre-4.0 peer and receives nothing it does not register.
+    /// </summary>
+    void SendPeerIdentity()
+    {
+        if (_contractMismatchRejected || Volatile.Read(ref _peerIdentityRejected) != 0)
+        {
+            return;
+        }
+
+        RpcPeerIdentityOptions? identity = _endpointOptions?.PeerIdentity;
+        if (identity is null || (string.IsNullOrEmpty(identity.PeerId) && string.IsNullOrEmpty(identity.PeerRole)))
+        {
+            return;
+        }
+
+        if ((PeerFeatures & RpcPeerFeatures.PeerIdentity) == 0)
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _identitySent, 1) != 0)
+        {
+            return;
+        }
+
+        SendNegotiationMessage(new RpcPeerIdentityMessage(identity.PeerId ?? string.Empty, identity.PeerRole ?? string.Empty));
+    }
+
+    /// <summary>
+    /// Handles the peer's identity — the gate that decides whether this connection keeps running. The presented values are
+    /// checked against this end's allowlist; a refusal answers with the reason and then closes the session.
+    /// </summary>
+    public void OnReceivePeerIdentityMessage(RpcPeerIdentityMessage message)
+    {
+        if ((PeerFeatures & RpcPeerFeatures.PeerIdentity) == 0)
+        {
+            // Never negotiated on this connection, yet the message arrived: a forged or replayed frame, not a peer feature.
+            RejectPeerIdentity("An identity message arrived outside the negotiated feature set.");
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _peerIdentityReceived, 1) != 0)
+        {
+            // An identity cannot change mid-session: a second one is a replay or an attempt to swap identities after a check.
+            RejectPeerIdentity("A second peer identity arrived for the same session.");
+            return;
+        }
+
+        string? rejection = _endpointOptions?.PeerIdentity?.ValidatePresented(message.PeerId, message.PeerRole);
+        if (rejection is not null)
+        {
+            RejectPeerIdentity(rejection);
+            return;
+        }
+
+        PeerId = message.PeerId;
+        PeerRole = message.PeerRole;
+        Volatile.Write(ref _peerIdentityVerified, 1);
+        SendNegotiationMessage(new RpcPeerIdentityAckMessage(true, string.Empty));
+    }
+
+    /// <summary>Handles the peer's verdict on the identity this end presented. A refusal ends the session with the peer's reason.</summary>
+    public void OnReceivePeerIdentityAckMessage(RpcPeerIdentityAckMessage message)
+    {
+        if (message.Accepted)
+        {
+            return;
+        }
+
+        string reason = string.IsNullOrEmpty(message.Reason) ? "The peer rejected this identity." : message.Reason;
+        PeerIdentityRejectionReason = reason;
+        System.Diagnostics.Trace.TraceWarning($"RPC peer rejected this identity on {GetType().Name}: {reason}");
+        Disconnect();
+    }
+
+    /// <summary>
+    /// Refuses the peer: records the reason, tells the peer why (flush first, so the reason is actually on the wire before
+    /// the session goes down) and then closes the connection.
+    /// </summary>
+    void RejectPeerIdentity(string reason)
+    {
+        if (Interlocked.Exchange(ref _peerIdentityRejected, 1) != 0)
+        {
+            return;
+        }
+
+        PeerIdentityRejectionReason = reason;
+        System.Diagnostics.Trace.TraceWarning($"RPC peer identity refused on {GetType().Name}: {reason}");
+        _ = RefuseIdentityAsync(reason);
+    }
+
+    async Task RefuseIdentityAsync(string reason)
+    {
+        try
+        {
+            await _session.SendAndFlushAsync(
+                new RpcPeerIdentityAckMessage(false, reason),
+                RpcDeliveryMode.ReliableOrdered.ToSendOptions(),
+                CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning($"RPC identity rejection could not be sent: {ex.Message}");
+        }
+        finally
+        {
+            Disconnect();
+        }
+    }
+
+    // ---- session resume (F08) ----
+
+    /// <summary>True when this hub was started with <see cref="RpcEndpointOptions.SessionResume"/>.</summary>
+    public bool IsSessionResumeEnabled => Volatile.Read(ref _resumeEnabled) != 0;
+
+    int _resumeEnabled;
+    int _resumeAbandoned;
+    RpcSessionResumeOptions? _resumeOptions;
+    IDisposable? _resumeDriver;
+    ConcurrentDictionary<uint, ResendDescriptor>? _resendInfo;
+
+    /// <summary>What replaying one in-flight call on a new session needs.</summary>
+    sealed class ResendDescriptor
+    {
+        public ResendDescriptor(int methodId, byte[] parameterData, RpcDeliveryMode mode, bool v2Layout)
+        {
+            MethodId = methodId;
+            ParameterData = parameterData;
+            Mode = mode;
+            V2Layout = v2Layout;
+        }
+
+        public int MethodId { get; }
+
+        public byte[] ParameterData { get; }
+
+        public RpcDeliveryMode Mode { get; }
+
+        /// <summary>
+        /// The layout the first attempt used. A peer that understood the V2 request before the drop understands it after,
+        /// and the new hello may still be in flight when the resend goes out.
+        /// </summary>
+        public bool V2Layout { get; }
+    }
+
+    /// <summary>
+    /// Ties the resume driver (the client's reconnect loop) to this hub's lifetime: disposing the hub stops the attempts.
+    /// Runtime plumbing — only the client connect path calls it, and only when resume is enabled.
+    /// </summary>
+    public void AttachSessionResumeDriver(IDisposable driver)
+    {
+        if (driver is null)
+        {
+            throw new ArgumentNullException(nameof(driver));
+        }
+
+        Interlocked.Exchange(ref _resumeDriver, driver)?.Dispose();
+    }
+
+    /// <summary>
+    /// Binds a reconnected session to this hub. Same hub object, same state: callers keep the reference they got from
+    /// <c>ConnectAsync</c>, and the hello/identity exchange runs again because it is per connection. Runtime plumbing —
+    /// the resume driver calls it; calling it on a live session would strand that session.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">The hub is disposed.</exception>
+    /// <exception cref="InvalidOperationException">Resume is not enabled for this hub.</exception>
+    public void ReattachSession(ISession session)
+    {
+        if (session is null)
+        {
+            throw new ArgumentNullException(nameof(session));
+        }
+
+        if (Volatile.Read(ref _disposedFlag) != 0)
+        {
+            throw new ObjectDisposedException(GetType().Name);
+        }
+
+        if (Volatile.Read(ref _resumeEnabled) == 0)
+        {
+            throw new InvalidOperationException("Session resume is not enabled for this hub.");
+        }
+
+        // Volatile: the field is read without a lock from the send paths, and this write must be visible to them.
+        Volatile.Write(ref _session, session);
+        ResetNegotiationForNewSession();
+
+        if (_endpointOptions?.EnableFeatureNegotiation == true)
+        {
+            SendHello();
+        }
+
+        ResumePendingCalls();
+    }
+
+    /// <summary>
+    /// Ends a resume that cannot succeed (the driver gave up). Pending calls fail with <c>SessionLost</c>, and
+    /// <see cref="Disconnected"/> fires once — a resumed hub ends exactly like an ordinary one.
+    /// </summary>
+    public void AbandonSessionResume(string reason)
+    {
+        if (Interlocked.Exchange(ref _resumeAbandoned, 1) != 0)
+        {
+            return;
+        }
+
+        // Off before Disconnected is raised, so the session's own notification cannot start another reconnect.
+        Volatile.Write(ref _resumeEnabled, 0);
+        string message = string.IsNullOrEmpty(reason) ? "The RPC session could not be resumed." : reason;
+        System.Diagnostics.Trace.TraceWarning($"RPC session resume abandoned on {GetType().Name}: {message}");
+        FailPendingCallsWithSessionLost(message);
+        RaiseDisconnected();
+    }
+
+    /// <summary>
+    /// Settles every waiting call with <c>SessionLost</c> and the caller's reason. Distinct from
+    /// <see cref="CancelPendingCalls"/>, which reports the generic disconnect exception a non-resumable hub has always used.
+    /// </summary>
+    void FailPendingCallsWithSessionLost(string message)
+    {
+        foreach (var pair in _pendingCalls)
+        {
+            if (_pendingCalls.TryRemove(pair.Key, out PendingCall? pending))
+            {
+                ReleasePendingCounters(pending);
+                pending.Tcs.TrySetException(new RpcFaultException(pair.Key, RpcErrorCode.SessionLost, message));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Clears everything the previous connection negotiated. The hello/ack pair, the contract verdict and the identity are
+    /// per connection; keeping the old values would let a reconnected session inherit a verdict nobody re-proved.
+    /// </summary>
+    void ResetNegotiationForNewSession()
+    {
+        lock (_contractGate)
+        {
+            _peerContractHash = null;
+            Volatile.Write(ref _peerContractVersion, NoPeerHello);
+            _contractEvaluated = 0;
+        }
+
+        Volatile.Write(ref _negotiatedFeatures, 0);
+        Volatile.Write(ref _helloSent, 0);
+        Volatile.Write(ref _helloAckSent, 0);
+        _contractMismatchRejected = false;
+        Volatile.Write(ref _identitySent, 0);
+        Volatile.Write(ref _peerIdentityReceived, 0);
+        Volatile.Write(ref _peerIdentityVerified, 0);
+        Volatile.Write(ref _peerIdentityRejected, 0);
+        PeerId = null;
+        PeerRole = null;
+        PeerIdentityRejectionReason = null;
+    }
+
+    /// <summary>
+    /// Settles the calls that were in flight when the session dropped: a call the application declared idempotent is
+    /// replayed on the new session with its remaining budget, everything else fails with <c>SessionLost</c>.
+    /// </summary>
+    void ResumePendingCalls()
+    {
+        ConcurrentDictionary<uint, ResendDescriptor>? resendable = Volatile.Read(ref _resendInfo);
+        foreach (var pair in _pendingCalls)
+        {
+            // Key-only read: a call answered between the enumeration and here keeps its outcome.
+            if (!_pendingCalls.TryGetValue(pair.Key, out PendingCall? pending))
+            {
+                continue;
+            }
+
+            if (resendable is not null && resendable.TryGetValue(pair.Key, out ResendDescriptor? descriptor))
+            {
+                _ = ResendCallAsync(pair.Key, pending, descriptor);
+                continue;
+            }
+
+            if (_pendingCalls.TryRemove(pair.Key, out PendingCall? nonResendable))
+            {
+                ReleasePendingCounters(nonResendable);
+                nonResendable.Tcs.TrySetException(new RpcFaultException(pair.Key, RpcErrorCode.SessionLost,
+                    "The RPC session was lost and the call was not resendable."));
+            }
+        }
+    }
+
+    async Task ResendCallAsync(uint callId, PendingCall pending, ResendDescriptor descriptor)
+    {
+        long wireDeadline = 0;
+        if (pending.DeadlineTimestamp > 0)
+        {
+            // The budget is the call's, not the session's: time spent disconnected counts against it.
+            double remainingSeconds = (pending.DeadlineTimestamp - System.Diagnostics.Stopwatch.GetTimestamp())
+                / (double)System.Diagnostics.Stopwatch.Frequency;
+            if (remainingSeconds <= 0)
+            {
+                // Same verdict as the timeout scan, only sooner (the scan ticks once a second).
+                if (_pendingCalls.TryRemove(callId, out PendingCall? expired))
+                {
+                    ReleasePendingCounters(expired);
+                    expired.Tcs.TrySetException(new TimeoutException($"RPC call {callId} timed out after {pending.EffectiveTimeout}."));
+                }
+
+                return;
+            }
+
+            if ((PeerFeatures & RpcPeerFeatures.DeadlineBudget) != 0)
+            {
+                wireDeadline = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)(remainingSeconds * 1000);
+            }
+        }
+
+        try
+        {
+            object request = descriptor.V2Layout
+                ? new ProcedureCallRequestMessageV2(callId, descriptor.MethodId, descriptor.ParameterData, wireDeadline)
+                : new ProcedureCallRequestMessage(callId, descriptor.MethodId, descriptor.ParameterData);
+            await Volatile.Read(ref _session).SendAsync(request, descriptor.Mode.ToSendOptions()).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Observability.RpcMetrics.CallFailed(MetricHubName, "resend_failed");
+            if (_pendingCalls.TryRemove(callId, out PendingCall? failed))
+            {
+                ReleasePendingCounters(failed);
+                failed.Tcs.TrySetException(new RpcFaultException(callId, RpcErrorCode.SessionLost,
+                    $"The call could not be resent on the re-established session: {ex.Message}"));
+            }
         }
     }
 
@@ -862,6 +1273,13 @@ public abstract class HubBase : IHubBase, IDisposable
             throw new InvalidOperationException($"The call id {callId} is already in use.");
         }
 
+        // F08: remember what a resend would need — but only for a call the application declared idempotent, so a mutation
+        // is never replayed on its behalf. Registered before the send, so a drop during the send is already covered.
+        if (Volatile.Read(ref _resendInfo) is { } resendable && _resumeOptions!.IsIdempotentCall(MetricHubName, methodId))
+        {
+            resendable[callId] = new ResendDescriptor(methodId, parameterData, mode, PeerFeatures != RpcPeerFeatures.None);
+        }
+
         CancellationTokenRegistration cancellation = default;
         try
         {
@@ -917,6 +1335,11 @@ public abstract class HubBase : IHubBase, IDisposable
         finally
         {
             cancellation.Dispose();
+
+            if (Volatile.Read(ref _resendInfo) is { } outstandingResends)
+            {
+                outstandingResends.TryRemove(callId, out _);
+            }
 
             // Decrement only when this call actually removed the entry — a response/timeout/cancel that won the
             // race already decremented (a second decrement would inflate the effective cap).
@@ -1222,10 +1645,31 @@ public abstract class HubBase : IHubBase, IDisposable
                 return;
             }
 
+            // F06: a listener that requires identity refuses work until the peer proved who it is. Same shape as the drain
+            // gate — a one-way request has no response channel, so it is dropped. A peer that cannot negotiate identity at
+            // all never gets this far: Negotiate rejects it at the hello.
+            if (Volatile.Read(ref _identityRequired) != 0 && Volatile.Read(ref _peerIdentityVerified) == 0)
+            {
+                Observability.RpcMetrics.RequestDropped("identity_unverified");
+                try
+                {
+                    if (!oneWay)
+                    {
+                        await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.PermissionDenied,
+                            "The peer identity has not been verified for this session.", ResolveMode(table, envelope.MethodId)).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    EndInFlightRequest();
+                }
+
+                return;
+            }
+
             // Lock-free reference read: the setter publishes the new gate before disposing the previous one, so the
             // captured reference is either live or disposed (the rare case handled in the wait below).
             SemaphoreSlim? gate = Volatile.Read(ref _incomingGate);
-
             bool slotHeld = false;
             bool gateSkipped = false;
 
@@ -1582,6 +2026,10 @@ public abstract class HubBase : IHubBase, IDisposable
     /// <summary>Fails pending RPCs and then raises <see cref="Disconnected"/> after ending the session.</summary>
     public void Disconnect()
     {
+        // An explicit disconnect is terminal even for a resumed hub: switching resume off before the session goes down
+        // keeps the session's own notification on the ordinary path, so nothing reconnects a hub the caller closed.
+        Volatile.Write(ref _resumeEnabled, 0);
+
         CancelPendingCalls(new InvalidOperationException("RPC session disconnected."));
 
         try
@@ -1620,8 +2068,32 @@ public abstract class HubBase : IHubBase, IDisposable
             LastDisconnectReason = observed;
         }
 
+        // F08: with resume enabled a drop is not the end — pending calls stay registered (and keep their deadlines) until
+        // the new session exists, so they can be replayed or failed with SessionLost. Inbound work still has nowhere to
+        // send its response, so it is cancelled here exactly as the terminal path would. A hub that already ended (explicit
+        // Disconnect, Dispose) reports through Disconnected and is never resumed.
+        if (Volatile.Read(ref _resumeEnabled) != 0 && Volatile.Read(ref _disconnectRaised) == 0)
+        {
+            CancelInFlightIncomingCalls();
+            RaiseSessionLost(reason);
+            return;
+        }
+
         CancelPendingCalls(reason ?? new InvalidOperationException("RPC session disconnected."));
         RaiseDisconnected();
+    }
+
+    void RaiseSessionLost(Exception? reason)
+    {
+        try
+        {
+            SessionLost?.Invoke(reason);
+        }
+        catch (Exception ex)
+        {
+            // A driver that throws must not stop the runtime; the session is already gone either way.
+            System.Diagnostics.Trace.TraceError($"RPC session-lost handler threw on {GetType().Name}: {ex}");
+        }
     }
 
     void RaiseDisconnected()
@@ -1744,6 +2216,9 @@ public abstract class HubBase : IHubBase, IDisposable
         {
             return;
         }
+
+        // First: a resume driver still reconnecting must stop before the session it would bind is dragged down below.
+        Interlocked.Exchange(ref _resumeDriver, null)?.Dispose();
 
         lock (_timeoutTimerGate)
         {

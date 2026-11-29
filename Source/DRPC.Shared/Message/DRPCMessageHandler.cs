@@ -26,6 +26,8 @@ public sealed class DRPCMessageHandler : MessageHandler
         Register<ProcedureCallErrorMessage>(message => _hub.OnReceiveRPCErrorMessage(message));
         Register<RpcPeerHelloMessage>(message => _hub.OnReceivePeerHelloMessage(message));
         Register<RpcPeerHelloAckMessage>(message => _hub.OnReceivePeerHelloAckMessage(message));
+        Register<RpcPeerIdentityMessage>(message => _hub.OnReceivePeerIdentityMessage(message));
+        Register<RpcPeerIdentityAckMessage>(message => _hub.OnReceivePeerIdentityAckMessage(message));
 
         // Session.Disconnected is the only disconnection signal (heartbeats belong to the transport layer).
         Session.Disconnected += OnSessionDisconnected;

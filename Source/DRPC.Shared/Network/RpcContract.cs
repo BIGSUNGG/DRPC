@@ -16,7 +16,8 @@ public static class RpcContract
     public const int Version = 2;
 
     /// <summary>The features this runtime supports. Peers intersect this with their own flags.</summary>
-    public const RpcPeerFeatures LocalFeatures = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget;
+    public const RpcPeerFeatures LocalFeatures =
+        RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget | RpcPeerFeatures.PeerIdentity;
 
     /// <summary>Placeholder hash for a hub that never published a contract (hand-built hubs, tests).</summary>
     public const string UnhashedContract = "";
@@ -62,4 +63,11 @@ public enum RpcPeerFeatures : uint
 
     /// <summary>Per-call deadlines travel in the request's <c>DeadlineUnixMs</c>.</summary>
     DeadlineBudget = 0x2,
+
+    /// <summary>
+    /// The peer id/role exchange (<c>RpcPeerIdentityMessage</c> / <c>RpcPeerIdentityAckMessage</c>) is allowed. The bit is
+    /// advertised unconditionally; the messages only travel when identity options are configured, so a peer with no
+    /// configured identity exchanges nothing and an old peer never sees an id it does not understand.
+    /// </summary>
+    PeerIdentity = 0x4,
 }

@@ -47,6 +47,15 @@ public sealed class RpcEndpointOptions
     public ReconnectPolicy? ReconnectPolicy { get; set; }
 
     /// <summary>
+    /// Opt-in session resume: when set, a transport drop no longer ends the hub — the client reconnects with
+    /// <see cref="RpcSessionResumeOptions.Policy"/> and rebinds the same <see cref="HubBase"/> to the new session, settling
+    /// in-flight calls per <see cref="RpcSessionResumeOptions.Mode"/>. null (default) keeps the pre-resume behavior: a drop
+    /// fails pending calls and raises <see cref="HubBase.Disconnected"/>. Client-side only and independent of
+    /// <see cref="ReconnectPolicy"/>, which only covers the initial connect.
+    /// </summary>
+    public RpcSessionResumeOptions? SessionResume { get; set; }
+
+    /// <summary>
     /// Whether a plaintext listener may start with the transport stack's public default connection key
     /// (Communication 2.8.0 <c>RudpTransportOptions.AllowInsecurePlaintextDefaults</c>). Default <c>true</c> keeps
     /// DRPC's behavior before the 2.8.0 pin: a keyless, TLS-less <c>ListenAsync</c> still starts on loopback or a
@@ -154,6 +163,15 @@ public sealed class RpcEndpointOptions
     /// deployment keeps working while the mismatch stays visible. Applied the moment the peer's hello is processed.
     /// </summary>
     public bool RejectContractMismatch { get; set; }
+
+    /// <summary>
+    /// Opt-in peer identity (F06 — wire messages 7/8, feature bit <see cref="RpcPeerFeatures.PeerIdentity"/>): what this
+    /// end presents and which identities it accepts. null (default) puts no identity on the wire and enforces nothing, so
+    /// an existing deployment is byte-for-byte unchanged. Requires <see cref="EnableFeatureNegotiation"/> on the side that
+    /// starts the hello; a listener that requires identity refuses unverified peers (PermissionDenied) rather than
+    /// admitting them.
+    /// </summary>
+    public RpcPeerIdentityOptions? PeerIdentity { get; set; }
 
     /// <summary>
     /// Converts to transport-stack options — per-field contracts (negative rejected, 0 = unset) match the
