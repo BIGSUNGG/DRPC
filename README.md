@@ -273,7 +273,7 @@ T1 Blend<T1, T2, T3>(T2 left, T3 right); // supported combinations are the Carte
 ## Timeouts and Cancellation
 
 - Hub-wide response timeout: `hub.RpcTimeout` (default 30 seconds; `TimeSpan.Zero` or less, or `Timeout.InfiniteTimeSpan`, means unlimited). Expiry surfaces as `TimeoutException`.
-- Per-call budget: `[RemoteProcedure(methodId: 9, TimeoutMs = 400)]` overrides the wait budget for that call only (positive milliseconds; `0`/negative is `DRPCGEN010`; combining `TimeoutMs` with `OneWay` warns `DRPCGEN011`).
+- Per-call budget: `[RemoteProcedure(methodId: 9, TimeoutMs = 400)]` overrides the wait budget for that call only (positive milliseconds; `0`/negative is `DRPCGEN010`; combining `TimeoutMs` with `OneWay` warns `DRPCGEN011`). A budget that travels on the wire is capped on the receiving side at `int.MaxValue` ms (~24.8 days): a larger one saturates there rather than overflowing the receive timer, so a long budget never fails the call.
 - Cancellation: every round-trip stub takes an optional trailing `CancellationToken`. Cancelling ends the wait immediately and frees the call slot; late responses are ignored. A peer that negotiated `Cancellation` (round 2) also cancels the remote handler's token — see [Cancellation and Deadline Budget](#cancellation-and-deadline-budget); peers without that feature still run the remote implementation to completion. One-way stubs take no token because there is no wait.
 - `hub.MaxPendingCalls` (default 256) caps outstanding outgoing calls; reaching the limit fails new calls immediately with `InvalidOperationException` (fail-fast, no queuing). Set it to `0` to restore the previous behavior (unlimited).
 

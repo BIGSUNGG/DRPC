@@ -8,6 +8,14 @@ updated: 2026-11-29
 
 # Changelog
 
+## 2026-11-29 — 라운드 4 수렴 수정: 수신 예산 포화·수신 계기 시작 시점 스냅샷
+
+감사 라운드 4 의 수정 대상 2건(`RPC-SEC-002`·`RPC-ARCH-022`)만 고쳤다. 기록 전용 항목(ARCH-023~026, 이월 PERF-004·ARCH-018·ARCH-019)은 건드리지 않았다 — 브랜치 `audit/round4`, 커밋 접두 `fix(RPC)-SEC-002:` / `fix(RPC)-ARCH-022:`.
+
+- **SEC-002 — 예산이 `int` 를 넘으면 `int.MaxValue` ms 로 포화(좌표사 결정).** 와이어 `DeadlineUnixMs` 에는 상한이 없는데 `RemainingBudgetMs` 가 남은 예산을 `long` 그대로 돌려줘 `CancelAfter(TimeSpan.FromMilliseconds(...))` 에 들어갔다. `long.MaxValue` 데드라인은 `TimeSpan.FromMilliseconds` 에서 `OverflowException`, 흔한 60일 `TimeoutMs` 는 `CancelAfter` 상한(0xFFFFFFFE ms ≈ 49.7일) 초과로 `ArgumentOutOfRangeException` — 둘 다 디스패치 예외 방화벽이 받아 호출자가 핸들러 대신 `Unhandled` 오류와 스택 트레이스를 받았다. 이제 `Math.Min(remaining, int.MaxValue)` 로 자르고, XML(`RemainingBudgetMs`)·Public-API 수신 동작·Observability·README·SKILL 에 "예산이 `int` 범위를 넘으면 `int.MaxValue` ms(약 24.8일)로 포화"를 명시했다. 포화는 만료(`0`)와 구분되므로 잘린 예산이 `ExpiredCall`/조기 `Timeout` 으로 오분류되는 경로가 없다(만료 판정은 여전히 `remaining <= 0`). 회귀: `A_budget_past_the_timer_maximum_still_runs_the_handler`(`long.MaxValue`·60일 두 케이스 — 핸들러 1회 실행, 정상 응답 1건, in-flight 0). 되돌림 프로브: 수정 전 두 케이스 모두 `Expected: 1 / Actual: 0`(핸들러 미실행).
+- **ARCH-022 — 수신 계기는 호출 시작 시점 스냅샷으로 게이트.** `TryBegin` 은 `AnyListener`(메트릭 또는 트레이스)로 상태를 잡지만 `Report` 는 보고 시점의 계기별 `Enabled` 로 판정했다 — Activity 만 듣는 수집기가 있으면 상태가 생기고, 호출 도중 메트릭 수집기가 붙으면 시작을 못 본 완료 1건·가동시간 규모 duration·음수 `rpc.calls.active` 가 기록됐다. 이제 `InboundCallMetrics` 가 `RpcMetrics.Enabled`(시작 카운터)와 `ActiveGaugeEnabled`(액티브 게이지)를 시작 시점에 보관하고 `Report` 가 그 값으로만 계기를 낸다(신설 `internal static bool ActiveGaugeEnabled => CallsActive.Enabled`). 트레이스 쪽(Activity 생성·상태·종료)은 게이트와 무관하게 그대로다. 회귀: `A_metric_collector_attached_mid_call_sees_no_completion_without_a_start`(트레이스 전용 리스너로 시작 → 핸들러 중지 중 `MetricCapture` 부착 → 해제 — completed/duration/active 합 0, 응답 1건, Activity 1건). 되돌림 프로브: 수정 전 `Expected: 0 / Actual: 1`(completed).
+- **게이트** — 빌드 `-c Release --no-incremental` 경고 0·오류 0, 전체 테스트 **312 통과 0 실패 0 건너뜀**(106 생성기·133 Shared·73 E2E, Shared +3), `--filter AllocationBudget` 6건 × 3회 통과(예산 780 B 무변경 — 리스너 없는 기본 경로는 두 픽스 전후 동일), `bash Sandbox/mixed-version-check.sh` PASS(양방향 v3.7.0 호출). 문서: Public-API·Observability(새 절 "수집기 부착 시점과 부분 수집기")·README·`skills/drpc/SKILL.md`(Timeout budgets·Round 2 cancel·Round 3 관측 bullet). 상세 보고: `.crew/audit/round4/RPC_fix_report.md`.
+
 ## 2026-11-29 — v3.8.1 CI 실패 해소: 일방 수신 경로 등록 제거·디스패치 박스 216→168 B (예산 상향 없음)
 
 `DRPC.Shared.Tests` 의 할당 게이트 `IncomingDispatchOfSuspendingImplementation_StaysWithinAllocationBudget` 가 CI(ubuntu) 에서 `805 B / 예산 780 B` 로 실패했다. **예산을 올리지 않고 할당을 줄이는 쪽으로** 해소했다(브랜치 `audit/round3`, 커밋 접두 `fix(RPC)-PERF:`).

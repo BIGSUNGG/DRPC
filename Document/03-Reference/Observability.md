@@ -29,6 +29,15 @@ OpenTelemetry 등 어떤 수집기든 이름만 구독하면 된다.
 
 `rpc.requests.dropped` 의 `reason` 값: `draining`(그레이스풀 종료), `table_not_ready`(등록표 게시 전), `overloaded`(`MaxConcurrentIncoming` 초과·슬롯 고갈), `unauthorized`(`AuthorizeRequestAsync` 거부), `unknown_method`(등록되지 않은 MethodId), `deadline_expired`(도착 시점에 예산 소진), `receiver_filter`(수신자 필터가 거절), `receiver_filter_error`(필터가 예외).
 
+### 수집기 부착 시점과 부분 수집기
+
+한 호출의 꼬리 계기는 **호출 시작 시점의 수집기 상태로 게이트**된다 — `InboundCallMetrics.TryBegin` 이 `RpcMetrics.Enabled`(시작 카운터)와 `ActiveGaugeEnabled` 를 스냅샷하고 `Report` 가 그 값만 본다. 따라서:
+
+- **Activity(`ActivitySource`)만 듣는 수집기는 계기값을 하나도 만들지 않는다.** `TryBegin` 은 `AnyListener`(둘 중 하나)로 상태를 잡으므로, 트레이스 수집기만 붙은 경우에도 호출 1건짜리 인스턴스는 생기지만 계기 보고는 스냅샷(false)으로 막힌다.
+- **호출 도중 붙은 메트릭 수집기는 시작을 못 본 호출의 꼬리를 받지 않는다** — 완료·실패·가동시간 규모 duration·음수 `rpc.calls.active` 가 없다.
+- **계측기 수명 내내 붙어 있는 수집기는 항상 시작·종료 짝을 본다.** 단, 호출 도중 **수집기를 해제**하면(예: `MeterListener.Dispose`) 그 수집기는 이미 이벤트를 받지 않으므로 짝을 맞출 수 없다 — 이 경우 꼬리는 스냅샷대로 방출되므로, 그 사이 새로 붙은 수집기는 `rpc.calls.active` 의 `-1` 만 볼 수 있다. 이는 계기 계층에서 구분할 수 없는 경계이며, 판별 불가능한 상황을 없애려면 수집기를 호출 수명보다 길게 유지한다.
+- **일부 계기만 듣는 수집기**(대시보드의 계기별 그래프)는 자기 계기만 받는다. `rpc.calls.completed`·`rpc.call.duration`·`rpc.calls.failed` 는 `rpc.calls.started` 계열 스냅샷으로, `rpc.calls.active` 는 자기 계기 스냅샷으로 따로 게이트된다.
+
 ## 태그와 카디널리티 상한
 
 - `hub` — 허브 **타입 단순명**(`GetType().Name`, 예: `GameServerHub`). 애플리케이션이 선언한 허브 타입 수가 곧 상한이다.

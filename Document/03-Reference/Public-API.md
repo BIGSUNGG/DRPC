@@ -213,7 +213,7 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | `[RemoteProcedure(..., CallContext = true)]` | 계약 메서드가 컨텍스트를 원한다는 표시. 생성기는 `_Implementation` 선언 끝에 `RpcCallContext rpcCallContext` 를 붙이고 호출 시 `CurrentCallContext` 를 넘긴다. 와이어·MethodId·계약 해시 영향 없음(컨텍스트는 페이로드가 아니다) |
 | `RpcErrorCode.Cancelled` (8) | 피어 취소로 끝난 호출의 오류 코드 |
 
-동작: 송신 취소 → 로컬 대기 즉시 종료 + (협상 활성 시) cancel 1회 전송. 수신 V2 → 남은 예산으로 CTS 생성, 예산이 이미 0 이면 핸들러를 실행하지 않고 `Timeout` 응답. 취소로 끝난 호출도 응답은 **정확히 1회**, 슬롯은 회수된다. 와이어 deadline 은 **명시적 per-call 타임아웃**(`TimeoutMs` 또는 호출 인자)만 싣는다 — 허브 기본 `RpcTimeout` 은 로컬 판정에 남겨 핫패스 할당을 늘리지 않는다.
+동작: 송신 취소 → 로컬 대기 즉시 종료 + (협상 활성 시) cancel 1회 전송. 수신 V2 → 남은 예산으로 CTS 생성, 예산이 이미 0 이면 핸들러를 실행하지 않고 `Timeout` 응답. **예산이 `int` 범위를 넘으면 `int.MaxValue` ms 로 포화**한다(약 24.8일) — 와이어 deadline 에는 상한이 없고 `CancelAfter` 자체 상한이 49.7일이라, 상한 없는 값을 그대로 타이머에 넣으면 예외로 정상 호출이 죽는다. 포화는 만료(0)와 구분되므로 예산이 큰 호출이 조기 `Timeout` 으로 오분류되지 않는다. 취소로 끝난 호출도 응답은 **정확히 1회**, 슬롯은 회수된다. 와이어 deadline 은 **명시적 per-call 타임아웃**(`TimeoutMs` 또는 호출 인자)만 싣는다 — 허브 기본 `RpcTimeout` 은 로컬 판정에 남겨 핫패스 할당을 늘리지 않는다.
 
 ### 다중 엔드포인트·장애 조치 (F10)
 
