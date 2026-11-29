@@ -187,6 +187,8 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | 4 | `RpcPeerHelloAckMessage` | 동일 | 인사 응답 |
 | 5 | `ProcedureCallRequestMessageV2` | `long CallId`, `int MethodId`, `byte[] ParameterData`, `long DeadlineUnixMs` | 취소·예산을 실은 요청(`DeadlineUnixMs = 0` → 무제한) |
 | 6 | `ProcedureCallCancelMessage` | `long CallId` | 진행 중 호출 취소 |
+| 7 | `RpcPeerIdentityMessage` | `string PeerId`, `string PeerRole` | 앱 신원 제출(`PeerIdentity` 비트 협상 시만, F06) |
+| 8 | `RpcPeerIdentityAckMessage` | `bool Accepted`, `string Reason` | 신원 수용/거부 + 사유(F06) |
 
 기존 V1 요청(id 0)·응답(1)·오류(2) 레이아웃은 그대로이며, 협상이 비활성이면 V1 이 나간다. hello(3)·ack(4)은 `EnableFeatureNegotiation` 이 켜졌거나 피어가 hello 를 보냈을 때만 와이어에 나타난다.
 
@@ -240,6 +242,44 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 
 계측 이름표·태그·카디널리티 상한은 [[../03-Reference/Observability|Observability]] 가 단일 사실원이다.
 
+## 3.9 추가 표면 (F06·F08)
+
+모든 표면은 **옵트인**이다 — 옵션을 주지 않으면 3.8.3 과 같은 바이트·같은 동작이다(ADR-0007).
+
+### 신규 와이어 메시지
+
+위 표 id 7·8 참조. `RpcPeerFeatures.PeerIdentity`(0x4) 비트를 광고한 피어에게만 나간다.
+
+### 피어 신원 (F06)
+
+| 표면 | 의미 |
+| --- | --- |
+| `RpcEndpointOptions.PeerIdentity` (`RpcPeerIdentityOptions?`, 기본 `null`) | 신원 핸드셰이크 옵트인. `EnableFeatureNegotiation` 없이 설정하면 `AttachEndpointOptions` 가 `InvalidOperationException` |
+| `RpcPeerIdentityOptions.PeerId` / `PeerRole` | 제출할 애플리케이션 신원(논리 식별자 — 전송 인증이 아니다) |
+| `RpcPeerIdentityOptions.AllowedPeerIds` / `AllowedPeerRoles` | 서버 수용 목록(ordinal 대소문자 구분). 하나라도 설정하면 검증이 필수 |
+| `RpcPeerIdentityOptions.RequirePeerIdentity` | 목록 없이도 신원 제출을 요구 |
+| `HubBase.PeerId` / `PeerRole` | 검증 통과한 상대 신원 — 미검증이면 `null` |
+| `HubBase.IsPeerIdentityVerified` | `true` 면 그 세션에서 검증 완료 |
+| `HubBase.PeerIdentityRejectionReason` | 거부·실패 사유 상세 문자열 |
+| `RpcContract.LocalFeatures` | 이제 `PeerIdentity` 포함 — 교집합이 전체 비트가 된다 |
+| `RpcErrorCode.SessionLost`(9) | 재개 실패·비멱등 종결(호출 측 전용, 와이어 미전송) |
+
+### 세션 재개 (F08)
+
+| 표면 | 의미 |
+| --- | --- |
+| `RpcEndpointOptions.SessionResume` (`RpcSessionResumeOptions?`, 기본 `null` = 재개 없음) | 끊김 시 재개 옵트인 |
+| `RpcSessionResumeOptions.Mode` | `FailNonIdempotent`(기본, 전부 `SessionLost`) / `ResendIdempotent`(멱등만 재전송) |
+| `RpcSessionResumeOptions.IsIdempotent` (`Func<string,int,bool>?`) | `ResendIdempotent` 에서만 사용. 미설정이면 재전송 0 |
+| `RpcSessionResumeOptions.Policy` (`ReconnectPolicy`) | 재개 dial 백오프(COM `ReconnectingConnector` 에 그대로 전달) |
+| `RpcSessionResumeOptions.SessionFactory` (`Func<IHubBase, IMessageChannel, ISession>?`) | 재개 연결의 세션 생성기. `null` 이면 기본 RUDP 세션 |
+| `HubBase.IsSessionResumeEnabled` | 이 허브가 재개 가능한지(옵션 첨부 여부) |
+| `HubBase.SessionLost` (`event Action<Exception?>`) | 끊김 — 재개 정책을 돌리는 중이다(즉시 종결 아님) |
+| `HubBase.ReattachSession(ISession)` | 새 세션을 같은 허브에 붙인다(드라이버·직접 구현 공용) |
+| `HubBase.AbandonSessionResume(string reason)` | 재개 포기 — 대기 호출 `SessionLost` + `Disconnected` 1회 |
+| `HubBase.AttachSessionResumeDriver(IDisposable)` | 재개 드라이버 소유권 이전(허브 Dispose 시 같이 해제) |
+| `RpcClient.TryConnectAsync` 의 `rpc.connections.active` | 재개 성공/끊김마다 전이적으로 재가산 |
+
 ## 오류 모델
 
 와이어 오류는 `DRPC.Shared.RpcFaultException`(`CallId`, `ErrorCode`, 메시지=원문)으로 관찰된다.
@@ -261,10 +301,11 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | `PermissionDenied` | 6 | `AuthorizeRequestAsync` 훅이 요청 거부 (와이어) |
 | `ValidationFailed` | 7 | `_Validate` false 로 `_Implementation` 호출 거부 (와이어, F14) |
 | `Cancelled` | 8 | 피어의 취소 메시지로 중단된 in-flight 호출 (와이어, R2-F02). 예산 만료는 `Timeout`(3) |
+| `SessionLost` | 9 | 재개 포기·비멱등 호출 종결 (호출 측 전용, 와이어 코드로는 전송되지 않음, F08) |
 | `Timeout` | 3 | 호출 측 `TimeoutException` — 와이어 코드로는 전송되지 않음 |
 | `Disconnected` | 4 | 호출 측 `InvalidOperationException` — 와이어 코드로는 전송되지 않음 |
 
-수신 디스패치: `DRPC.Shared.DRPCMessageHandler : MessageHandler`(7개 메시지 타입 라우팅 — V1 요청/응답/오류 + hello/helloAck + V2 요청 + 취소 + 세션 끊김을 허브로 연결).
+수신 디스패치: `DRPC.Shared.DRPCMessageHandler : MessageHandler`(9개 메시지 타입 라우팅 — V1 요청/응답/오류 + hello/helloAck + V2 요청 + 취소 + 신원/신원Ack + 세션 끊김을 허브로 연결).
 
 ## 진단
 

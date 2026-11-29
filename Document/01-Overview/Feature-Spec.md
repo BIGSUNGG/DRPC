@@ -367,6 +367,39 @@ Roslyn incremental generator. `partial` Hub + Hub 베이스 상속을 탐지해 
 - 같은 옵션 객체를 공유하는 두 피어가 서로 다른 `PeerFeatures` 를 유지하고 옵션 값은 `None`.
 - 범위 밖 call id·중복 call id·권한 확인 중 cancel 각각을 고정하는 단위 테스트가 있다.
 
+## 3.9 확장 — 피어 신원·세션 재개 (F06·F08)
+
+두 기능 다 **옵트인**이다. 옵션을 주지 않은 허브는 3.8.3 과 같은 바이트·같은 동작이며, `Sandbox/mixed-version-check.sh` 가 계속 v3.7.0 양방향을 검사한다. 버전 판단 근거는 [[../05-Decisions/0007-peer-identity-and-session-resume|ADR-0007]](`3.9.0`, 순수 추가 와이어).
+
+### 피어 신원 — 앱 신원 핸드셰이크 (id 7·8, 비트 0x4) — 옵트인
+
+- 신원은 **애플리케이션 신원**이다 — 피어 ID·역할 같은 논리 식별자. 전송 계층 인증(mTLS·인증서 회전)은 DS_Communication 소관이므로 RPC 는 그것을 소비만 하고 중복 구현하지 않는다(이번 라운드 COM 변경 없음). 암호학적 보장이 필요하면 DTLS 와 COM 인증을 함께 켜야 한다.
+- 새 기능 비트 `RpcPeerFeatures.PeerIdentity`(0x4)를 hello/ack 교집합으로 협상한다. **비트를 광고한 피어에게만** `RpcPeerIdentityMessage`(id 7)가 나가고, 응답은 `RpcPeerIdentityAckMessage`(id 8, `Accepted`+`Reason`)다. hello 메시지 레이아웃은 손대지 않았다 — 3.7/3.8 피어의 역직렬화가 깨지지 않게 하려는 의도적 선택(ADR-0007 결정 2).
+- 클라이언트는 `RpcEndpointOptions.PeerIdentity` 에 `PeerId`/`PeerRole` 을 주면 ack 를 받은 뒤 `HubBase.IsPeerIdentityVerified = true` 가 된다. 신원 옵션을 켜면서 `EnableFeatureNegotiation` 을 끄면 `AttachEndpointOptions` 가 즉시 던진다(거부만 하는 리스너를 조용히 만들지 않기 위해서).
+- 서버는 `AllowedPeerIds`/`AllowedPeerRoles` 로 검증한다(ordinal, 대소문자 구분). 목록이 하나라도 있으면 검증이 **필수**가 되고, `RequirePeerIdentity = true` 는 목록 없이도 신원 제출 자체를 요구한다.
+- 거부는 조용하지 않다: `RpcPeerIdentityAckMessage(false, 사유)` 를 **flush 한 뒤** 연결을 끊는다. 사유는 수신 측 `PeerIdentityRejectionReason` 과 발신 측 `RpcPeerIdentityAckMessage.Reason` 에 남는다 — "왜 끊겼는지"가 와이어에 있어야 하기 때문이다.
+- 위조·주입 방어: 비트를 광고하지 않은 피어가 신원 프레임을 보내면 거부하고, 한 세션에 신원을 두 번 보내도 거부한다. 검증이 끝나기 전에 도착한 수신 호출은 `PermissionDenied`(6) 로 거부한다.
+- 허용되지 않은 신원을 제출한 쪽도 ack 를 받으므로 거부 사실을 알 수 있다(기록 후 연결 종료, `Disconnected` 1회).
+- 신원은 연결마다 새로 협상한다 — 재개로 새 세션이 붙으면 이전 신원은 상속되지 않는다.
+
+### 세션 재개 — 끊김 후 호출 정책 (F08) — 옵트인
+
+- `RpcEndpointOptions.SessionResume` 을 주면 그 허브는 재개 가능해진다(`HubBase.IsSessionResumeEnabled`). 옵션이 `null` 이면 지금까지처럼 **곧바로 최종 끊김**이다.
+- 끊김 시 정책 두 가지: **기본값 (b) `FailNonIdempotent`** — 대기 중인 호출을 전부 `RpcFaultException(callId, SessionLost, 사유)` 로 종결한다. (a) `ResendIdempotent` 는 `IsIdempotent`(
+  `Func<hubTypeName, methodId, bool>`)가 true 인 호출만 재전송하고 나머지는 (b) 와 똑같이 `SessionLost` 로 끝낸다. 멱등 판정을 기본값으로 낙관하지 않는 이유는 이중 실행 위험이다.
+- 재연결은 **COM 에서 온다**: `RpcSessionResumeDriver` 가 `ReconnectingConnector<T>` + `ReconnectPolicy` 로 다시 dial 하고, 성공하면 **같은 허브 인스턴스**에 `ReattachSession(ISession)` 으로 새 세션을 붙인다. 호출자가 쥔 허브 참조가 살아 있어야 하므로 핸들이 갈아치우지 않는다.
+- 재개 중에는 `Disconnected` 가 즉시 울리지 않는다(성공: 계속, 포기: `SessionLost` + `Disconnected` **1회**). 재개를 켜지 않은 허브는 지금처럼 즉시 `Disconnected` 다. 명시적 `Disconnect()` 는 재개보다 우선한다(터미널).
+- 예산은 호출에 속한다: 끊긴 시간이 예산을 되돌려주지 않고, 재전송은 남은 데드라인으로 V2 요청을 다시 만든다. 끊긴 동안 만료된 호출은 재전송 대신 `TimeoutException` 이다.
+- 재전송은 **같은 callId**·최초 레이아웃(V1/V2)을 유지하고, 새 세션에서 계약·기능·신원을 처음부터 다시 협상한다.
+- 관측: `rpc.connections.active` 는 상태 전이로 이동한다(재개 성공 재증가·포기 시 감소), 검증 안 된 신원 거부는 `rpc.requests.dropped`(`identity_unverified`), 재전송 실패는 `rpc.calls.failed`(`resend_failed`)로 보인다.
+- 구버전 공존: 옵션을 쓰지 않으면 재개 경로는 존재하지 않는다 — 재전송 사전조차 할당되지 않아 요청 경로에 추가 할당이 없다.
+
+### 수용 기준
+
+- `PeerIdentityTests` 10건: 제출·ack 검증, 허용 목록 수용, 거부(aack flush + 끊김 + 사유 전달), 신원 미광고 피어 거부(호출 거부 `PermissionDenied`), 비트 밖 신원 거부, 중복 신원 거부, 신원 미광고 피어에 프레임 연송, 옵션 없이 신원 설정 시 예외.
+- `SessionResumeTests` 8건: 멱등 재전송(같은 callId), 비멱등 `SessionLost`, 끊긴 동안 만료 → `TimeoutException`(재전송 0), 포기 시 `SessionLost` + `Disconnected` 1회 + 이후 재개 불가, 옵션 없이는 즉시 끊김, 새 세션에서 협상·신원 재수립, 재개 옵션 유무로 재개 가능성 판정.
+- 하위호환: 옵션 미사용 기본 빌드가 3.7.0 피어와 양방향 호출 성공(`mixed-version-check.sh` PASS), `--filter AllocationBudget` 6건 무변경 통과.
+
 ## 오픈 이슈
 
 없음 — 레거시로부터 넘겨받은 오픈 이슈 1(sync Outgoing 스텁 존폐)은 **Async 전용**으로 확정 해소했다(ADR-0002 결정 1).

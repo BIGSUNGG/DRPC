@@ -30,10 +30,12 @@ DRPC가 노출하는 런타임 옵션 요약. 전송 스택의 전체 옵션 원
 | `TlsCertificateValidation` | 클라이언트 인증서 핀닝 콜백(DER → 신뢰 여부) | `null` |
 | `Endpoints` | 장애 조치 후보 목록(`IReadOnlyList<RpcEndpoint>`). 설정하면 connect 인자의 `host`/`port` 를 무시한다 | `null` |
 | `ReconnectPolicy` | 후보 전체를 한 번 도는 라운드 사이 백오프(`Communication.Shared.Reconnect.ReconnectPolicy`) | `null` |
+| `SessionResume` | 끊김 후 재개 옵트인(`RpcSessionResumeOptions`). `null` 이면 끊김이 곧 종결이다 | `null` |
 | `ReceiverFilter` | one-way 송신 수신자 술어 `(connectionId, hubName, methodName) -> bool` | `null` |
 | `EnableFeatureNegotiation` | hello(3)/ack(4) 협상 옵트인. `false` 면 hello 를 한 번도 보내지 않아 3.7.0 피어와 혼용 배포가 안전하다(ack 은 피어가 hello 를 보냈을 때만 나간다). 모든 피어가 3.8 이상일 때만 켜라 | `false` |
 | `PeerFeatures` | **`[Obsolete]`(호환용)** — 허브가 더 이상 쓰지 않아 항상 `None`. 협상 결과는 연결마다 존재하므로 `HubBase.PeerFeatures` 로 읽는다(서버는 피어들이 옵션 인스턴스를 공유한다). 읽으면 컴파일 경고 CS0618 이 난다 | `None` |
 | `RejectContractMismatch` | 계약 버전·해시 불일치 시 접속 거부 | `false` |
+| `PeerIdentity` | 앱 신원 핸드셰이크 옵트인(`RpcPeerIdentityOptions`). `EnableFeatureNegotiation` 없이 설정하면 `AttachEndpointOptions` 가 던진다 | `null` |
 
 TLS 필드가 모두 `null` 이면 평문이다. 하나라도 설정하면 양단 모두 DTLS 1.2 여야 한다(와이어 비호환).
 
@@ -80,6 +82,55 @@ var options = new RpcEndpointOptions
 - 판정은 페이로드 직렬화 전에 이뤄진다 — 버려질 푸시는 할당도 전송도 없다.
 - 기본값 `null` 은 기존 브로드캐스트와 완전히 동일하다. 응답을 기다리는 호출은 대상이 아니다(게이트하면 호출자가 매달린다).
 - 판정 근거(컬 거리·그리드 등)는 상위 계층 소관이며, RPC 는 "누가 받을지" 훅만 제공한다. UniNet 관심도 복제가 이 훅을 소비할 예정.
+
+## 피어 신원 (F06)
+
+```csharp
+// 서버: id/역할 허용 목록 — 목록을 걸면 검증이 필수가 된다.
+var server = new RpcEndpointOptions
+{
+    EnableFeatureNegotiation = true,
+    PeerIdentity = new RpcPeerIdentityOptions
+    {
+        AllowedPeerIds = new[] { "matchmaker-1", "matchmaker-2" },
+        AllowedPeerRoles = new[] { "game-server" },
+    },
+};
+
+// 클라이언트: 제출할 신원.
+var client = new RpcEndpointOptions
+{
+    EnableFeatureNegotiation = true,
+    PeerIdentity = new RpcPeerIdentityOptions { PeerId = "matchmaker-1", PeerRole = "game-server" },
+};
+```
+
+- 새 기능 비트 `RpcPeerFeatures.PeerIdentity`(0x4)를 hello/ack 교집합으로 협상한다. **비트를 광고한 피어에게만** 신원 프레임(id 7·8)이 나가고, 구버전 피어는 이 프레임을 영원히 받지 않는다. 그래서 3.7/3.8 혼용 배포에서도 와이어가 깨지지 않고, 수신 측은 프레임을 모른 채 떨어뜨린다.
+- 검증 결과는 `HubBase.IsPeerIdentityVerified`·`PeerId`·`PeerRole` 로 읽고, 거부 사유는 `PeerIdentityRejectionReason`(거부한 쪽)·`RpcPeerIdentityAckMessage.Reason`(거부당한 쪽)으로 본다. 거부 시 **ack 를 flush 한 뒤** 끊으므로 사유가 와이어에 남는다.
+- 검증이 끝나기 전에 도착한 수신 호출은 `PermissionDenied`(6) 로 거부한다. `AuthorizeRequestAsync` 훅이 아니라 **핸드셰이크 게이트**가 먼저 막는다.
+- 이 옵션을 켜면서 `EnableFeatureNegotiation` 을 끄면 조용한 무동작 대신 `InvalidOperationException` 이 난다(거부만 하는 리스너를 만들지 않기 위해서).
+- 신원은 **애플리케이션 논리 식별자**다. 전송 인증(mTLS·인증서 회전)은 DS_Communication 소관이므로 `TlsCertificateValidation`·`ServerCertificate` 와 함께 쓰는 것이 완전한 구성이다.
+
+## 세션 재개 (F08)
+
+```csharp
+var options = new RpcEndpointOptions
+{
+    SessionResume = new RpcSessionResumeOptions
+    {
+        Mode = RpcSessionResumeMode.ResendIdempotent,   // 기본값은 FailNonIdempotent
+        IsIdempotent = (hubTypeName, methodId) => methodId is 1 or 2,   // Get만 재전송
+        Policy = new ReconnectPolicy { InitialDelay = TimeSpan.FromSeconds(1), MaxAttempts = 5 },
+    },
+};
+```
+
+- `SessionResume` 을 주지 않으면(기본 `null`) 재개 경로가 없다 — 끊김은 지금처럼 즉시 종결이고, 요청 경로에 추가 할당도 없다.
+- 끊기면 재연결은 COM `ReconnectingConnector` + `ReconnectPolicy` 가 담당한다(중복 구현 금지). 성공하면 **같은 허브 인스턴스**가 새 세션에 다시 붙고(`ReattachSession`), 실패하면 `AbandonSessionResume` 이 대기 호출을 `SessionLost`(9) 로 종결하고 `Disconnected` 를 1회 올린다.
+- 재개 중에는 `Disconnected` 가 즉시 올리지 않는다 — `SessionLost` 이벤트가 "지금 재개 중"을 알리고, 최종 판정은 성공(계속) 또는 포기(`Disconnected`)다. 명시적 `Disconnect()` 는 재개를 이긴다.
+- 예산은 호출에 속한다: 끊긴 시간이 예산을 돌려주지 않고, 만료된 호출은 재전송 대신 `TimeoutException` 이다. 재전송은 같은 callId·최초 레이아웃(V1/V2)을 유지한다.
+- `RpcSessionResumeOptions.SessionFactory` 는 재개 dial 로 얻은 새 채널로 세션을 만드는 팩토리다. 생성기가 만든 `ConnectAsync` 경로는 기본값으로 충분하지만, 허브를 수동 조립하며 큐 옵션을 직접 준 경우에는 반드시 자기 팩토리를 넣어야 한다(초기 채널을 닫은 팩토리를 재사용하면 새 채널과 무관한 세션이 만들어진다).
+- 재개는 `rpc.connections.active` 재가산으로 보인다(성공 시 +1, 포기 시 −1). 재전송 실패는 `rpc.calls.failed{reason=resend_failed}` 다.
 
 ## 평문 기본 경로 — `AllowInsecurePlaintextDefaults`
 

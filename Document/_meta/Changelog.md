@@ -8,6 +8,16 @@ updated: 2026-11-29
 
 # Changelog
 
+## 2026-11-29 — v3.9.0: 피어 신원(F06)·세션 재개(F08) — 순수 추가 와이어
+
+L 기능 라운드 1(F06·F08) 이다. 두 기능 다 **옵트인**이고, 옵션을 쓰지 않은 허브는 3.8.3 과 같은 바이트·같은 동작이다. 브랜치 `feature/l1`, 커밋 접두 `feat(RPC)-F06:` / `feat(RPC)-F08:`. 버전을 `4.0.0` 이 아니라 `3.9.0` 으로 정한 근거는 [[05-Decisions/0007-peer-identity-and-session-resume|ADR-0007]] — 기존 메시지 레이아웃·기본값·미협상 경로가 한 바이트도 바뀌지 않았다.
+
+- **F06 — 앱 신원 핸드셰이크.** 새 기능 비트 `RpcPeerFeatures.PeerIdentity`(0x4) + 신규 메시지 id 7(`RpcPeerIdentityMessage`: `PeerId`, `PeerRole`)·8(`RpcPeerIdentityAckMessage`: `Accepted`, `Reason`). hello(id 3) 레이아웃은 건드리지 않았다 — 필드를 더하면 3.7/3.8 피어의 역렬화가 깨져 세션이 끊기지만, 모르는 id 는 그 비트를 광고한 피어에게만 나가므로 구버전은 이 프레임을 영원히 받지 않는다. 서버 검증은 `RpcPeerIdentityOptions.AllowedPeerIds`/`AllowedPeerRoles`(ordinal, 목록을 걸면 필수가 된다)·`RequirePeerIdentity`, 거부 시 ack(false, 사유)를 **flush 한 뒤** 끊어 사유를 와이어에 남긴다. 검증 전 수신 호출은 `PermissionDenied`(6), 비트 없이 도착한 신원·세션 내 중복 신원은 거부(위조·주입 차단). 전송 인증(mTLS·인증서 회전)은 COM 소관이라 RPC 는 소비만 한다(lift-down).
+- **F08 — 세션 재개.** `RpcEndpointOptions.SessionResume` 옵트인. 끊기면 정책이 둘이다 — **기본값 `FailNonIdempotent`**(대기 호출을 `RpcFaultException(callId, SessionLost)` 로 종결)와 `ResendIdempotent`(`IsIdempotent(hubTypeName, methodId)` 가 true 인 호출만 재전송). 재연결은 COM `ReconnectingConnector` + `ReconnectPolicy` 를 소비해 새 채널을 dial 하고, **같은 허브 인스턴스**가 `ReattachSession(ISession)` 으로 새 세션에 재부착한다(호출자가 쥔 허브 참조가 살아야 한다). 예산은 호출 소유라 끊긴 시간이 되돌아오지 않고, 만료 호출은 재전송 대신 `TimeoutException` 이다. 포기는 `AbandonSessionResume` → 전원 `SessionLost`(9, 호출 측 전용 코드) + `Disconnected` 1회. 명시적 `Disconnect()` 는 재개를 이긴다.
+- **새 표면** — 타입 `RpcPeerIdentityOptions`·`RpcSessionResumeOptions`(및 `RpcSessionResumeMode`), 옵션 `RpcEndpointOptions.PeerIdentity`/`SessionResume`, 허브 `PeerId`/`PeerRole`/`PeerIdentityRejectionReason`/`IsPeerIdentityVerified`/`IsSessionResumeEnabled`/`SessionLost`/`ReattachSession`/`AbandonSessionResume`/`AttachSessionResumeDriver`. 계약(인터페이스) 변경은 0 — 멱등 판정을 속성이 아니라 옵션 델리게이트로 둔 이유다(`ReceiverFilter` 선례).
+- **관심사 하나만 바뀜** — `rpc.connections.active` 가드가 이벤트 1회 해제에서 **상태 전이** 로 바뀌었다. 재개한 허브는 소켓보다 오래 살아서, 재개 성공 시 +1·포기 시 −1 로 계속 맞춰야 게이지가 샌다. 재개를 쓰지 않는 허브는 동작이 같다(끊김 1회에 −1 1회).
+- **게이트** — `dotnet build DRPC.slnx -c Release --no-incremental` 경고 0·오류 0, `dotnet test DRPC.slnx -c Release --no-build` **328 통과 0 실패 0 건너뜀**(106 생성기·149 Shared·73 E2E — Shared +16), `--filter AllocationBudget` 6건 통과(예산 무변경), `bash Sandbox/mixed-version-check.sh` PASS(v3.7.0 양방향). 문서: ADR-0007·Feature-Spec(3.9)·Public-API·Configuration·README·`skills/drpc/SKILL.md`. 상세 보고: `.crew/audit/lfeat/RPC_wave1_report.md`.
+
 ## 2026-11-29 — 라운드 4 수렴 수정: 수신 예산 포화·수신 계기 시작 시점 스냅샷
 
 감사 라운드 4 의 수정 대상 2건(`RPC-SEC-002`·`RPC-ARCH-022`)만 고쳤다. 기록 전용 항목(ARCH-023~026, 이월 PERF-004·ARCH-018·ARCH-019)은 건드리지 않았다 — 브랜치 `audit/round4`, 커밋 접두 `fix(RPC)-SEC-002:` / `fix(RPC)-ARCH-022:`.

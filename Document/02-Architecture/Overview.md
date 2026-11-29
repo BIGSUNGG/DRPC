@@ -111,6 +111,16 @@ DRPC.Shared  HubBase ── ISession.SendAsync(msg, RudpSendOptions) ──▶ C
 - **`PeerFeatures` 정본** — 허브 상태만 정본이다(위 문단). 옵션 속성은 `[Obsolete]` 호환용이며 항상 `None`.
 - **혼용 배포 스크립트** — `Sandbox/mixed-version-check.sh` 가 빈 UDP 포트를 동적으로 골라 두 트리에 `--port` 로 넘기고(직전 태그 트리는 임시 사본에서 포트 리터럴만 치환), 로그·종료코드 폴링으로 준비를 기다리며, 기준 태그가 워킹트리와 같은 빌드면 거부하고, 통과 건수를 코드로 강제한다(`== 2`). 고정 포트·`sleep` 경쟁·유출된 stdin 홀더가 없어졌다.
 
+## L 라운드 1 확장 (F06·F08 — 옵트인, 3.9.0)
+
+코어 경로를 쓰지 않는 두 기능을 **기존 협상 위에** 얹었다. 둘 다 옵션을 주지 않으면 와이어·동작이 3.8.3 과 동일하다([[../05-Decisions/0007-peer-identity-and-session-resume|ADR-0007]]).
+
+- **신원은 협상 뒤에 온다.** `RpcContract.LocalFeatures` 에 `PeerIdentity`(0x4) 비트가 추가되고, `Negotiate` 가 이 비트를 교집합으로 올린 뒤에만 `SendPeerIdentity` 가 나간다. 프레임은 새 id 7·8(`RpcPeerIdentityMessage`/`AckMessage`)이라 hello 레이아웃은 그대로다 — 필드를 더하면 구버전 피어의 역직렬화가 깨지지만, 모르는 id 는 비트를 광고한 피어에게만 가기 때문이다. 수신 측 검증은 `HubBase.ProcessRequestAsync` 의 **핸드셰이크 게이트**(`_identityRequired && !_peerIdentityVerified` → `PermissionDenied`)가 `AuthorizeRequestAsync` 보다 먼저 막는다. 거부 경로만 세션을 즉시 닫는다(`SendAndFlushAsync` 후 `Disconnect`) — 사유를 와이어에 남기기 위해 flush 를 먼저 한다.
+- **재개는 허브를 살리고 세션만 바꾼다.** `HubBase._session` 이 `readonly` 에서 `volatile` 쓰기 가능 필드가 됐고, 허브는 `SessionLost`(끊김) · `ReattachSession(ISession)`(재부탁) · `AbandonSessionResume(reason)`(포기) 세 구멍을 공개한다. `RpcEndpointOptions.SessionResume` 이 있으면 `RpcClient.TryConnectAsync` 가 `RpcSessionResumeDriver` 를 만들어 허브에 붙이고(소유권 이전), 드라이버는 COM `ReconnectingConnector<OwnedChannel>` + `ReconnectPolicy` 로 다시 dial 해 새 세션을 같은 허브에 붙인다 — **재연결 구현은 RPC 에 없다**(lift-down). 끊김 분기: `NotifyDisconnectedCore` 가 `_resumeEnabled && !_disconnectRaised` 면 터미널 대신 `SessionLost` 를 울리고 대기한 호출은 손대지 않는다(그 시점에 끊기면 무효).
+- **대기 호출은 호출 단위 정책으로 결정된다.** `_pendingCalls` 엔트리 자체는 그대로이고, 재개를 켜면 `_resendInfo`(`ConcurrentDictionary<uint, ResendDescriptor>`)가 병렬로 생겨 **멱등 호출만** 메서드 id·페이로드·모드·V1/V2 레이아웃을 보관한다. 예산은 `PendingCall.DeadlineTimestamp`(Stopwatch 기준) 그대로라 재전송이 남은 시간을 다시 계산하고, 만료면 재전송 대신 `TimeoutException` 이다. 재개를 쓰지 않는 허브는 `_resendInfo == null` 이라 요청 경로에 추가 할당이 없다(할당 게이트 무변경).
+- **새 연결은 새 계약이다.** `ResetNegotiationForNewSession` 이 계약·비트·신원 상태를 0 으로 돌리고 hello 를 다시 보낸다. 계약·신원을 연결 간에 상속하지 않는 것이 재개를 인증 우회로 만들지 않는 이유다.
+- **관측성 상호작용.** 재개를 켜면 `rpc.connections.active` 가 이벤트 1회 해제가 아니라 상태 전이(+1/−1) 로 관리된다(`RpcClient` 의 `SetConnectionActive`) — 재개한 허브가 소켓보다 오래 살기 때문이다. 신원 미검증 거부는 `rpc.requests.dropped{reason=identity_unverified}`, 재전송 실패는 `rpc.calls.failed{reason=resend_failed}` 이다.
+
 ## 관련
 
 - [[../01-Overview/Feature-Spec|Feature-Spec]] · [[../03-Reference/Public-API|Public-API]] · [[../05-Decisions/0002-async-only-delivery-and-payload|ADR-0002]]

@@ -24,6 +24,8 @@ All runtime packages target `netstandard2.1` (the source generator targets `nets
 - OpenTelemetry-ready observability (round 2): one `Meter("DRPC")` and one `ActivitySource("DRPC")` behind listener checks that cost nothing when unused.
 - Multi-endpoint failover (round 2): an ordered endpoint list with `ReconnectPolicy` backoff, exposed as `RpcClient.CurrentEndpoint`.
 - Receiver filter hook (round 2): gate one-way broadcasts per connection for interest management, with no wire change.
+- Peer identity negotiation (3.9): an optional application-identity handshake (peer id/role) on top of feature negotiation, with a server-side allowlist and a refusal reason carried on the wire before the connection closes.
+- Session resume (3.9): after a drop, pending calls either replay on the re-established session (opt-in idempotency predicate) or fail with `SessionLost` — the default. Reconnection itself is DS_Communication's `ReconnectingConnector`.
 
 Not in scope (handled by the sibling stacks): low-level sockets and the transport itself (DS_Communication), and the general serialization engine (DS_MessageProtocol). The payload wire format guarantees one-way encoding only — no cross-version wire compatibility is promised.
 
@@ -406,6 +408,43 @@ var options = new RpcEndpointOptions
 The predicate runs for **one-way sends only**, before the payload is serialized, and receives the target `HubBase.ConnectionId`, the hub type name and the contract method name. `false` skips the send and increments `rpc.requests.dropped{reason=receiver_filter}`; a throwing predicate skips only that send (`reason=receiver_filter_error`) and logs once. The default `null` is the previous broadcast behavior, unchanged.
 
 Round trips are never filtered — silently dropping one would strand the caller. The interest decision itself (cull distance, grid, …) belongs to the layer above; UniNet is the intended consumer of this hook.
+
+## Peer Identity (3.9)
+
+```csharp
+// server: an allowlist makes verification mandatory
+var options = new RpcEndpointOptions
+{
+    EnableFeatureNegotiation = true,
+    PeerIdentity = new RpcPeerIdentityOptions { AllowedPeerRoles = new[] { "game-server" } },
+};
+```
+
+- Two new messages (ids 7 and 8) carry `PeerId`/`PeerRole` and an accept/refuse answer. They are only sent to a peer that advertised `RpcPeerFeatures.PeerIdentity` (0x4), so a 3.7/3.8 peer never receives a frame it cannot parse — the hello layout is untouched.
+- Verification runs on the receiving side: `AllowedPeerIds`/`AllowedPeerRoles` (ordinal, case-sensitive) or `RequirePeerIdentity`. An allowlist with at least one entry makes verification mandatory; a refusal sends `RpcPeerIdentityAckMessage(false, reason)` and flushes it before closing, so the refused side can read the reason.
+- Read the result from `HubBase.IsPeerIdentityVerified` / `PeerId` / `PeerRole`; the refusal reason is `HubBase.PeerIdentityRejectionReason` on one side and the ack's `Reason` on the other. Requests that arrive before verification are refused with `PermissionDenied`.
+- This is an **application identity**, not transport authentication: pair it with DTLS (`TlsCertificateValidation`) and DS_Communication's certificate handling when you need cryptographic proof.
+- Setting `PeerIdentity` without `EnableFeatureNegotiation` throws at `AttachEndpointOptions` — a listener that would refuse every call is a configuration mistake, not a silent no-op.
+
+## Session Resume (3.9)
+
+```csharp
+var options = new RpcEndpointOptions
+{
+    SessionResume = new RpcSessionResumeOptions
+    {
+        Mode = RpcSessionResumeMode.ResendIdempotent,          // default: FailNonIdempotent
+        IsIdempotent = (hubTypeName, methodId) => methodId is 1 or 2,
+    },
+};
+```
+
+- Off by default (`SessionResume = null`): a drop fails pending calls and raises `Disconnected` exactly as in 3.8.3.
+- When on, a drop raises `HubBase.SessionLost` instead of ending the hub. `RpcSessionResumeDriver` re-dials through DS_Communication's `ReconnectingConnector` (honouring `ReconnectPolicy`) and re-attaches the new session to the **same hub instance**, so the reference you got from `ConnectAsync` stays valid.
+- Default policy (`FailNonIdempotent`) settles every waiting call with `RpcFaultException(callId, RpcErrorCode.SessionLost, reason)`. `ResendIdempotent` replays only the calls your predicate marks idempotent, keeping the original call id and wire layout; the rest still fail with `SessionLost`. Nothing is replayed unless you opt in — a silently duplicated `SetGold` is worse than a failed one.
+- Budget belongs to the call: time spent disconnected still counts down, and a call that expired meanwhile fails with `TimeoutException` instead of being replayed.
+- Giving up (`AbandonSessionResume`) fails the remaining calls with `SessionLost` and raises `Disconnected` once. An explicit `Disconnect()` always wins over resume.
+- Contract and identity are per connection: a resumed session renegotiates both from scratch.
 
 ## Error Model
 
