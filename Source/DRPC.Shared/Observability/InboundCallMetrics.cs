@@ -16,7 +16,9 @@ namespace DRPC.Shared.Observability;
 /// </para>
 /// <para>
 /// <see cref="TryBegin"/> is the only way to get an instance and returns <c>null</c> when no collector is attached, so a
-/// call site never has to distinguish "instrumentation is disabled" from "the call has no instrumentation yet".
+/// call site never has to distinguish "instrumentation is disabled" from "the call has no instrumentation yet". It also
+/// snapshots which metric instruments had a collector: <see cref="Report"/> gates on that snapshot, so a collector that
+/// attaches mid-call never sees the tail of a call whose head it missed.
 /// </para>
 /// </remarks>
 internal sealed class InboundCallMetrics
@@ -25,15 +27,19 @@ internal sealed class InboundCallMetrics
     readonly string method;
     readonly long started;
     readonly Activity? activity;
+    readonly bool counters;
+    readonly bool activeGauge;
     string? status;
     string? code;
 
-    InboundCallMetrics(string hub, string method, long started, Activity? activity)
+    InboundCallMetrics(string hub, string method, long started, Activity? activity, bool counters, bool activeGauge)
     {
         this.hub = hub;
         this.method = method;
         this.started = started;
         this.activity = activity;
+        this.counters = counters;
+        this.activeGauge = activeGauge;
     }
 
     /// <summary>The hub name every report of this call is tagged with.</summary>
@@ -52,8 +58,12 @@ internal sealed class InboundCallMetrics
             return null;
         }
 
+        // The metric flags are snapshotted here, not read again in Report: a collector attached while the call is
+        // suspended would otherwise record a completion, an uptime-sized duration or an active-gauge decrement whose
+        // start it never saw. Report is gated on the same snapshot so a partially attached collector sees no half-call.
         var metrics = new InboundCallMetrics(hub, method, Stopwatch.GetTimestamp(),
-            RpcMetrics.StartCall(hub, method, Activity.Current?.Context ?? default));
+            RpcMetrics.StartCall(hub, method, Activity.Current?.Context ?? default),
+            RpcMetrics.Enabled, RpcMetrics.ActiveGaugeEnabled);
         RpcMetrics.CallStarted(hub);
         RpcMetrics.CallActiveDelta(1, hub);
         return metrics;
@@ -72,8 +82,9 @@ internal sealed class InboundCallMetrics
 
     /// <summary>
     /// Reports the call once, from the dispatch's single exit point. A call that never recorded an outcome is not
-    /// reported: a listener attached after the call started would otherwise record an uptime-sized duration and an
-    /// active-gauge decrement the matching increment never made.
+    /// reported, and a metric that had no collector when the call began is not reported either: a listener attached after
+    /// the call started would otherwise record an uptime-sized duration and an active-gauge decrement the matching
+    /// increment never made.
     /// </summary>
     public void Report()
     {
@@ -82,14 +93,21 @@ internal sealed class InboundCallMetrics
             return;
         }
 
-        double elapsedMs = (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency;
-        RpcMetrics.CallDuration(elapsedMs, hub, method);
-        RpcMetrics.CallCompleted(hub, status);
-        RpcMetrics.CallActiveDelta(-1, hub);
-
-        if (code is not null)
+        if (counters)
         {
-            RpcMetrics.CallFailed(hub, code);
+            double elapsedMs = (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency;
+            RpcMetrics.CallDuration(elapsedMs, hub, method);
+            RpcMetrics.CallCompleted(hub, status);
+
+            if (code is not null)
+            {
+                RpcMetrics.CallFailed(hub, code);
+            }
+        }
+
+        if (activeGauge)
+        {
+            RpcMetrics.CallActiveDelta(-1, hub);
         }
 
         if (activity is not null)

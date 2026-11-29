@@ -524,4 +524,66 @@ public class InboundCallMetricsGuardTests
         Assert.Equal(0d, partial.Sum("rpc.calls.active"));
         Assert.Equal(0d, partial.Sum("rpc.calls.duration"));
     }
+
+    /// <summary>
+    /// ARCH-022: the collector flags were read in <c>Report</c>, not at the start, so a trace-only listener let TryBegin
+    /// allocate the per-call state and a metric collector attached while the handler was suspended then recorded a
+    /// completed call with no started one, an uptime-sized duration and a negative active gauge. The flags are snapshotted
+    /// at start now, so the mid-call collector sees no half-call — and the trace side is untouched by that gate.
+    /// </summary>
+    [Fact]
+    public async Task A_metric_collector_attached_mid_call_sees_no_completion_without_a_start()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        hub.PublishNamedForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>
+            {
+                [3] = async data =>
+                {
+                    started.TrySetResult(true);
+                    await release.Task;
+                    return data;
+                },
+            },
+            new Dictionary<int, RpcDeliveryMode> { [3] = RpcDeliveryMode.ReliableOrdered },
+            new Dictionary<int, string> { [3] = "Echo" });
+
+        // Trace only at first: enough for TryBegin to run, not enough for any metric.
+        var stopped = new List<Activity>();
+        using var trace = new ActivityListener
+        {
+            ShouldListenTo = static source => source.Name == "DRPC",
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                lock (stopped)
+                {
+                    stopped.Add(activity);
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(trace);
+
+        Task dispatch = hub.DispatchForTest(new ProcedureCallRequestMessage(11u, 3, new byte[] { 1, 2 }));
+        await started.Task;
+
+        // The metric collector attaches only now, while the call is already mid-flight.
+        using var midCall = new MetricCapture("rpc.calls.started", "rpc.calls.completed", "rpc.calls.active",
+            "rpc.calls.duration");
+        release.TrySetResult(true);
+        await dispatch;
+
+        Assert.Equal(0d, midCall.Sum("rpc.calls.completed"));
+        Assert.Equal(0d, midCall.Sum("rpc.calls.duration"));
+        Assert.Equal(0d, midCall.Sum("rpc.calls.active"));
+        Assert.Single(session.Sent);
+        lock (stopped)
+        {
+            Assert.Single(stopped);
+        }
+    }
 }

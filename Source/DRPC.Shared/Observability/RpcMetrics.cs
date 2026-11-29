@@ -58,6 +58,9 @@ public static class RpcMetrics
     /// <summary>True when something is listening to the <c>DRPC</c> meter — the guard every hot-path instrumentation point checks.</summary>
     public static bool Enabled => CallsStarted.Enabled;
 
+    /// <summary>True when the active-gauge instrument has a collector; snapshotted by <see cref="InboundCallMetrics.TryBegin"/>.</summary>
+    internal static bool ActiveGaugeEnabled => CallsActive.Enabled;
+
     /// <summary>
     /// True when either collector is attached: a trace collector alone must still get the per-call activity, a metric
     /// collector alone the counters. Hot paths read this before they resolve a tag value — naming a method allocates for a
