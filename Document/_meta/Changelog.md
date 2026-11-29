@@ -8,6 +8,17 @@ updated: 2026-11-29
 
 # Changelog
 
+## 2026-11-29 — 라운드 3 재검토 BLOCK 1건·NOTE 4건 해소 (인바운드 등록 누수·회귀 고정·문구 정합)
+
+재검토 판정서(`.crew/reviews/round3-RPC.md`, **BLOCK**)의 차단 사유와 NOTE-1·2·3·4 를 처리했다. 브랜치 `audit/round3`, 커밋 접두 `fix(RPC)-ARCH-0xx:`. 직전 수정 보고(`.crew/audit/round3/RPC_fix_report.md`) §7 의 "조기 반환도 `finally` 가 등록을 정리한다"는 서술은 사실이 아니었다 — 코드가 아니라 그 서술에 코드를 맞췄다.
+
+- **BLOCK — ARCH-017 이 도입한 인바운드 등록 누수** — `BeginInboundCall` 을 인가 앞으로 옮기면서 해제는 핸들러 `try` 의 `finally` 에만 남아, 인가 거절(`PermissionDenied`)과 미지의 메서드(`unknown_method`) 조기 반환이 `_inFlightCalls` 항목(과 그 `CancellationTokenSource`, 데드라인이 있으면 `CancelAfter` 타이머)을 허브 수명 동안 남겼다. 협상된(V2) 피어는 같은 요청을 반복하는 것만으로 서버 메모리를 무한정 늘릴 수 있었고, 누수된 id 는 이후 "이미 진행 중"으로 영구 거절됐다. 해제를 등록을 감싸는 바깥 `finally`(`HubBase.ProcessRequestAsync`)로 옮기고 핸들러 쪽 중복 해제를 지웠다 — 등록과 해제가 모든 경로에서 대칭이다(등록이 응답 송신까지 유지되는 것은 무해하다). `EndInboundCall` 은 `KeyValuePair` 로 지우므로 같은 id 의 다른 호출을 건드리지 않고, 시작 전에 만료된 호출은 애초에 등록되지 않았으므로 해제도 없다(주석 정정). 회귀 테스트 `InboundCallLifecycleTests.Early_returns_leave_no_registration_behind` 가 인가 거절 5회 + 미지의 메서드 5회 뒤 `_inFlightCalls` = 0, `InFlightRequestCount` = 0, 오류 프레임 10건을 고정한다. 되돌림 프로브(바깥 `finally` 의 해제 제거)에서 `Expected: 0 / Actual: 10` 으로 실패함을 확인했다.
+- **NOTE-1 — ARCH-011 문구·기록 정합** — `RpcEndpointOptions.PeerFeatures` 에 `[Obsolete]` 를 붙였다(메시지: 협상 결과는 `HubBase.PeerFeatures` — 서버는 옵션 인스턴스를 피어와 공유한다). 속성은 계속 `None` 이고 `internal set` 도 유지하므로 소스·바이너리 호환은 그대로이며, 읽는 쪽에만 CS0618 경고가 난다(그 값을 `None` 으로 고정하는 테스트 3파일은 파일 단위 `#pragma warning disable CS0618` + 사유 주석). 근거(3.8.1 태그·섹션)가 없던 "3.8.1 이후" 표기는 버전을 없애는 쪽으로 정합했다 — XML·README 는 "no hub populates it" / "`[Obsolete]`(호환용)", `Configuration.md`·`Public-API.md`·`Architecture/Overview.md`·`skills/drpc/SKILL.md` 도 `[Obsolete]` 와 CS0618 을 명시한다.
+- **NOTE-2 — ARCH-012 는 구조적 보장이며 회귀 고정 대상이 아니다** — `_contractGate` 락 수정은 x86-64 TSO 에서 되돌려도 스트레스 테스트가 통과한다(원 결함은 weak memory 모델 대상). 테스트는 회귀 그물이 아니라 락 구조를 지키는 문서 역할이고, ARM/weak-memory 대상에서만 실패가 재현된다는 사실을 기록으로 남긴다.
+- **NOTE-3 — ARCH-016 회귀 테스트 추가** — `F10MultiEndpointTests.Client_gauge_is_released_when_the_hub_is_already_disconnected_when_returned` 가 커스텀 허브 팩토리에서 `NotifyDisconnected` 를 먼저 발생시켜 "구독 시점에 이미 끊긴" 창을 결정적으로 만든다(실제 루프백 RUDP). `rpc.connections.active` 합계 0, 측정 발생 1회 이상을 요구한다. 되돌림 프로브(`if (hub.IsDisconnected) ReleaseConnection();` 제거)에서 `Expected: 0 / Actual: 1` 로 실패함을 확인했다. 기존 계측 테스트의 인라인 `MeterListener` 는 `ActiveConnectionsGauge` 헬퍼로 정리해 같은 수집기를 공유한다.
+- **NOTE-4 — ARCH-021 혼용 하네스 정리** — `run_case` 의 4번째 인자 `patched`(선언만 되고 쓰이지 않음)와 호출부의 `1` 을 제거했고, 같은 빌드 가드는 `git diff --quiet` 대신 `git status --porcelain -- Source Sandbox` 를 보므로 **스테이징된 변경**(과 미추적 파일)도 "검사할 혼용 버전이 있다"로 인정된다(종전에는 스테이징만 한 상태를 같은 빌드로 오판해 즉시 fail 했다).
+- **게이트** — `dotnet build DRPC.slnx -c Release --no-incremental` 경고 0/오류 0, `dotnet test DRPC.slnx -c Release --no-build` **306 통과**(106 생성기 / 127 단위 / 73 E2E)·실패 0·건너뜀 0, `Sandbox/mixed-version-check.sh` PASS(동적 포트, `v3.7.0` 양방향).
+
 ## 2026-11-29 — 라운드 3 수렴 수정: ARCH 10건 (수신 취소·id 검증·관측성·혼용 하네스)
 
 라운드 3 수렴 감사(`.pi-glla/audit-loop/round-3/findings.md`)의 수정 대상 10건(RPC-ARCH-009·010·011·012·013·014·015·016·017·021)을 처리했다. 브랜치 `audit/round3`, 커밋 접두 `fix(RPC)-ARCH-0xx:`. 기록 전용 3건(ARCH-018·019·020)과 PERF P3 는 설계대로 손대지 않았다.
