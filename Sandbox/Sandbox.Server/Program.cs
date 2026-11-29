@@ -5,11 +5,14 @@ using DRPC.Shared.Network;
 using Sandbox.Contracts;
 using Sandbox.Server;
 
-const int Port = 9050;
 const string ConnectionKey = "sandbox-key";
 
 // --tls: create a self-signed certificate and encrypt packets with DTLS 1.2. Clients pin-verify the server using the printed fingerprint.
 bool tls = args.Contains("--tls");
+
+// --port <n>: the listener port. Default 9050. Sandbox/mixed-version-check.sh passes a free port so two cases can run
+// back to back without waiting for a fixed socket to be released.
+int port = PortArgument(args);
 
 var serverOptions = new RpcEndpointOptions { ConnectionKey = ConnectionKey };
 if (tls)
@@ -20,7 +23,7 @@ if (tls)
     Console.WriteLine("[server] Run the client: dotnet run --project Sandbox/Sandbox.Client -- --tls <fingerprint>");
 }
 
-await using var handle = await GameServerHub.ListenAsync(Port, serverOptions, async hub =>
+await using var handle = await GameServerHub.ListenAsync(port, serverOptions, async hub =>
 {
     Console.WriteLine("[server] client connected — server starts calling back into the client");
 
@@ -40,9 +43,36 @@ await using var handle = await GameServerHub.ListenAsync(Port, serverOptions, as
     Console.WriteLine("[server] NotifyScore(one-way) sent");
 });
 
-Console.WriteLine($"[server] RUDP listener running (127.0.0.1:{Port}, key={ConnectionKey}{(tls ? ", DTLS ON" : "")})");
+Console.WriteLine($"[server] RUDP listener running (127.0.0.1:{port}, key={ConnectionKey}{(tls ? ", DTLS ON" : "")})");
 Console.WriteLine("[server] Press ENTER to stop.");
-Console.ReadLine();
+if (Console.IsInputRedirected)
+{
+    // Harness/CI launch (stdin at EOF at once): a ReadLine would stop the demo before a client can connect, and the
+    // harness would need a sleep process just to hold stdin open. Stay up until the harness kills us instead.
+    System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite);
+}
+else
+{
+    Console.ReadLine();
+}
+
+static int PortArgument(string[] args)
+{
+    int index = Array.IndexOf(args, "--port");
+    if (index < 0)
+    {
+        return 9050;
+    }
+
+    int port = 0;
+    if (index + 1 >= args.Length || !int.TryParse(args[index + 1], out port) || port is < 1 or > 65535)
+    {
+        Console.Error.WriteLine("[server] --port needs a value between 1 and 65535.");
+        Environment.Exit(2);
+    }
+
+    return port;
+}
 
 static X509Certificate2 CreateSelfSignedCertificate()
 {

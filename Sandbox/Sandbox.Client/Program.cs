@@ -8,7 +8,9 @@ using Sandbox.Contracts;
 const string ConnectionKey = "sandbox-key";
 
 // --tls <fingerprint>: pin-verify the server certificate against the SHA-256 fingerprint the server printed via --tls. Without this argument, connect in plaintext.
-string? fingerprint = args.Length >= 2 && args[0] == "--tls" ? args[1] : null;
+// --port <n>: the server port. Default 9050; the mixed-version check passes a free port.
+string? fingerprint = ValueAfter(args, "--tls");
+int port = PortArgument(args);
 
 var clientOptions = new RpcEndpointOptions { ConnectionKey = ConnectionKey };
 if (fingerprint is not null)
@@ -18,7 +20,7 @@ if (fingerprint is not null)
     clientOptions.TlsCertificateValidation = der => RudpTlsOptions.GetSha256Fingerprint(der) == expected;
 }
 
-using var hub = await GameClientHub.ConnectAsync("127.0.0.1", 9050, clientOptions);
+using var hub = await GameClientHub.ConnectAsync("127.0.0.1", port, clientOptions);
 Console.WriteLine($"[client] connected{(fingerprint is not null ? " (DTLS 1.2)" : "")}");
 
 // 1) Basic ReliableOrdered call
@@ -74,3 +76,26 @@ await Task.Delay(500);
 
 hub.Disconnect();
 Console.WriteLine("[client] disconnected");
+
+static string? ValueAfter(string[] args, string flag)
+{
+    int index = Array.IndexOf(args, flag);
+    return index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
+}
+
+static int PortArgument(string[] args)
+{
+    string? raw = ValueAfter(args, "--port");
+    if (raw is null)
+    {
+        return 9050;
+    }
+
+    if (!int.TryParse(raw, out int port) || port is < 1 or > 65535)
+    {
+        Console.Error.WriteLine("[client] --port needs a value between 1 and 65535.");
+        Environment.Exit(2);
+    }
+
+    return port;
+}
