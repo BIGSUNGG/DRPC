@@ -71,7 +71,8 @@ public sealed class RpcNegotiationOptInTests
         using E2EClientHub client = await RpcClient.ConnectWithOptionsAsync("127.0.0.1", port, clientOptions,
             channel => new E2EClientHub(hub => new RecordingSession(HubSessionFactory.CreateRudpSession(channel, hub), clientOutbound)));
 
-        const RpcPeerFeatures Expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget;
+        // F06 extended the advertised set, so a pairing of current builds negotiates all of LocalFeatures.
+        const RpcPeerFeatures Expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget | RpcPeerFeatures.PeerIdentity;
         await WaitUntilAsync(() => client.PeerFeatures == Expected && server?.PeerFeatures == Expected);
 
         Assert.Single(clientOutbound.Messages.FindAll(static m => m is RpcPeerHelloMessage));
@@ -100,7 +101,8 @@ public sealed class RpcNegotiationOptInTests
 
         using E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, clientOptions);
 
-        const RpcPeerFeatures Expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget;
+        // F06 extended the advertised set, so a pairing of current builds negotiates all of LocalFeatures.
+        const RpcPeerFeatures Expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget | RpcPeerFeatures.PeerIdentity;
         await WaitUntilAsync(() => client.PeerFeatures == Expected);
         // ARCH-011: an opted-out end answers and negotiates without its options object ever learning the result.
         Assert.Equal(RpcPeerFeatures.None, clientOptions.PeerFeatures);

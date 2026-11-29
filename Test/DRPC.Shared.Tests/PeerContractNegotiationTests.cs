@@ -67,7 +67,8 @@ public class PeerContractNegotiationTests
         var ack = Assert.Single(serverSession.Sent.OfType<RpcPeerHelloAckMessage>());
         client.OnReceivePeerHelloAckMessage(ack);
 
-        const RpcPeerFeatures expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget;
+        // F06 added PeerIdentity to the advertised set: the intersection of two current builds is all of LocalFeatures.
+        const RpcPeerFeatures expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget | RpcPeerFeatures.PeerIdentity;
         Assert.Equal(expected, client.PeerFeatures);
         Assert.Equal(expected, server.PeerFeatures);
         Assert.Equal(RpcPeerFeatures.None, options.PeerFeatures);   // ARCH-011: hub state, not the shared options

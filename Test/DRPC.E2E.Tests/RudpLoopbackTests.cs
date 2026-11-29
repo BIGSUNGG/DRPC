@@ -50,7 +50,8 @@ public class RudpLoopbackTests
         E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, clientOptions);
         E2EServerHub server = await accepted.Task;
 
-        const RpcPeerFeatures Expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget;
+        // F06 extended the advertised set: two current builds negotiate all of LocalFeatures.
+        const RpcPeerFeatures Expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget | RpcPeerFeatures.PeerIdentity;
         await WaitUntilAsync(() => client.PeerFeatures == Expected && server.PeerFeatures == Expected);
         // ARCH-011: the result lives on each hub, never on the (server-shared) options instance.
         Assert.Equal(RpcPeerFeatures.None, clientOptions.PeerFeatures);
