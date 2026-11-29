@@ -8,6 +8,12 @@ updated: 2026-11-29
 
 # Changelog
 
+## 3.8.0 — 2026-11-29 릴리스 (Round 2 기능 추가)
+
+`v3.8.0` 태그로 게시. 라운드 2 기능 4종을 add-only 로 넣었다: **F04** 피어 계약·기능 협상(hello/ack id 3·4, `RpcEndpointOptions.EnableFeatureNegotiation` 기본 `false` — 기본값에서는 hello 를 한 번도 보내지 않아 3.7.0 피어와 혼용 배포 안전), **F02** 취소·데드라인 예산 전파(V2 요청 id 5·취소 id 6·`RpcCallContext` 옵트인), **F01** 관측성(`Meter("DRPC")`·`ActivitySource("DRPC")`, 리스너 없으면 계측 비용 0), **F10** 다중 엔드포인트 후보 순회·재접속 정책(`ReconnectPolicy.MaxAttempts` = 연속 실패 수)·`CurrentEndpoint`, **F11** 수신자 필터 훅(`RpcEndpointOptions.ReceiverFilter`, 기본 null = 방송 불변).
+
+형제 패키지 핀: `MessageProtocol` **3.3.0**, `Communication.*` **2.9.0**. 와이어 레이아웃은 새 메시지 추가뿐이고 기존 3종은 불변, 공개 시그니처 삭제 0(추가만). 기본값 경로에서 hello/ack 이 나가지 않음을 E2E 로 고정했고, `Sandbox/mixed-version-check.sh` 가 `v3.7.0` 트리와 양방향 호출 성공을 실측한다. 게이트: `dotnet build DRPC.slnx -c Release --no-incremental` 경고 0/오류 0, `dotnet test DRPC.slnx -c Release --no-build` **294 통과 / 0 실패 / 0 건너뜀**.
+
 ## 2026-11-29 — 라운드 2 재리뷰 NOTE 4건 해소 (문구 정합 · XML 정정 · 계약 평가 완결)
 
 재리뷰 판정서(`.crew/reviews/round2-RPC-rereview.md`, PASS_WITH_NOTES)의 NOTE-1~NOTE-4 를 처리했다. 브랜치 `feature/round2`, 커밋 접두 `fix(RPC):`/`docs(RPC):`.
