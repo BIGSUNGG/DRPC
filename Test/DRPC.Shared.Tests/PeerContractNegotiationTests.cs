@@ -8,7 +8,12 @@ namespace DRPC.Shared.Tests;
 /// <summary>
 /// F04 — peer contract/feature negotiation. A hello that never arrives (an older peer) must leave the wire path exactly as
 /// it was, and a mismatch must be visible without becoming fatal.
+/// <para>
+/// In the metrics collection: the mismatch assertions read a process-wide <c>Meter("DRPC")</c> listener, so any test that
+/// also drives a mismatch must not run at the same time (xUnit runs classes in parallel within an assembly).
+/// </para>
 /// </summary>
+[Collection(MetricsCollection.Name)]
 public class PeerContractNegotiationTests
 {
     const string ContractA = "IServerProcedures:0=aaaabbbb;IClientProcedures:0=ccccdddd";
@@ -37,7 +42,7 @@ public class PeerContractNegotiationTests
         Assert.Equal(new byte[] { 9 }, await call);
     }
 
-    /// <summary>Both ends support everything: the intersection is all of it, and it is visible on the options object.</summary>
+    /// <summary>Both ends support everything: the intersection is all of it and it is visible per hub. ARCH-011: it is never visible on the options object.</summary>
     [Fact]
     public void Hello_round_trip_enables_every_feature_both_ends_advertise()
     {
@@ -61,7 +66,7 @@ public class PeerContractNegotiationTests
         const RpcPeerFeatures expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget;
         Assert.Equal(expected, client.PeerFeatures);
         Assert.Equal(expected, server.PeerFeatures);
-        Assert.Equal(expected, options.PeerFeatures);
+        Assert.Equal(RpcPeerFeatures.None, options.PeerFeatures);   // ARCH-011: hub state, not the shared options
         Assert.Equal(RpcContract.Version, hello.ContractVersion);
         Assert.Equal(RpcContract.LocalFeatures, (RpcPeerFeatures)hello.FeatureFlags);
     }
@@ -85,6 +90,33 @@ public class PeerContractNegotiationTests
         Assert.Equal(RpcPeerFeatures.None, options.PeerFeatures);
     }
 
+    /// <summary>
+    /// ARCH-011: the server hands one options instance to every accepted peer. A negotiation result written there would be
+    /// "the peer that negotiated last", so each hub must keep its own answer and leave the shared object alone.
+    /// </summary>
+    [Fact]
+    public void Two_peers_sharing_one_options_instance_each_keep_their_own_negotiated_features()
+    {
+        var options = new RpcEndpointOptions();
+        var firstSession = new FakeSession();
+        var secondSession = new FakeSession();
+        using var first = new TestHub(firstSession);
+        using var second = new TestHub(secondSession);
+        first.AttachEndpointOptions(options);
+        second.AttachEndpointOptions(options);
+        first.PublishContractForTest(ContractA);
+        second.PublishContractForTest(ContractA);
+
+        first.OnReceivePeerHelloMessage(
+            new RpcPeerHelloMessage(RpcContract.Version, (uint)RpcContract.LocalFeatures, RpcContract.ComputeHash(ContractA)));
+        second.OnReceivePeerHelloMessage(
+            new RpcPeerHelloMessage(RpcContract.Version, (uint)RpcPeerFeatures.Cancellation, RpcContract.ComputeHash(ContractA)));
+
+        Assert.Equal(RpcContract.LocalFeatures, first.PeerFeatures);
+        Assert.Equal(RpcPeerFeatures.Cancellation, second.PeerFeatures);
+        Assert.Equal(RpcPeerFeatures.None, options.PeerFeatures);
+    }
+
     /// <summary>Receiving is always safe: a hello is answered and its features are enabled even though this end never initiates.</summary>
     [Fact]
     public void Default_options_still_answer_a_received_hello_and_activate_its_features()
@@ -100,7 +132,7 @@ public class PeerContractNegotiationTests
 
         Assert.Single(serverSession.Sent.OfType<RpcPeerHelloAckMessage>());
         Assert.Equal(RpcContract.LocalFeatures, server.PeerFeatures);
-        Assert.Equal(RpcContract.LocalFeatures, options.PeerFeatures);
+        Assert.Equal(RpcPeerFeatures.None, options.PeerFeatures);   // ARCH-011: never written back
     }
 
     /// <summary>
@@ -136,7 +168,7 @@ public class PeerContractNegotiationTests
             new RpcPeerHelloMessage(RpcContract.Version, (uint)RpcPeerFeatures.Cancellation, RpcContract.ComputeHash(ContractA)));
 
         Assert.Equal(RpcPeerFeatures.Cancellation, server.PeerFeatures);
-        Assert.Equal(RpcPeerFeatures.Cancellation, options.PeerFeatures);
+        Assert.Equal(RpcPeerFeatures.None, options.PeerFeatures);   // ARCH-011: never written back
         Assert.Equal(RpcContract.LocalFeatures, (RpcPeerFeatures)Assert.Single(serverSession.Sent.OfType<RpcPeerHelloAckMessage>()).FeatureFlags);
     }
 

@@ -137,11 +137,14 @@ public sealed class RpcEndpointOptions
     public bool EnableFeatureNegotiation { get; set; }
 
     /// <summary>
-    /// Optional features negotiated with the peer through the RPC hello — the intersection of both ends' support.
-    /// <see cref="RpcPeerFeatures.None"/> until a hello arrives, and permanently <c>None</c> when neither
-    /// <see cref="EnableFeatureNegotiation"/> is set nor the peer sends a hello (its calls keep the pre-negotiation wire
-    /// path). Read-only: the hub writes it.
+    /// Always <see cref="RpcPeerFeatures.None"/> since 3.8.1 — kept so existing code compiles, not populated by any hub.
     /// </summary>
+    /// <remarks>
+    /// <b>Not the negotiation result.</b> One server options instance is shared by every accepted peer, so it has no single
+    /// value: a write there would be "whichever peer negotiated last". The per-connection answer is
+    /// <see cref="HubBase.PeerFeatures"/> (a hub owns one session), which is also what <c>ValidatePeerFeatures</c>-style
+    /// code should read. For the client's single connection the two used to agree; they no longer do.
+    /// </remarks>
     public RpcPeerFeatures PeerFeatures { get; internal set; }
 
     /// <summary>

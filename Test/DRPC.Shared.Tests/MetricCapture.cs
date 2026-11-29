@@ -18,10 +18,20 @@ internal sealed class MetricCapture : IDisposable
     readonly List<Measurement> _measurements = new();
 
     public MetricCapture()
+        : this(Array.Empty<string>())
     {
-        _listener.InstrumentPublished = static (instrument, listener) =>
+    }
+
+    /// <summary>
+    /// Subscribes to the <c>DRPC</c> meter, or to just the named instruments — a partial collector is a real dashboard
+    /// (one graph per instrument) and it is what exercises the per-instrument guards.
+    /// </summary>
+    public MetricCapture(params string[] instruments)
+    {
+        var wanted = instruments.Where(static name => !string.IsNullOrEmpty(name)).ToHashSet(StringComparer.Ordinal);
+        _listener.InstrumentPublished = (instrument, listener) =>
         {
-            if (instrument.Meter.Name == "DRPC")
+            if (instrument.Meter.Name == "DRPC" && (wanted.Count == 0 || wanted.Contains(instrument.Name)))
             {
                 listener.EnableMeasurementEvents(instrument);
             }

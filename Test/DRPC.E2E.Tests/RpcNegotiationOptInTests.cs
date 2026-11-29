@@ -59,19 +59,24 @@ public sealed class RpcNegotiationOptInTests
 
         var serverOptions = new RpcEndpointOptions { ConnectionKey = Key, EnableFeatureNegotiation = true };
         var clientOptions = new RpcEndpointOptions { ConnectionKey = Key, EnableFeatureNegotiation = true };
+        E2EServerHub? server = null;
 
         await using RpcListenHandle handle = await RpcHost.ListenWithOptionsAsync(port, serverOptions,
-            channel => new E2EServerHub(hub => new RecordingSession(HubSessionFactory.CreateRudpSession(channel, hub), serverOutbound)));
+            channel => server = new E2EServerHub(hub => new RecordingSession(HubSessionFactory.CreateRudpSession(channel, hub), serverOutbound)));
 
         using E2EClientHub client = await RpcClient.ConnectWithOptionsAsync("127.0.0.1", port, clientOptions,
             channel => new E2EClientHub(hub => new RecordingSession(HubSessionFactory.CreateRudpSession(channel, hub), clientOutbound)));
 
         const RpcPeerFeatures Expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget;
-        await WaitUntilAsync(() => clientOptions.PeerFeatures == Expected && serverOptions.PeerFeatures == Expected);
+        await WaitUntilAsync(() => client.PeerFeatures == Expected && server?.PeerFeatures == Expected);
 
         Assert.Single(clientOutbound.Messages.FindAll(static m => m is RpcPeerHelloMessage));
         Assert.Single(serverOutbound.Messages.FindAll(static m => m is RpcPeerHelloAckMessage));
         Assert.Equal(Expected, client.PeerFeatures);
+        Assert.Equal(Expected, server!.PeerFeatures);
+        // ARCH-011: one options instance serves every accepted peer, so the value is per hub and never written back.
+        Assert.Equal(RpcPeerFeatures.None, clientOptions.PeerFeatures);
+        Assert.Equal(RpcPeerFeatures.None, serverOptions.PeerFeatures);
         Assert.Equal(5, await Within(client.AddAsync(2, 3)));
     }
 
@@ -92,7 +97,10 @@ public sealed class RpcNegotiationOptInTests
         using E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, clientOptions);
 
         const RpcPeerFeatures Expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget;
-        await WaitUntilAsync(() => clientOptions.PeerFeatures == Expected && serverOptions.PeerFeatures == Expected);
+        await WaitUntilAsync(() => client.PeerFeatures == Expected);
+        // ARCH-011: an opted-out end answers and negotiates without its options object ever learning the result.
+        Assert.Equal(RpcPeerFeatures.None, clientOptions.PeerFeatures);
+        Assert.Equal(RpcPeerFeatures.None, serverOptions.PeerFeatures);
         Assert.Equal(5, await Within(client.AddAsync(2, 3)));
     }
 

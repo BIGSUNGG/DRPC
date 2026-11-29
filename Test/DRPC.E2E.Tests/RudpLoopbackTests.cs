@@ -47,8 +47,10 @@ public class RudpLoopbackTests
         E2EServerHub server = await accepted.Task;
 
         const RpcPeerFeatures Expected = RpcPeerFeatures.Cancellation | RpcPeerFeatures.DeadlineBudget;
-        await WaitUntilAsync(() => client.PeerFeatures == Expected && serverOptions.PeerFeatures == Expected);
-        Assert.Equal(Expected, clientOptions.PeerFeatures);
+        await WaitUntilAsync(() => client.PeerFeatures == Expected && server.PeerFeatures == Expected);
+        // ARCH-011: the result lives on each hub, never on the (server-shared) options instance.
+        Assert.Equal(RpcPeerFeatures.None, clientOptions.PeerFeatures);
+        Assert.Equal(RpcPeerFeatures.None, serverOptions.PeerFeatures);
 
         // Negotiation never stands in the way of an ordinary call.
         Assert.Equal(5, await Within(client.AddAsync(2, 3)));

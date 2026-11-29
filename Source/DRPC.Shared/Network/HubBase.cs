@@ -349,14 +349,21 @@ public abstract class HubBase : IHubBase, IDisposable
     /// <summary>Sentinel for "no hello received yet" — <see cref="RpcContract.Version"/> is never negative.</summary>
     const int NoPeerHello = -1;
 
-    /// <summary>Intersection of this end's and the peer's feature bits. <see cref="RpcPeerFeatures.None"/> until a hello arrives.</summary>
-    /// <remarks>Read-only view of the negotiation result; it never changes the wire path on its own.</remarks>
+    /// <summary>
+    /// Intersection of this end's and the peer's feature bits. <see cref="RpcPeerFeatures.None"/> until a hello arrives.
+    /// </summary>
+    /// <remarks>
+    /// Read-only view of the negotiation result; it never changes the wire path on its own. This is the per-connection
+    /// answer: with <c>RpcHost</c> every accepted peer is a separate hub, so read it here rather than on the shared
+    /// <see cref="RpcEndpointOptions.PeerFeatures"/>.
+    /// </remarks>
     public RpcPeerFeatures PeerFeatures => (RpcPeerFeatures)Volatile.Read(ref _negotiatedFeatures);
 
     int _negotiatedFeatures;
     int _helloSent;
     int _helloAckSent;
     int _contractEvaluated;
+    readonly object _contractGate = new();
     int _peerContractVersion = NoPeerHello;
     string? _peerContractHash;
     string? _contractHash;
@@ -369,9 +376,10 @@ public abstract class HubBase : IHubBase, IDisposable
 
     /// <summary>
     /// Attaches the endpoint options this hub belongs to — the connect/listen path calls it right after construction, so
-    /// the negotiation result lands on <see cref="RpcEndpointOptions.PeerFeatures"/> and
-    /// <see cref="RpcEndpointOptions.RejectContractMismatch"/> is readable here. Runtime plumbing: only call it yourself
-    /// when you build a hub without <c>RpcClient</c>/<c>RpcHost</c>.
+    /// <see cref="RpcEndpointOptions.RejectContractMismatch"/> and <see cref="RpcEndpointOptions.EnableFeatureNegotiation"/> are
+    /// readable here. The negotiation result is <b>not</b> written back: one server options instance is shared by every
+    /// accepted peer, so it has no single value — read <see cref="PeerFeatures"/> on this hub instead. Runtime plumbing:
+    /// only call it yourself when you build a hub without <c>RpcClient</c>/<c>RpcHost</c>.
     /// </summary>
     public void AttachEndpointOptions(RpcEndpointOptions endpointOptions)
     {
@@ -382,7 +390,6 @@ public abstract class HubBase : IHubBase, IDisposable
 
         _endpointOptions = endpointOptions;
         Volatile.Write(ref _receiverFilter, endpointOptions.ReceiverFilter);
-        endpointOptions.PeerFeatures = PeerFeatures;
 
         // The generated constructor publishes the contract before this call (RpcClient/RpcHost attach the options right
         // after the hub factory runs), so the hello held back by the option gate is sent here. A contract published later
@@ -445,7 +452,8 @@ public abstract class HubBase : IHubBase, IDisposable
     /// </summary>
     protected void PublishContract(string contractDescriptor)
     {
-        _contractHash = RpcContract.ComputeHash(contractDescriptor);
+        // Volatile: the hello thread reads it outside this frame (see EvaluateContract).
+        Volatile.Write(ref _contractHash, RpcContract.ComputeHash(contractDescriptor));
         EvaluateContract();
         SendHello();
     }
@@ -536,11 +544,12 @@ public abstract class HubBase : IHubBase, IDisposable
         // Only the intersection is enabled — a feature one end does not advertise is silently off, never an error.
         var shared = (RpcPeerFeatures)(featureFlags & (uint)RpcContract.LocalFeatures);
         Volatile.Write(ref _negotiatedFeatures, (int)shared);
-        // Hash first, then a volatile version write: EvaluateContract on the publish thread reads the version with
-        // acquire semantics, so seeing the version guarantees the hash it compares is the one that hello carried.
+        // Hash first, then the version: EvaluateContract serializes on _contractGate and only reads the hash once the
+        // version says a hello arrived, so the pair it compares is always the one that hello carried.
         _peerContractHash = contractHash;
         Volatile.Write(ref _peerContractVersion, contractVersion);
-        _endpointOptions?.PeerFeatures = shared;
+        // Not written back to _endpointOptions: the server shares one options instance across every accepted peer, so a
+        // value there would only be "whichever peer negotiated last". PeerFeatures on this hub is the per-peer answer.
 
         EvaluateContract();
 
@@ -561,26 +570,38 @@ public abstract class HubBase : IHubBase, IDisposable
     /// </summary>
     void EvaluateContract()
     {
-        int peerVersion = Volatile.Read(ref _peerContractVersion);
-        if (peerVersion == NoPeerHello || Volatile.Read(ref _contractEvaluated) != 0)
+        // Runs from PublishContract and from Negotiate, on different threads. Without a serializing point the two can
+        // each read the other's half as "not there yet" (publish sees no hello, hello sees no local hash), both return,
+        // and the comparison is lost for the connection's lifetime. Each side writes its own value before entering the
+        // gate, so whichever enters second sees both — one of them always settles _contractEvaluated.
+        bool versionMismatch;
+        bool hashMismatch;
+        int peerVersion;
+        string? peerHash;
+        string? localHash;
+
+        lock (_contractGate)
         {
-            return;
+            if (_contractEvaluated != 0)
+            {
+                return;
+            }
+
+            peerVersion = Volatile.Read(ref _peerContractVersion);
+
+            // Our own hash only exists after PublishContract: hold off rather than silently skipping the hash half.
+            // A hub that never publishes has no contract to compare and never reports one.
+            localHash = Volatile.Read(ref _contractHash);
+            if (peerVersion == NoPeerHello || localHash is null)
+            {
+                return;
+            }
+
+            _contractEvaluated = 1;
+            peerHash = _peerContractHash;
+            versionMismatch = peerVersion != RpcContract.Version;
+            hashMismatch = !string.IsNullOrEmpty(peerHash) && !string.Equals(peerHash, localHash, StringComparison.Ordinal);
         }
-
-        // Our own hash only exists after PublishContract. Settling the comparison now would silently skip the hash half
-        // and PublishContract's re-entry could not redo it, so hold off — that publish re-enters this method and
-        // completes the comparison. A hub that never publishes has no contract to compare and never reports one.
-        string? localHash = _contractHash;
-        if (localHash is null)
-        {
-            return;
-        }
-
-        Volatile.Write(ref _contractEvaluated, 1);
-
-        bool versionMismatch = peerVersion != RpcContract.Version;
-        bool hashMismatch = !string.IsNullOrEmpty(_peerContractHash) &&
-                            !string.Equals(_peerContractHash, localHash, StringComparison.Ordinal);
 
         if (!versionMismatch && !hashMismatch)
         {
@@ -589,9 +610,10 @@ public abstract class HubBase : IHubBase, IDisposable
 
         Observability.RpcMetrics.PeerContractMismatch();
         System.Diagnostics.Trace.TraceWarning(
-            $"RPC peer contract mismatch on {GetType().Name}: peer version {peerVersion} / hash '{_peerContractHash}', " +
+            $"RPC peer contract mismatch on {GetType().Name}: peer version {peerVersion} / hash '{peerHash}', " +
             $"local version {RpcContract.Version} / hash '{localHash}'. Calls continue unless RpcEndpointOptions.RejectContractMismatch is set.");
 
+        // Outside the gate: Disconnect raises user handlers, which must never run while the gate is held.
         if (_endpointOptions?.RejectContractMismatch == true)
         {
             _contractMismatchRejected = true;
@@ -622,10 +644,18 @@ public abstract class HubBase : IHubBase, IDisposable
         /// <summary>True only for <see cref="ExpiredCall"/>: the handler must not run at all.</summary>
         public bool Expired { get; init; }
 
-        /// <summary>1 once the peer asked to cancel — distinguishes <c>Cancelled</c> from a deadline <c>Timeout</c>.</summary>
+        /// <summary>
+        /// 1 once the caller cancelled (a cancel message) or the session dropped — distinguishes <c>Cancelled</c> from a
+        /// deadline <c>Timeout</c>.
+        /// </summary>
         public int RemoteCancelled;
 
+        /// <summary>True only for <see cref="DuplicateCall"/>: the id is already in flight, so this call must not run.</summary>
+        public bool Duplicate { get; init; }
+
         public static CallState ExpiredCall() => new(0) { Expired = true };
+
+        public static CallState DuplicateCall() => new(0) { Duplicate = true };
     }
 
     /// <summary>
@@ -659,7 +689,10 @@ public abstract class HubBase : IHubBase, IDisposable
         /// <summary>Whether this request takes part in cancellation/deadline tracking.</summary>
         public bool Cancellable { get; }
 
-        /// <summary>Responses carry a 32-bit call id; our ids come from a 32-bit counter, so this is exact.</summary>
+        /// <summary>
+        /// Responses carry a 32-bit call id; our ids come from a 32-bit counter, so this cast is exact. A request whose id
+        /// does not fit is refused at the receive boundary (<see cref="FitsResponseCallId"/>), so this never truncates.
+        /// </summary>
         public uint ResponseCallId => (uint)CallId;
     }
 
@@ -698,18 +731,27 @@ public abstract class HubBase : IHubBase, IDisposable
             state.Source.CancelAfter(TimeSpan.FromMilliseconds(remaining));
         }
 
-        _inFlightCalls[envelope.CallId] = state;
+        // Add, never replace: with an indexer a duplicated id silently overwrote the live call, leaking its source and
+        // handing the peer's cancel to the wrong handler. The duplicate is refused and answered ValidationFailed.
+        if (!_inFlightCalls.TryAdd(envelope.CallId, state))
+        {
+            state.Source.Dispose();
+            return CallState.DuplicateCall();
+        }
+
         return state;
     }
 
     void EndInboundCall(long callId, CallState? state)
     {
-        if (state is null || state.Expired)
+        if (state is null || state.Expired || state.Duplicate)
         {
             return;
         }
 
-        _inFlightCalls.TryRemove(callId, out _);
+        // Removes only this instance: a call refused as a duplicate must not be able to drop the state that won. The
+        // key-only TryRemove overload cannot express that, so this is the dictionary's conditional (key + value) removal.
+        ((ICollection<KeyValuePair<long, CallState>>)_inFlightCalls).Remove(new KeyValuePair<long, CallState>(callId, state));
         state.Source.Dispose();
     }
 
@@ -1036,9 +1078,28 @@ public abstract class HubBase : IHubBase, IDisposable
     /// </summary>
     public void OnReceiveRPCRequestMessage(ProcedureCallRequestMessageV2 message)
     {
+        // ARCH-013: the request carries a 64-bit id but every response carries a 32-bit one (see ResponseCallId). A peer
+        // sending an id outside that range would have its answer truncated onto another call — or onto 0, the one-way
+        // sentinel — so the frame is refused and the peer dropped instead of corrupting state.
+        if (!FitsResponseCallId(message.CallId))
+        {
+            System.Diagnostics.Trace.TraceWarning(
+                $"RPC request on {GetType().Name} carried call id {message.CallId}, outside the 32-bit response range; " +
+                "the peer is disconnected.");
+            Observability.RpcMetrics.RequestDropped("invalid_call_id");
+            Disconnect();
+            return;
+        }
+
         _ = ProcessRequestAsync(new RequestEnvelope(message.CallId, message.MethodId, message.ParameterData,
             message.DeadlineUnixMs, cancellable: true));
     }
+
+    /// <summary>
+    /// Whether a wire call id fits the 32-bit response layout — 0 (one-way) up to <see cref="uint.MaxValue"/>. That range
+    /// is the documented limit of the 3.8 wire format: the protocol's response message carries a 32-bit call id.
+    /// </summary>
+    static bool FitsResponseCallId(long callId) => callId >= 0 && callId <= uint.MaxValue;
 
     /// <summary>
     /// Cancels an in-flight call. Unknown ids are ignored: the call may have finished a moment ago, and a peer that
@@ -1089,6 +1150,7 @@ public abstract class HubBase : IHubBase, IDisposable
         string metricsHub = string.Empty;
         string metricsMethod = string.Empty;
         long metricsStarted = 0;
+        bool metricsOn = false;
         System.Diagnostics.Activity? metricsActivity = null;
         string? metricsStatus = null;
         string? metricsCode = null;
@@ -1193,6 +1255,24 @@ public abstract class HubBase : IHubBase, IDisposable
 
             try
             {
+                // Registered before authorization, so a cancel that arrives while the hook is still deciding is not lost:
+                // the caller may cancel from the moment it sent the request, not from the moment we started the handler.
+                callState = BeginInboundCall(envelope);
+
+                if (callState is { Duplicate: true })
+                {
+                    // Same id twice in flight: the first call keeps the id, the second is refused rather than replacing it.
+                    Observability.RpcMetrics.RequestDropped("duplicate_call_id");
+
+                    if (!oneWay)
+                    {
+                        await SendErrorAsync(envelope.ResponseCallId, RpcErrorCode.ValidationFailed,
+                            $"The call id {envelope.CallId} is already in flight.", ResolveMode(table, envelope.MethodId)).ConfigureAwait(false);
+                    }
+
+                    return;
+                }
+
                 // Authorization — decided before the method lookup so even the existence of a rejected method is not revealed.
                 if (!await AuthorizeRequestAsync(envelope.MethodId).ConfigureAwait(false))
                 {
@@ -1224,8 +1304,8 @@ public abstract class HubBase : IHubBase, IDisposable
                 }
 
                 RpcDeliveryMode mode = ResolveMode(table, envelope.MethodId);
-                callState = BeginInboundCall(envelope);
 
+                // Registered above (before authorization), so the id is already in flight here.
                 if (callState is { Expired: true })
                 {
                     // The budget was already gone on arrival: the handler never runs, the call is answered once.
@@ -1244,6 +1324,7 @@ public abstract class HubBase : IHubBase, IDisposable
                 // collector alone the counters. Each RpcMetrics entry point then no-ops for the one it does not own.
                 if (Observability.RpcMetrics.Enabled || Observability.RpcMetrics.ActivitySource.HasListeners())
                 {
+                    metricsOn = true;
                     metricsHub = MetricHubName;
                     metricsMethod = MethodNameOf(table, envelope.MethodId);
                     metricsStarted = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1347,7 +1428,10 @@ public abstract class HubBase : IHubBase, IDisposable
             }
             finally
             {
-                if (metricsStatus is not null)
+                // metricsOn, not metricsStatus: a listener on some other instrument (or one attached after the call
+                // started) still leaves the status to be set on the success path, and reporting that as a completed
+                // call records an uptime-sized duration and a start-less active-gauge decrement.
+                if (metricsOn && metricsStatus is not null)
                 {
                     double elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - metricsStarted)
                         * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
@@ -1475,6 +1559,32 @@ public abstract class HubBase : IHubBase, IDisposable
         }
     }
 
+    /// <summary>
+    /// Cancels every handler already running for this peer. Responses are best effort — the session is gone, so a send
+    /// usually fails; what matters is the handler's token and the slot it holds.
+    /// </summary>
+    void CancelInFlightIncomingCalls()
+    {
+        foreach (var pair in _inFlightCalls)
+        {
+            // Same flag as a remote cancel: an answer that still leaves reports Cancelled, never a deadline Timeout.
+            Interlocked.Exchange(ref pair.Value.RemoteCancelled, 1);
+
+            try
+            {
+                pair.Value.Source.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The call finished (EndInboundCall disposed the source) between the enumeration and this cancel.
+            }
+            catch (AggregateException)
+            {
+                // A callback registered on the handler's token threw. The remaining calls must still be cancelled.
+            }
+        }
+    }
+
     /// <summary>Fails every pending outgoing RPC with <paramref name="reason"/>.</summary>
     public void CancelPendingCalls(Exception reason)
     {
@@ -1539,6 +1649,10 @@ public abstract class HubBase : IHubBase, IDisposable
         {
             return;
         }
+
+        // The session-drop half of RpcCallContext.CancellationToken's promise: without this a peer that vanished mid-call
+        // leaves its handler running — and holding a MaxConcurrentIncoming slot — until it finishes on its own.
+        CancelInFlightIncomingCalls();
 
         try
         {

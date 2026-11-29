@@ -1,0 +1,312 @@
+using DRPC.Shared.Message;
+using DRPC.Shared.Network;
+using Xunit;
+
+namespace DRPC.Shared.Tests;
+
+/// <summary>
+/// Round 3 — the inbound call lifecycle the audit found holes in: what a dropping session, a duplicated call id, a call
+/// id that cannot be answered and a cancel that beats the handler all do to one in-flight call. Each test fails on the
+/// pre-fix behaviour, so the wrong version cannot quietly come back.
+/// </summary>
+// In the metrics collection: the contract-mismatch stress test fires the process-wide DRPC counter, which
+// PeerContractNegotiationTests counts globally.
+[Collection(MetricsCollection.Name)]
+public class InboundCallLifecycleTests
+{
+    static readonly byte[] Payload = { 1, 2, 3 };
+
+    /// <summary>
+    /// ARCH-010: RpcCallContext promises the handler token is cancelled when the session drops. Nothing cancelled it, so a
+    /// handler that observes the token kept running on a dead connection and held its MaxConcurrentIncoming slot.
+    /// </summary>
+    [Fact]
+    public async Task Session_drop_cancels_a_running_handler_and_answers_cancelled()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        hub.PublishWithCallContextForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>
+            {
+                [7] = async _ =>
+                {
+                    started.TrySetResult(true);
+                    try
+                    {
+                        // Long enough that only the session drop can end it.
+                        await Task.Delay(TimeSpan.FromSeconds(30), hub.CurrentCallContextForTest.CancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        cancelled.TrySetResult(true);
+                        throw;
+                    }
+
+                    return Array.Empty<byte>();
+                },
+            },
+            new Dictionary<int, RpcDeliveryMode> { [7] = RpcDeliveryMode.ReliableOrdered });
+
+        Task dispatch = hub.DispatchForTest(new HubBase.RequestEnvelope(42, 7, Payload, 0, cancellable: true));
+        await started.Task;
+
+        hub.NotifyDisconnected(new IOException("transport closed"));
+
+        Task settled = await Task.WhenAny(dispatch, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(dispatch, settled);
+        Assert.True(await cancelled.Task);
+        ProcedureCallErrorMessage error = Assert.Single(session.Sent.OfType<ProcedureCallErrorMessage>());
+        Assert.Equal(42u, error.CallId);
+        Assert.Equal(RpcErrorCode.Cancelled, error.ErrorCode);
+        Assert.Empty(session.Sent.OfType<ProcedureCallResponseMessage>());
+    }
+
+    /// <summary>
+    /// ARCH-013: the request carries a 64-bit call id, every response a 32-bit one. An id that does not fit would have its
+    /// answer truncated onto another call, so the frame is refused and the peer dropped.
+    /// </summary>
+    [Theory]
+    [InlineData((long)uint.MaxValue + 1)]
+    [InlineData(-1)]
+    public void Call_id_outside_the_32_bit_response_range_drops_the_peer(long callId)
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        int runs = 0;
+        hub.PublishForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>
+            {
+                [3] = _ =>
+                {
+                    runs++;
+                    return Task.FromResult(Array.Empty<byte>());
+                },
+            },
+            new Dictionary<int, RpcDeliveryMode> { [3] = RpcDeliveryMode.ReliableOrdered });
+
+        hub.OnReceiveRPCRequestMessage(new ProcedureCallRequestMessageV2(callId, 3, Payload, 0));
+
+        Assert.Equal(1, session.DisconnectCount);
+        Assert.Equal(0, runs);
+        Assert.Empty(session.Sent.OfType<ProcedureCallResponseMessage>());
+    }
+
+    /// <summary>The last id the 32-bit response field can carry is still served, so the guard cuts only what it must.</summary>
+    [Fact]
+    public async Task Highest_32_bit_call_id_is_still_served()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        hub.PublishForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>
+            {
+                [3] = static _ => Task.FromResult(new byte[] { 9 }),
+            },
+            new Dictionary<int, RpcDeliveryMode> { [3] = RpcDeliveryMode.ReliableOrdered });
+
+        await hub.DispatchForTest(new HubBase.RequestEnvelope(uint.MaxValue, 3, Payload, 0, cancellable: true));
+
+        Assert.Equal(0, session.DisconnectCount);
+        ProcedureCallResponseMessage response = Assert.Single(session.Sent.OfType<ProcedureCallResponseMessage>());
+        Assert.Equal(uint.MaxValue, response.CallId);
+    }
+
+    /// <summary>
+    /// ARCH-014: two calls with the same id. The indexer replaced the live call's state — leaking its token and handing the
+    /// peer's cancel to the wrong handler — and the shared id then let one call's completion drop the other's state. The
+    /// duplicate is refused instead, and the live call keeps both its state and its answer.
+    /// </summary>
+    [Fact]
+    public async Task Duplicate_call_id_is_refused_and_keeps_the_live_call()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        hub.PublishForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>
+            {
+                [5] = async _ =>
+                {
+                    started.TrySetResult(true);
+                    await release.Task;
+                    return new byte[] { 7 };
+                },
+            },
+            new Dictionary<int, RpcDeliveryMode> { [5] = RpcDeliveryMode.ReliableOrdered });
+
+        Task live = hub.DispatchForTest(new HubBase.RequestEnvelope(9, 5, Payload, 0, cancellable: true));
+        await started.Task;
+
+        // Bounded: the pre-fix version replaced the live state and left this dispatch waiting for the handler.
+        Task duplicate = hub.DispatchForTest(new HubBase.RequestEnvelope(9, 5, Payload, 0, cancellable: true));
+        Task refused = await Task.WhenAny(duplicate, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(duplicate, refused);
+        await duplicate;
+
+        ProcedureCallErrorMessage error = Assert.Single(session.Sent.OfType<ProcedureCallErrorMessage>());
+        Assert.Equal(9u, error.CallId);
+        Assert.Equal(RpcErrorCode.ValidationFailed, error.ErrorCode);
+        Assert.Empty(session.Sent.OfType<ProcedureCallResponseMessage>());
+
+        release.TrySetResult(true);
+        await live;
+
+        ProcedureCallResponseMessage response = Assert.Single(session.Sent.OfType<ProcedureCallResponseMessage>());
+        Assert.Equal(9u, response.CallId);
+        Assert.Equal(0, hub.InFlightRequestCount);
+    }
+
+    /// <summary>
+    /// ARCH-017: the call state used to be registered only after the authorization hook answered, so a cancel arriving
+    /// while the hook was deciding found nothing to cancel — the handler then ran with a fresh, uncancelled token and
+    /// answered as if nothing had happened.
+    /// </summary>
+    [Fact]
+    public async Task Cancel_that_arrives_during_authorization_reaches_the_handler()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        var authorizeEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseAuthorize = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int completions = 0;
+
+        hub.AuthorizeHandler = async _ =>
+        {
+            authorizeEntered.TrySetResult(true);
+            await releaseAuthorize.Task;
+            return true;
+        };
+
+        hub.PublishWithCallContextForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>
+            {
+                [4] = async _ =>
+                {
+                    // Observes the token, as the documented contract tells a handler to.
+                    await Task.Delay(TimeSpan.FromSeconds(30), hub.CurrentCallContextForTest.CancellationToken);
+                    Interlocked.Increment(ref completions);
+                    return new byte[] { 1 };
+                },
+            },
+            new Dictionary<int, RpcDeliveryMode> { [4] = RpcDeliveryMode.ReliableOrdered });
+
+        Task dispatch = hub.DispatchForTest(new HubBase.RequestEnvelope(11, 4, Payload, 0, cancellable: true));
+        await authorizeEntered.Task;
+
+        hub.OnReceiveProcedureCallCancelMessage(new ProcedureCallCancelMessage(11));
+        releaseAuthorize.TrySetResult(true);
+
+        Task settled = await Task.WhenAny(dispatch, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(dispatch, settled);
+        await dispatch;
+
+        Assert.Equal(0, Volatile.Read(ref completions));
+        ProcedureCallErrorMessage error = Assert.Single(session.Sent.OfType<ProcedureCallErrorMessage>());
+        Assert.Equal(11u, error.CallId);
+        Assert.Equal(RpcErrorCode.Cancelled, error.ErrorCode);
+        Assert.Empty(session.Sent.OfType<ProcedureCallResponseMessage>());
+        Assert.Equal(0, hub.InFlightRequestCount);
+    }
+
+    /// <summary>
+    /// ARCH-012: publishing the contract and receiving the peer's hello evaluate the same two fields. The evaluation used
+    /// to be able to see the other side's half missing on both threads and lose the check entirely, leaving a mismatched
+    /// peer connected under RejectContractMismatch. Both entry points now settle the evaluation under one gate.
+    /// </summary>
+    [Fact]
+    public async Task Contract_mismatch_is_still_rejected_under_concurrent_publish_and_hello()
+    {
+        const string contractA = "IServerProcedures:0=aaaabbbb;IClientProcedures:0=ccccdddd";
+        var mismatched = new RpcPeerHelloMessage(RpcContract.Version, (uint)RpcContract.LocalFeatures, RpcContract.ComputeHash("different"));
+
+        for (int iteration = 0; iteration < 200; iteration++)
+        {
+            var options = new RpcEndpointOptions { RejectContractMismatch = true };
+            var session = new FakeSession();
+            using var hub = new TestHub(session);
+            hub.AttachEndpointOptions(options);
+
+            using var gate = new ManualResetEventSlim(false);
+            Task publish = Task.Run(() =>
+            {
+                gate.Wait();
+                hub.PublishContractForTest(contractA);
+            });
+            Task negotiate = Task.Run(() =>
+            {
+                gate.Wait();
+                hub.OnReceivePeerHelloMessage(mismatched);
+            });
+            gate.Set();
+            await Task.WhenAll(publish, negotiate);
+
+            Assert.Equal(1, session.DisconnectCount);
+        }
+    }
+
+    /// <summary>
+    /// ARCH-012: the mismatch decision now runs under the evaluation gate but disconnects outside it, because Disconnect
+    /// raises the user's Disconnected handler — which may re-enter the hub. A handler that does gets its call served
+    /// instead of deadlocking the evaluation.
+    /// </summary>
+    [Fact]
+    public async Task Disconnected_handler_may_re_enter_the_hub_during_a_mismatch()
+    {
+        const string contractA = "IServerProcedures:0=aaaabbbb;IClientProcedures:0=ccccdddd";
+        var options = new RpcEndpointOptions { RejectContractMismatch = true };
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        hub.AttachEndpointOptions(options);
+        hub.PublishContractForTest(contractA);
+        int reentries = 0;
+        hub.Disconnected += () =>
+        {
+            // Re-enters the same evaluation path from inside the disconnect.
+            hub.PublishContractForTest(contractA);
+            Interlocked.Increment(ref reentries);
+        };
+
+        Task negotiate = Task.Run(() => hub.OnReceivePeerHelloMessage(
+            new RpcPeerHelloMessage(RpcContract.Version, (uint)RpcContract.LocalFeatures, RpcContract.ComputeHash("different"))));
+
+        Task settled = await Task.WhenAny(negotiate, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(negotiate, settled);
+        await negotiate;
+        Assert.Equal(1, Volatile.Read(ref reentries));
+        Assert.Equal(1, session.DisconnectCount);
+    }
+}
+
+/// <summary>
+/// ARCH-015: the per-call metric block reports completed/duration/active only when it also reported started. A collector
+/// that listens to some other instrument (a dashboard graph per instrument, or a listener attached mid-call) used to get a
+/// completed call with no started one, an uptime-sized duration and an active gauge that went below zero.
+/// </summary>
+[Collection(MetricsCollection.Name)]
+public class InboundCallMetricsGuardTests
+{
+    [Fact]
+    public async Task A_partial_collector_never_sees_a_completion_without_a_start()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        hub.PublishNamedForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>> { [3] = static data => Task.FromResult(data) },
+            new Dictionary<int, RpcDeliveryMode> { [3] = RpcDeliveryMode.ReliableOrdered },
+            new Dictionary<int, string> { [3] = "Echo" });
+
+        // Only the tail of the call is collected: the started counter is not listened to, so nothing reported started.
+        using var partial = new MetricCapture("rpc.calls.completed", "rpc.calls.active", "rpc.calls.duration");
+
+        await hub.DispatchForTest(new ProcedureCallRequestMessage(11u, 3, new byte[] { 1, 2 }));
+
+        Assert.Equal(0d, partial.Sum("rpc.calls.completed"));
+        Assert.Equal(0d, partial.Sum("rpc.calls.active"));
+        Assert.Equal(0d, partial.Sum("rpc.calls.duration"));
+    }
+}

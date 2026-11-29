@@ -233,8 +233,8 @@ public static class RpcClient
         {
             hub = hubFactory(channel);
 
-            // The hub never constructs options itself: the surface that accepted them attaches them here, which is
-            // what makes negotiated features readable through RpcEndpointOptions.PeerFeatures.
+            // The hub never constructs options itself: the surface that accepted them attaches them here. Negotiated
+            // features are readable per hub (hub.PeerFeatures); they are not written back to the shared options.
             if (endpointOptions is not null)
             {
                 hub.AttachEndpointOptions(endpointOptions);
@@ -265,7 +265,24 @@ public static class RpcClient
         // The connection gauge is tagged with the endpoint this client actually reached, so a failover is visible.
         string endpointTag = candidate.Host + ":" + candidate.Port;
         Shared.Observability.RpcMetrics.ConnectionsActiveDelta(1, endpointTag);
-        hub.Disconnected += () => Shared.Observability.RpcMetrics.ConnectionsActiveDelta(-1, endpointTag);
+
+        // Exactly one release per increment, whether the event fires or the session was already gone before the handler
+        // existed (hub construction and option attach take time, and Disconnected fires only once — that used to leave
+        // the gauge at +1 for a client that never connected).
+        int releaseGate = 1;
+        void ReleaseConnection()
+        {
+            if (Interlocked.Exchange(ref releaseGate, 0) != 0)
+            {
+                Shared.Observability.RpcMetrics.ConnectionsActiveDelta(-1, endpointTag);
+            }
+        }
+
+        hub.Disconnected += ReleaseConnection;
+        if (hub.IsDisconnected)
+        {
+            ReleaseConnection();
+        }
 
         return hub;
     }
