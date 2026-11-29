@@ -199,33 +199,7 @@ public sealed class F10MultiEndpointTests
         await using RpcListenHandle handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
 
         string expectedTag = "127.0.0.1:" + port;
-        long[] active = { 0 };
-        using var listener = new MeterListener
-        {
-            InstrumentPublished = static (instrument, state) =>
-            {
-                if (instrument.Meter.Name == "DRPC" && instrument.Name == "rpc.connections.active")
-                {
-                    ((MeterListener)state!).EnableMeasurementEvents(instrument);
-                }
-            }
-        };
-        listener.SetMeasurementEventCallback<long>((instrument, value, tags, state) =>
-        {
-            if (instrument.Name != "rpc.connections.active")
-            {
-                return;
-            }
-
-            foreach (KeyValuePair<string, object?> tag in tags)
-            {
-                if (tag.Key == "endpoint" && (string?)tag.Value == expectedTag)
-                {
-                    Interlocked.Add(ref active[0], value);
-                }
-            }
-        });
-        listener.Start();
+        using var gauge = new ActiveConnectionsGauge(expectedTag);
 
         var options = new RpcEndpointOptions
         {
@@ -233,12 +207,87 @@ public sealed class F10MultiEndpointTests
             Endpoints = new[] { new RpcEndpoint("127.0.0.1", port) }
         };
         E2EClientHub client = await E2EClientHub.ConnectAsync("127.0.0.1", port, options);
-        await WaitUntilAsync(() => Interlocked.Read(ref active[0]) == 1);
+        await WaitUntilAsync(() => gauge.Sum == 1);
 
         client.Dispose();
-        await WaitUntilAsync(() => Interlocked.Read(ref active[0]) == 0);
+        await WaitUntilAsync(() => gauge.Sum == 0);
 
         Assert.True(client.IsDisconnected);
+    }
+
+    /// <summary>
+    /// ARCH-016: the gauge is incremented before the hub's Disconnected handler is attached. A session that is already gone
+    /// by then used to leave the gauge at +1 for the life of the process — the event never fires twice. The connect path
+    /// now re-checks IsDisconnected and releases through the same one-shot gate, so the pair is always balanced.
+    /// </summary>
+    [Fact]
+    public async Task Client_gauge_is_released_when_the_hub_is_already_disconnected_when_returned()
+    {
+        int port = NextPort();
+        await using RpcListenHandle handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
+
+        using var gauge = new ActiveConnectionsGauge("127.0.0.1:" + port);
+
+        // The factory stands in for a peer that drops while the hub is still being assembled: the Disconnected event has
+        // already fired by the time the connect path can subscribe to it.
+        using E2EClientHub client = await RpcClient.ConnectAsync(
+            "127.0.0.1", port, Key,
+            channel =>
+            {
+                var hub = new E2EClientHub(h => HubSessionFactory.CreateRudpSession(channel, h));
+                hub.NotifyDisconnected(new System.IO.IOException("peer dropped during hub assembly"));
+                return hub;
+            });
+
+        Assert.True(client.IsDisconnected);
+        // The increment must have been recorded, and its release must have brought the sum back to zero.
+        Assert.True(gauge.Measurements > 0, "the connection gauge was never recorded — the test proved nothing");
+        Assert.Equal(0, gauge.Sum);
+    }
+
+    /// <summary>Collects rpc.connections.active for one endpoint tag: a missing release shows up as a nonzero sum.</summary>
+    sealed class ActiveConnectionsGauge : IDisposable
+    {
+        readonly MeterListener _listener;
+        readonly string _endpointTag;
+        long _sum;
+        int _measurements;
+
+        public ActiveConnectionsGauge(string endpointTag)
+        {
+            _endpointTag = endpointTag;
+            _listener = new MeterListener
+            {
+                InstrumentPublished = static (instrument, state) =>
+                {
+                    if (instrument.Meter.Name == "DRPC" && instrument.Name == "rpc.connections.active")
+                    {
+                        ((MeterListener)state!).EnableMeasurementEvents(instrument);
+                    }
+                }
+            };
+            _listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+            {
+                foreach (KeyValuePair<string, object?> tag in tags)
+                {
+                    if (tag.Key == "endpoint" && (string?)tag.Value == _endpointTag)
+                    {
+                        Interlocked.Add(ref _sum, value);
+                        Interlocked.Increment(ref _measurements);
+                        return;
+                    }
+                }
+            });
+            _listener.Start();
+        }
+
+        /// <summary>Net connection count for the tag: 0 means every increment was matched by a release.</summary>
+        public long Sum => Interlocked.Read(ref _sum);
+
+        /// <summary>How many measurements arrived — proves the instrument was actually collected.</summary>
+        public int Measurements => Volatile.Read(ref _measurements);
+
+        public void Dispose() => _listener.Dispose();
     }
 
     static async Task<T> Within<T>(Task<T> task, int timeoutMs = 8000)
