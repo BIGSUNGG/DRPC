@@ -14,7 +14,7 @@ updated: 2026-11-11
 
 ## 구현 상태 (2026-09-09)
 
-> 현행(2026-11-28): `dotnet test` **238개 통과**(생성기 100 · Shared 83 · E2E 55), 형제 스택 **MessageProtocol 3.2.2**·**Communication 2.8.0**. 아래 본문의 수치·버전은 그 시점 기록이다.
+> 현행(2026-11-29): `dotnet test DRPC.slnx -c Release` **304개 통과**(생성기 106 · Shared 126 · E2E 72, 실패·건너뜀 0), 형제 스택 **MessageProtocol 3.2.2**·**Communication 2.8.0**. 아래 본문의 수치·버전은 그 시점 기록이다.
 
 F1–F9·F11 구현 완료 + **제네릭 프로시저(F12)·**패킷 암호화(F13)**·구현 전 검증 게이트(F14)** 구현 완료**(`dotnet test DRPC.slnx` 141개 통과) — 형제 NuGet **MessageProtocol 3.1.0**(2026-09-14 채택 — KI-43 게이트 완결·CodeGenerator 의존성 전파, 와이어·공개 API 무변화; 3.0.0 파괴 변경 마이그레이션 이력·카테고리 배분표는 [[../03-Reference/Public-API|Public-API]]), **Communication.Network.RUDP.*/Communication.Shared 2.7.0**(2026-09-14 채택 — TargetHost 이름 전용 매칭 옵트인 전환[`TlsAllowNameOnlyCertificateMatch`]·2.6.0 DTLS 최적화 포함. CRC32c 무결성·흐름제어·프레임 상한·ConnectTimeout·끊김 레치 재생 + **DTLS 1.2 패킷 암호화** 채택). F10(Template)만 범위 밖.
 **`v2.1.0` 릴리스** — 태그 푸시 → run 34136624883 success, 5개 패키지 2.1.0 NuGet 업로드 확인.
@@ -80,9 +80,9 @@ RPC 호출의 실질 런타임 전부.
 
 - **Outgoing**: `RequestRPC`(응답 대기, TCS) / `SendRPC`(one-way, **CallId 고정 0**). `MaxPendingCalls`(기본 256·0=무제한) 상한 도달 시 새 호출은 fail-fast `InvalidOperationException` — 응답 불능 피어에 대한 대기 테이블 무한 적체(메모리 고갈) 방어.
 - **CallId**: `Interlocked` 단조 증가, **비재사용**. 0은 one-way 예약.
-- **타임아웃·취소**: `RpcTimeout`(기본 30s, `<= Zero`/Infinite면 무제한), Hub 공용 타이머 스캔(per-call CTS 없음). **호출별 타임아웃 정책(v2.10.0)**: `[RemoteProcedure(TimeoutMs = N)]`(양수 ms) 이 그 호출에만 예산을 적용 — 허브 기본은 그대로 두고 느린 배치 호출에만 넉넉한 상한(DRPCGEN010: 0/음수 거부, DRPCGEN011: OneWay+TimeoutMs 경고). 런타임 직접 호출은 `RequestRPC(…, TimeSpan? timeout, …)` 오버로드(null=허브 기본, 해석 동일). 왕복 호출은 선택 `CancellationToken` 수용 — 취소 시 대기 즉시 취소 완료·슬롯 반납, 늦은 응답·오류는 무시, 송신된 요청은 회수 안 함(수신측 구현은 끝까지 실행됨).
+- **타임아웃·취소**: `RpcTimeout`(기본 30s, `<= Zero`/Infinite면 무제한), Hub 공용 타이머 스캔(per-call CTS 없음). **호출별 타임아웃 정책(v2.10.0)**: `[RemoteProcedure(TimeoutMs = N)]`(양수 ms) 이 그 호출에만 예산을 적용 — 허브 기본은 그대로 두고 느린 배치 호출에만 넉넉한 상한(DRPCGEN010: 0/음수 거부, DRPCGEN011: OneWay+TimeoutMs 경고). 런타임 직접 호출은 `RequestRPC(…, TimeSpan? timeout, …)` 오버로드(null=허브 기본, 해석 동일). 왕복 호출은 선택 `CancellationToken` 수용 — 취소 시 대기 즉시 취소 완료·슬롯 반납, 늦은 응답·오류는 무시, 송신된 요청은 회수 안 함. **수신측 실행 중단 여부는 협상에 달렸다**: `Cancellation` 이 협상된 쌍(V2 요청 id 5)이면 호출측 취소가 cancel(id 6)로 도착해 수신 `CancellationToken` 을 취소하므로, 토큰을 관찰하는 구현은 즉시 끝나고 응답은 `Cancelled`(8) 오류 1회다. 협상하지 않은 쌍(V1)은 cancel 이라는 메시지 자체가 없어 수신 구현이 끝까지 실행되고 정상 응답이 나간다.
 - **Incoming**: 수신 → 비블로킹 처리 → 응답. `MaxConcurrentIncoming`(기본 32·0=무제한) 세마포어; 초과 시 요청은 `Overloaded` 오류, one-way는 drop. 호출 권한은 `AuthorizeRequestAsync` 훅(기본 전부 허용) — 거부 시 non-one-way 는 `PermissionDenied`, one-way 는 drop, 등록표 조회 전 판정으로 메서드 존재 미노출. **보장하지 않는 것**: 디스패치는 요청마다 독립 Task(fire-and-forget)라 전송이 순서를 지켜도 **실행·완료 순서를 보장하지 않는다**(순차가 필요하면 응용 계층에서 직렬화; `MaxConcurrentIncoming = 1` 은 초과분을 큐잉하지 않고 거부한다). 또 in-flight 수신은 `DrainAsync` 로만 기다린다 — `Disconnect()`·`RpcListenHandle.Dispose()` 는 종전대로 진행 중 구현의 종료를 기다리지 않는다(옵트인 드레인이 아닌 기본 동작 — [[../06-Troubleshooting/Known-Issues|Known-Issues]]).
-- **수명**: `Disconnected` 이벤트, `Disconnect()`, `IDisposable`; 끊김 시 `CancelPendingCalls`로 pending TCS 예외 완료.
+- **수명**: `Disconnected` 이벤트, `Disconnect()`, `IDisposable`; 끊김 시 `CancelPendingCalls`로 pending TCS 예외 완료. **세션 끊김은 진행 중인 수신 구현의 토큰도 취소한다** — 협상한 쌍에서 수신 `RpcCallContext.CancellationToken` 은 (1) 원격 cancel(id 6), (2) 예산 만료(`DeadlineUnixMs`), (3) 세션 끊김 중 먼저 오는 사유로 취소되고, 구현이 그 토큰을 관찰할 때만 실행이 일찍 끝난다(관찰하지 않으면 끝까지 실행 — 기본 계약은 "토큰은 취소된다"이지 "실행이 강제 중단된다"가 아니다). 끊긴 뒤이므로 응답은 전송되지 않는다. 끊김 시퀀스는 `CancelPendingCalls`(호출측 대기 실패) → 수신 in-flight 토큰 취소 → `Disconnected` 이벤트 순서다.
 
 ### 수용 기준
 
@@ -98,11 +98,16 @@ RPC 호출의 실질 런타임 전부.
 | 0 | `ProcedureCallRequestMessage` | `CallId`, `MethodId`, `ParameterData` |
 | 1 | `ProcedureCallResponseMessage` | `CallId`, `ReturnData` |
 | 2 | `ProcedureCallErrorMessage` | `CallId`, `ErrorCode`, `Message` |
+| 3 | `RpcPeerHelloMessage` | `ContractVersion`, `FeatureFlags`, `ContractHash` |
+| 4 | `RpcPeerHelloAckMessage` | `ContractVersion`, `FeatureFlags`, `ContractHash` |
+| 5 | `ProcedureCallRequestMessageV2` | `CallId`(long), `MethodId`, `ParameterData`, `DeadlineUnixMs` |
+| 6 | `ProcedureCallCancelMessage` | `CallId` |
 
 - `[Message(MessageKind.Standalone)]` 등록, MessageProtocol 직렬화.
 - `RpcErrorCode`: `Unhandled` / `UnknownMethod` / `Timeout` / `Disconnected` / `Overloaded` / `PermissionDenied`.
 - `Unhandled` 응답의 상세 문구는 `SendErrorDetails`(기본 true)로 제어 — false면 고정 문구(정보유출 방어), 서버측 Trace 는 항상 기록.
-- 원격 오류는 호출측에서 `RpcFaultException`으로 관찰.
+- **원격 오류는 호출측에서 `RpcFaultException`으로 관찰.**
+- **CallId 는 32비트다 — 요청은 64비트 필드를 실을 수 있지만 응답은 `uint` 만 담는다.** `ProcedureCallResponseMessage`/`ProcedureCallErrorMessage` 의 `CallId` 가 `uint` 이므로 수신측은 **0 ~ `uint.MaxValue` 밖의 요청 id 를 거부**하고(음수 포함) 그 피어를 끊는다 — 잘린 응답이 다른 호출의 대기표에 도착하는 것보다 연결 종료가 안전하다. 0 은 one-way 예약이라 왕복 요청에는 쓰이지 않는다. 64비트 응답 id 는 `DS_MessageProtocol` 의 배리언트 확장이 필요하므로 DRPC 단독으로는 넓힐 수 없다(교차 요구).
 - **응답·오류의 전송 방식은 요청 MethodId 에 등록된 방식(`MethodDeliveryModes`)을 따른다.**
 - **one-way 신호는 `CallId == 0`** — 수신 측 등록표로 판정하지 않는다(ADR-0002 결정 3).
 
@@ -256,7 +261,8 @@ Roslyn incremental generator. `partial` Hub + Hub 베이스 상속을 탐지해 
 
 - `Sandbox.Contracts`(계약·메시지) / `Sandbox.Server` / `Sandbox.Client`, TFM net10.0.
 - Analyzer 규칙: `MessageProtocol` 패키지 참조는 `Sandbox.Contracts` 만 한다(NuGet 기본 PrivateAssets 가 analyzers 를 전파하지 않음 → Client/Server 로 안 퍼진다). Client/Server 는 `DRPC.CodeGenerator` 를 `OutputItemType=Analyzer` 로만 참조.
-- 기본: `127.0.0.1:9050`, key `sandbox-key`. 데모 내용: 기본 ReliableOrdered 호출, `Sequenced`/`ReliableUnordered` 오버라이드, OneWay, DTO(NonId) 왕복, 양방향 역호출, 그룹 다형성(`ShoutChatLine`), 검증 게이트(`TransferGold` — F14: 통과 호출은 구현 실행, `amount <= 0`·동일 플레이어 이체는 `_Validate` false → 코드 7 거부 관찰), stdin 종료.
+- 기본: `127.0.0.1:9050`, key `sandbox-key`. 두 실행 파일 모두 `--port <n>`(1~65535, 기본 9050, 잘못된 값은 종료 코드 2)을 받으므로 한 대에서 여러 인스턴스를 띄울 수 있고 `mixed-version-check.sh` 가 케이스마다 빈 포트를 쓸 수 있다. 데모 내용: 기본 ReliableOrdered 호출, `Sequenced`/`ReliableUnordered` 오버라이드, OneWay, DTO(NonId) 왕복, 양방향 역호출, 그룹 다형성(`ShoutChatLine`), 검증 게이트(`TransferGold` — F14: 통과 호출은 구현 실행, `amount <= 0`·동일 플레이어 이체는 `_Validate` false → 코드 7 거부 관찰), stdin 종료. **stdin 이 리다이렉션되면(EOF 즉시 도달) 종료하지 않고 강제 종료될 때까지 대기한다** — 하네스·CI 가 클라이언트를 띄우기 전에 서버가 사라지는 경쟁을 없애고, stdin 을 붙잡아 두는 `sleep` 프로세스도 필요 없앤다.
+- 혼용 배포 실측(`Sandbox/mixed-version-check.sh [baseline-tag]`): 케이스마다 빈 UDP 포트를 **동적으로 할당**해 두 역할에 `--port` 로 넘기고(고정 9050 폴링·케이스 사이 `sleep` 없음), 기준 태그 트리는 임시 복사본에서 9050 리터럴·stdin 종료 형태만 바꿔 빌드한다(RPC 코드는 태그 그대로). 준비는 로그의 `RUDP listener running (...:port` 를 폴링해 확인하고, 클라이언트는 종료 코드 0 이어야 하며, 통과 케이스 수를 `passes == 2` 로 코드에서 강제한다. `baseline-tag` 가 워킹트리와 같은 커밋이고 `Source`/`Sandbox` 에 미커밋 변경도 없으면 "검사할 혼용 버전이 없다"로 **즉시 실패**한다.
 
 ## F10 — Template (`TemplateSource/`, 비배포)
 
@@ -323,6 +329,43 @@ Roslyn incremental generator. `partial` Hub + Hub 베이스 상속을 탐지해 
 
 - 생성기 형태 테스트 4건: 게이트 방출·partial 선언 동반·미구현 컴파일 실패·미지정 시 무방출(일반+제네릭 구성별).
 - E2E(실제 RUDP 루프백) 3건: 통과 시 구현 호출·false 시 구현 미호출 + 코드 7·제네릭 구성별 게이트. `dotnet test` 총 131개 통과.
+
+## 3.8 확장 — 협상·취소·관측성·다중 엔드포인트 (라운드 2 기능, 현재 구현)
+
+`v3.8.0` 의 add-only 확장 5종. 레거시(F1–F14) 명세 위에 얹히며, 기본값에서는 와이어·바이트 레이아웃이 3.7.0 과 같다.
+
+### 피어 계약·기능 협상 (hello/ack, id 3·4) — 옵트인
+
+- 생성된 `RegisterRpcHandlers()` 가 등록표를 게시한 뒤 `PublishContract(descriptor)` 를 호출한다. descriptor 는 두 계약 인터페이스의 `MethodId=시그니처해시` 를 정렬 집계한 문자열이고, 허브가 FNV-1a 64 로 16 hex 해시를 만든다(`RpcContract.Version` = 2).
+- hello 송신은 `RpcEndpointOptions.EnableFeatureNegotiation`(기본 `false`)일 때만. 기본값에서 hello 는 한 번도 나가지 않고 **ack 은 피어가 hello 를 보냈을 때만** 나간다 — 3.7.0 피어는 id 3 을 역직렬화하지 못해 세션을 스스로 끊으므로 이것이 혼용 배포 안전의 근거다(`Sandbox/mixed-version-check.sh` 가 직전 태그 트리와 양방향 실측).
+- **수신은 옵션과 무관**하다: 남이 보낸 hello 는 항상 ack 로 답하고 그 피어의 기능을 활성화한다(hello 를 보내는 빌드는 id 3·4 를 아는 신버전뿐이다).
+- 활성 기능은 양쪽 `FeatureFlags` 의 **교집합**이며 `HubBase.PeerFeatures`(허브 인스턴스 상태)로 읽는다 — 옵션 객체는 피어마다 공유되므로 협상 결과를 담지 않는다(`RpcEndpointOptions.PeerFeatures` 는 호환용으로 남아 있으나 항상 `None`).
+- 버전·해시 불일치는 호출을 막지 않는다: `rpc.peer.contract_mismatch` 카운터 + Trace 1회, `RejectContractMismatch = true` 일 때만 접속 종료(이때 ack·hello 를 보내지 않는다). 계약 게시와 hello 도착이 동시에 일어나도 비교는 **정확히 한 번** 확정된다(평가 게이트 — 두 진입점 중 늦은 쪽이 반드시 완결한다).
+
+### 취소·데드라인 예산 (V2 요청 id 5·cancel id 6)
+
+- `Cancellation`/`DeadlineBudget` 이 협상된 쌍에서만 V2 요청을 쓴다. 송신 측은 대기 종료 후 cancel 을 **최대 1회** 보낸다(중복 없음).
+- 수신 측은 수신한 `DeadlineUnixMs` 로 `CancellationTokenSource` 를 만들고 cancel 도착 시 취소한다. 예산이 이미 0 이면 구현을 실행하지 않고 `Timeout` 으로 답한다.
+- 응답은 **정확히 1회**: 피어 취소로 끝난 호출은 `Cancelled`(8), 예산 초과는 `Timeout`(와이어 코드). 슬롯은 어느 경로에서든 회수된다.
+- `CallContext = true` 허브는 `RpcCallContext`(CallId·`CancellationToken`·`Deadline`)를 AsyncLocal 로 받는다. 토큰 취소 사유는 원격 cancel, 예산 만료, 세션 끊김 셋이다.
+- **호출 id 계약**: 왕복 요청 id 범위는 `1 ~ uint.MaxValue`(0 은 one-way). 수신측은 범위를 벗어난 V2 요청을 거부하고 피어를 끊으며(응답 id 가 32비트라 잘림이 상태를 망칠 수 있다), 같은 id 가 이미 in-flight 면 두 번째 요청을 `ValidationFailed` 로 거부한다 — 살아 있는 호출의 상태·토큰·대기표는 바뀌지 않는다. 수신 상태 등록은 **권한 확인 이전**에 일어나므로, 훅이 결정하는 동안 도착한 cancel 도 구현에 전달된다.
+
+### 관측성 (`Meter("DRPC")`·`ActivitySource("DRPC")`)
+
+- 수신 디스패치가 시작·완료·오류·거절 지점에서 계측하고, 리스너가 없으면 `Enabled`/`HasListeners` 검사만 하고 끝난다(수신 경로 할당 0). 이름표·태그·카디널리티 상한은 [[../03-Reference/Observability|Observability]].
+- 부분 수집기(일부 계측기만 구독) 일관성: 시작을 보고하지 않았으면 완료·소요시간·활성 게이지도 보고하지 않는다 — 시작 없는 완료나 음수 활성 게이지가 나오지 않는다.
+
+### 다중 엔드포인트·재접속·수신자 필터
+
+- `RpcEndpointOptions.Endpoints` 후보를 순서대로 시도하고 `ReconnectPolicy.MaxAttempts`(연속 **접속 실패** 수)로 백오프한다. 성공한 커넥션은 `RpcClient.CurrentEndpoint` 로 읽는다.
+- `ReceiverFilter`(기본 `null` = 방송 불변)는 one-way 송신의 수신자 술어다. 필터 예외는 송신을 실패시키지 않고 그 수신자만 제외한다.
+
+### 수용 기준
+
+- 기본 옵션 빌드가 3.7.0 피어와 양방향 호출 성공(`mixed-version-check.sh` PASS).
+- 기본값에서 hello 전송 0회·`PeerFeatures == None`, E2E 3건이 고정한다.
+- 같은 옵션 객체를 공유하는 두 피어가 서로 다른 `PeerFeatures` 를 유지하고 옵션 값은 `None`.
+- 범위 밖 call id·중복 call id·권한 확인 중 cancel 각각을 고정하는 단위 테스트가 있다.
 
 ## 오픈 이슈
 

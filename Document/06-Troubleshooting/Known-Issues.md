@@ -73,7 +73,10 @@ methodId 만 지정하려면 **명명 인자**를 쓴다: `[RemoteProcedure(meth
   `RpcListenHandle.Dispose()`/`ListenTask` 완료(= `RpcHost.Stop`: 리스너 정지 + 피어 허브 `Dispose()`)는 종전대로 즉시 정지하고
   이미 실행 중인 `_Implementation` 의 완료를 기다리지 않는다(종전 동작 유지 — 드레인은 옵트인). 종료 시 정리할 자원
   (파일·DB 트랜잭션 등)이 있으면 `await handle.DrainAsync(timeout)` 로 먼저 기다린 뒤 `Dispose()` 한다
-  ([[../04-Guides/Production-Hardening|Production-Hardening]] §10). 호출측 취소도 수신 구현을 중단시키지 않는다(Feature-Spec F2).
+  ([[../04-Guides/Production-Hardening|Production-Hardening]] §10). **끊김·Dispose 는 in-flight 수신 토큰을 취소한다**(기다리지 않고 알리기만 함):
+  협상한 쌍에서 수신 `RpcCallContext.CancellationToken` 은 원격 cancel·예산 만료·세션 끊김으로 취소되므로, 자원 정리가 필요한 구현은
+  토큰을 관찰해야 한다. 토큰을 무시하는 구현은 종전대로 끝까지 실행된다(강제 중단은 없다 — Feature-Spec F2·3.8 확장).
+  V1(미협상) 쌍에는 cancel 메시지가 없어 호출측 취소가 수신 구현에 전달되지 않는다.
 - **one-way 수신 실패는 조용하다.** one-way 은 대기표가 없어 전송 실패·처리 예외가 호출측에 되돌아오지 않는다
   (처리 예외는 `Trace` 로만 남는다). 전달이 필요하면 one-way 를 쓰지 말 것.
 - **페이로드 와이어 포맷은 버전 간 호환을 보장하지 않는다.** DRPC 고유 flat 인코딩(ADR-0002 결정 4). 양쪽을 같은 버전으로 빌드한다.

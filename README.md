@@ -329,7 +329,7 @@ Rules that matter:
 
 ## Connection Options
 
-`RpcEndpointOptions` bundles endpoint settings (all default to unset except the finite cap): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, default `RpcEndpointOptions.DefaultMaxConnections` = 1024; 0 = unlimited, the previous behavior — sent to the transport as `int.MaxValue`, since Communication 2.8.0 reads a null cap as 1000), `EnableCrc32c`, `AllowInsecurePlaintextDefaults` (server-side; default `true` keeps keyless plaintext listeners working, `false` makes the transport refuse them), the TLS fields above, and — since round 2 — `Endpoints`, `ReconnectPolicy`, `ReceiverFilter`, `RejectContractMismatch`, `EnableFeatureNegotiation` (off by default: no hello leaves the endpoint, which is what keeps a mixed 3.7.0 fleet working), plus the read-only negotiated `PeerFeatures`. Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
+`RpcEndpointOptions` bundles endpoint settings (all default to unset except the finite cap): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, default `RpcEndpointOptions.DefaultMaxConnections` = 1024; 0 = unlimited, the previous behavior — sent to the transport as `int.MaxValue`, since Communication 2.8.0 reads a null cap as 1000), `EnableCrc32c`, `AllowInsecurePlaintextDefaults` (server-side; default `true` keeps keyless plaintext listeners working, `false` makes the transport refuse them), the TLS fields above, and — since round 2 — `Endpoints`, `ReconnectPolicy`, `ReceiverFilter`, `RejectContractMismatch`, `EnableFeatureNegotiation` (off by default: no hello leaves the endpoint, which is what keeps a mixed 3.7.0 fleet working), plus the read-only negotiated `PeerFeatures` (kept for source compatibility, always `None` since 3.8.1 — read the per-connection result from `HubBase.PeerFeatures` instead, because a server's peers share one options instance). Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
 
 For code that composes hubs manually instead of using generated wiring, `RpcClient.ConnectAsync<THub>` (with a connect-timeout overload) and `RpcHost.ListenAsync<THub>` (with a `maxConnections` overload) are the underlying helpers.
 
@@ -359,15 +359,17 @@ private partial async Task<int> WaitForCancel_Implementation(int delayMs, RpcCal
 - Receiving: a V2 request builds a `CancellationTokenSource` from the remaining budget and cancels it when the cancel message arrives. A budget that is already spent answers `Timeout` **without** running the handler.
 - Exactly one response is sent per call: a peer-cancelled call answers `Cancelled` (8), a spent budget answers `Timeout` (3). The concurrency slot is always released, so `hub.InFlightRequestCount` and `hub.PendingCallCount` return to zero.
 - Only an explicit per-call budget (attribute `TimeoutMs` or the `timeout` argument) is put on the wire. The hub-wide `RpcTimeout` stays a local decision, which keeps the default path allocation-free.
+- The receiving `CancellationToken` also fires when the **session drops** (`Disconnect()`, a dead peer, `RpcListenHandle.Dispose()`), not only on an explicit cancel or a spent budget; observe it when a handler owns files, transactions or long loops. DRPC never aborts your method — it cancels the token, and nothing can be sent after the drop, so no error frame results. An un-negotiated (V1) pair has no cancel frame at all: the caller's cancellation never reaches the handler.
+- The inbound call state is recorded **before** `AuthorizeRequestAsync` runs, so a cancel arriving while your authorization hook is deciding still reaches the handler; rejected calls are still `PermissionDenied` and counted as before.
 
 ## Peer Contract Negotiation
 
 On connect, **an endpoint that opted into negotiation** sends a `RpcPeerHelloMessage` carrying `RpcContract.Version`, a feature bitmask, and a 16-hex contract hash aggregated over every `[RemoteProcedure]` in the two declaration interfaces. The peer answers with `RpcPeerHelloAckMessage`.
 
-- Negotiation is **opt-in**: `RpcEndpointOptions.EnableFeatureNegotiation = true` (default `false`). With the default no endpoint initiates a hello, so the wire is byte-for-byte the 3.7.0 one while the peer stays quiet — a mixed deployment (a new endpoint next to a 3.7.0 peer) works in both directions, and `PeerFeatures` stays `None`. `Sandbox/mixed-version-check.sh` runs that pairing against the last release tag.
+- Negotiation is **opt-in**: `RpcEndpointOptions.EnableFeatureNegotiation = true` (default `false`). With the default no endpoint initiates a hello, so the wire is byte-for-byte the 3.7.0 one while the peer stays quiet — a mixed deployment (a new endpoint next to a 3.7.0 peer) works in both directions, and every hub's `PeerFeatures` stays `None`. `Sandbox/mixed-version-check.sh` runs that pairing against the last release tag.
 - Enable it only when every peer runs 3.8 or later. A 3.7.0 peer cannot parse message id 3 and drops the session, and that is precisely why the default sends nothing.
 - Receiving is unconditional: an endpoint answers a hello with an ack even when its own `EnableFeatureNegotiation` is `false`, and activates the shared features for that peer. Answering is always safe because only a build that knows message ids 3 and 4 sends a hello, so a 3.8 fleet can also be rolled out one side at a time — the side that keeps the default never initiates, but it does answer.
-- Features activate on the **intersection**: `RpcPeerFeatures.Cancellation` (0x1) and `RpcPeerFeatures.DeadlineBudget` (0x2). Read the result from `RpcEndpointOptions.PeerFeatures`.
+- Features activate on the **intersection**: `RpcPeerFeatures.Cancellation` (0x1) and `RpcPeerFeatures.DeadlineBudget` (0x2). Read the result from `HubBase.PeerFeatures` — the per-connection value. `RpcEndpointOptions.PeerFeatures` still compiles but stays `None` (kept for source compatibility; a single options instance is shared by every accepted peer, so it cannot hold a per-peer result).
 - A version or hash mismatch does **not** block calls: it increments `rpc.peer.contract_mismatch` and emits one trace warning. Set `RpcEndpointOptions.RejectContractMismatch = true` to refuse the connection instead — handy in tests and closed fleets.
 - Only a hub whose generated `RegisterRpcHandlers()` ran `PublishContract` has a contract to announce, so hand-composed hubs and test doubles never start negotiation on their own.
 
@@ -417,7 +419,7 @@ Remote and local failures surface as exceptions on the calling side:
 | `Disconnected` | 4 | `InvalidOperationException` on the caller — never sent on the wire. |
 | `Overloaded` | 5 | `RpcFaultException` — peer's `MaxConcurrentIncoming` exceeded, the peer is draining for shutdown, or the peer is still registering its RPC handlers (retry). |
 | `PermissionDenied` | 6 | `RpcFaultException` — peer's `AuthorizeRequestAsync` hook denied the call. |
-| `ValidationFailed` | 7 | `RpcFaultException` — peer's `_Validate` gate rejected the call. |
+| `ValidationFailed` | 7 | `RpcFaultException` — peer's `_Validate` gate rejected the call, or the inbound call id is already in flight. |
 | `Cancelled` | 8 | `RpcFaultException` — the peer cancelled the in-flight call (round 2 cancel propagation). A deadline that was already spent answers `Timeout` (3) instead. |
 
 ```csharp
@@ -430,6 +432,8 @@ catch (RpcFaultException fault) when (fault.ErrorCode == RpcErrorCode.Validation
     Console.WriteLine($"rejected: {fault.Message}");   // CallId and original message available
 }
 ```
+
+**Inbound call ids are bounded by the 32-bit response field.** A V2 request (`ProcedureCallRequestMessageV2`, `CallId` is a `long`) must use an id in `1..uint.MaxValue` (`0` marks one-way). An out-of-range id disconnects the peer instead of running the method, because a truncated response id could complete another caller's pending call; DRPC's own sender never produces one. This only matters for a hand-written sender or a MessageProtocol-level peer, and lifting the limit needs a 64-bit response-id variant in `DS_MessageProtocol`.
 
 ## Hub Runtime Knobs
 

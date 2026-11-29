@@ -8,6 +8,23 @@ updated: 2026-11-29
 
 # Changelog
 
+## 2026-11-29 — 라운드 3 수렴 수정: ARCH 10건 (수신 취소·id 검증·관측성·혼용 하네스)
+
+라운드 3 수렴 감사(`.pi-glla/audit-loop/round-3/findings.md`)의 수정 대상 10건(RPC-ARCH-009·010·011·012·013·014·015·016·017·021)을 처리했다. 브랜치 `audit/round3`, 커밋 접두 `fix(RPC)-ARCH-0xx:`. 기록 전용 3건(ARCH-018·019·020)과 PERF P3 는 설계대로 손대지 않았다.
+
+- **ARCH-010 (S1) — 세션 끊김이 인바운드 토큰을 취소한다** — `RaiseDisconnected()` 가 `_inFlightCalls` 를 순회해 각 `CallState.Source` 를 취소한다(`CancelInFlightIncomingCalls`, `RemoteCancelled` 도 1 로). `RpcCallContext.CancellationToken` XML 이 약속하던 3트리거(호출자 취소·데드라인·세션 끊김)가 이제 실제와 일치하며, 죽은 피어의 핸들러가 `MaxConcurrentIncoming` 슬롯을 쥔 채 계속 도는 상태가 사라진다. DRPC 는 여전히 사용자 메서드를 강제 중단하지 않는다 — 토큰을 취소할 뿐이고, 끊김 뒤에는 보낼 수 있는 오류 프레임도 없다. V1(미협상) 쌍에는 cancel 프레임 자체가 없다.
+- **ARCH-014 (S1) — 인바운드 호출 등록이 원자적** — `_inFlightCalls[callId] = state` 인덱서 대입을 `TryAdd` 로 바꾸고, 중복 id 는 핸들러를 실행하지 않고 `ValidationFailed`(7)로 즉시 거절한다(`rpc.calls.dropped{reason=duplicate_call_id}`). `EndInboundCall` 은 키가 아니라 **인스턴스**(`KeyValuePair`)로 제거하므로 뒤에 등록된 다른 호출의 `CallState` 를 지우거나 취소를 오배송하지 않는다.
+- **ARCH-012 (S1) — 계약 비교가 인터리빙에서 사라지지 않는다** — `_contractHash` 를 volatile 로 쓰고, 버전·해시 비교와 `_contractEvaluated` 확정을 `_contractGate` 락 안에서 수행한다. 각 측이 게이트 진입 전에 자기 값을 쓰므로 늦게 들어간 쪽은 반드시 둘 다 본다(이전에는 두 읽기가 각자 상대 쓰기를 놓치면 `_contractEvaluated` 없이 조기 반환). 거부(`Disconnect()`)는 사용자 핸들러를 호출하므로 락 밖에서 한다.
+- **ARCH-013 (S2) — 인바운드 `CallId` 범위 검증** — V2 요청의 `CallId`(long)가 `0..uint.MaxValue` 를 벗어나면 메서드를 실행하지 않고 피어 세션을 끊는다(`FitsResponseCallId`, `rpc.calls.dropped{reason=invalid_call_id}`). 응답 `ResponseCallId` 는 32비트 필드이므로 2^32 이상 id 는 다른 호출의 대기를 완료시킬 수 있었다. 한계는 XML·README·Feature-Spec 에 명시했고, 한계 자체를 없애려면 `DS_MessageProtocol` 에 64비트 응답 id 배리언트가 필요하다(교차요구, 이번 라운드 범위 밖).
+- **ARCH-011 (S2) — `PeerFeatures` 는 허브(연결 단위) 상태** — `AttachEndpointOptions`/`Negotiate` 가 더 이상 공유 `RpcEndpointOptions` 인스턴스에 협상 결과를 쓰지 않는다. 속성은 소스 호환을 위해 그대로 두되(`internal set` 유지, 공개 API 변경 0) 항상 `None` 이며, XML·README·SKILL·Configuration·Public-API 가 `HubBase.PeerFeatures` 를 단일 진실로 안내한다(서버는 피어 N개가 옵션 1개를 공유하므로 "마지막 hello 를 보낸 피어" 값이 남아 거짓이 됐다).
+- **ARCH-017 (S2) — 인바운드 등록을 권한 확인 앞으로** — `BeginInboundCall` 을 `await AuthorizeRequestAsync` 이전으로 옮겨, 비동기 인증이 진행되는 창에 도착한 취소가 핸들러 토큰에 도달한다. 거절 경로(`PermissionDenied`)의 의미·카운터는 그대로이고, 조기 반환은 `finally` 가 등록을 정리한다.
+- **ARCH-015 (S2) — 부분 리스너에서 완료만 계수되지 않는다** — 시작 계측이 실행된 경우에만(`metricsOn`) 완료·오류·active 게이지를 기록한다. `rpc.calls.completed` 만 구독한 수집기에서 `duration` 이 가동 시간으로, `calls.active` 가 음수로 가던 문제가 사라졌다.
+- **ARCH-016 (S2) — 클라이언트 연결 게이지 누수** — 구독 직후 `hub.IsDisconnected` 를 재확인하고, 증가·감소를 `Interlocked` 1회 게이트(`ReleaseConnection`)로 묶어 정확히 한 번만 감소한다(구독 창에서 끊긴 연결이 +1 로 남지 않는다).
+- **ARCH-021 (S2) — 혼용 하네스의 거짓 PASS·고정 포트·유기 프로세스 제거** — `Sandbox/mixed-version-check.sh` 가 케이스마다 빈 UDP 포트를 동적으로 잡아 두 역할에 `--port` 로 넘기고(고정 9050·케이스 사이 `sleep 1` 제거), TFM 을 csproj 에서 유도하며, 클라이언트 종료 코드 0 을 요구하고, 통과 케이스 수를 `passes == 2` 로 코드에서 강제한다. `baseline-tag` 가 워킹트리와 같은 커밋이고 `Source`/`Sandbox` 변경도 없으면 "검사할 혼용 버전이 없다"로 즉시 실패한다. 기준 태그 트리는 임시 복사본에서 9050 리터럴과 stdin 종료 형태만 패치하고 RPC 코드는 태그 그대로 둔다(형태가 다르면 `fail` — 조용한 통과 없음). `<(sleep 600)`·FIFO 로 stdin 을 붙잡던 방식은 없앴다: Sandbox 서버/클라이언트가 `--port` 를 받고, **stdin 이 리다이렉션되면 서버는 강제 종료될 때까지 대기**하므로 하네스는 `</dev/null` 로 띄우고 유기 프로세스가 남지 않는다.
+- **ARCH-009 (S2) — 릴리스 문서가 3.8.0 표면과 일치** — `Feature-Spec.md` 에 3.8 확장 절(협상·취소/데드라인·관측성·다중 엔드포인트·수용 기준)을 추가하고, 메시지 표에 id 3·4·5·6, 32비트 `CallId` 한계, "협상된 쌍에서만 취소가 전달된다"를 명시했다(종전 "수신측 구현은 끝까지 실행됨" 문장은 오해를 낳는 서술이라 정정). `Known-Issues.md` 의 "호출측 취소도 수신 구현을 중단시키지 않는다" 항목도 실제 동작(토큰 취소, 관측 필요, V1 은 미전달)에 맞게 고쳤다.
+- **회귀 그물** — `Test/DRPC.Shared.Tests/InboundCallLifecycleTests.cs` 신규 9건(세션 끊김 취소·32비트 경계·중복 id·인증 중 취소·계약 경합 200회·불일치 거부 중 재진입·부분 수집기), `PeerContractNegotiationTests.Two_peers_sharing_one_options_instance_each_keep_their_own_negotiated_features`. 5개 프로브(010·013·014·015·017)는 수정 되돌림 상태에서 새 테스트가 실패함을 확인했고, 012 스트레스 테스트는 x86/x64 TSO 때문에 되돌려도 통과한다(약한 메모리 모델·ARM 대상 결함이라 결정적 재현이 어렵다 — 보고서에 명시).
+- **게이트** — `dotnet build DRPC.slnx -c Release --no-incremental` 경고 0/오류 0, `dotnet test DRPC.slnx -c Release --no-build` **304 통과**(106 생성기 / 126 단위 / 72 E2E)·실패 0·건너뜀 0, `Sandbox/mixed-version-check.sh` PASS(동적 포트, `v3.7.0` 양방향).
+
 ## 3.8.0 — 2026-11-29 릴리스 (Round 2 기능 추가)
 
 `v3.8.0` 태그로 게시. 라운드 2 기능 4종을 add-only 로 넣었다: **F04** 피어 계약·기능 협상(hello/ack id 3·4, `RpcEndpointOptions.EnableFeatureNegotiation` 기본 `false` — 기본값에서는 hello 를 한 번도 보내지 않아 3.7.0 피어와 혼용 배포 안전), **F02** 취소·데드라인 예산 전파(V2 요청 id 5·취소 id 6·`RpcCallContext` 옵트인), **F01** 관측성(`Meter("DRPC")`·`ActivitySource("DRPC")`, 리스너 없으면 계측 비용 0), **F10** 다중 엔드포인트 후보 순회·재접속 정책(`ReconnectPolicy.MaxAttempts` = 연속 실패 수)·`CurrentEndpoint`, **F11** 수신자 필터 훅(`RpcEndpointOptions.ReceiverFilter`, 기본 null = 방송 불변).

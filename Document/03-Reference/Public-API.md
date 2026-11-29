@@ -118,7 +118,7 @@ public abstract class ServerHub<TSPD, TCPD> : HubBase<TSPD, TCPD> { /* 위와 �
 | `protected Task ProcessRequestAsync(ProcedureCallRequestMessage message)` | 수신 요청 디스패치(예외 방화벽 포함). 테스트 이중 관측용 시임 — 사용자 코드 직접 호출 비대상(생성 스텁도 호출하지 않는다) |
 | `protected void SetMethodTable(Dictionary<int, Func<byte[], Task<byte[]>>> methodCallActions, Dictionary<int, RpcDeliveryMode> methodDeliveryModes)` | 생성된 수신 등록표(`MethodCallActions`/`MethodDeliveryModes`)를 **한 단계로 게시** — 완성된 표로 교체(병합 아님)하므로 수신 스레드가 부분 구축 상태를 관측하지 않는다. 생성 `RegisterRpcHandlers()` 가 호출. null 인자는 `ArgumentNullException` |
 | `long ConnectionId { get; }` | 이 허브가 나타내는 연결 id — 허브 하나가 세션 하나를 소유하므로 서버에서는 피어 연결, 클라이언트에서는 자기 연결이다. 프로세스 로컬 단조 증가, 수명 동안 불변, 0 미사용. 수신자 필터의 첫 인자(R2-F11) |
-| `void AttachEndpointOptions(RpcEndpointOptions endpointOptions)` | 옵션을 허브에 붙이는 런타임 배선 — 생성된 `ConnectAsync`/`ListenAsync` 가 허브 생성 직후 호출한다. 수동 조립에서만 직접 호출 필요. `PeerFeatures` 를 채우고 수신자 필터를 등록하며, `EnableFeatureNegotiation` 이 켜져 있고 계약이 이미 게시됐으면 보류된 hello 를 송신한다(null 이면 `ArgumentNullException`) |
+| `void AttachEndpointOptions(RpcEndpointOptions endpointOptions)` | 옵션을 허브에 붙이는 런타임 배선 — 생성된 `ConnectAsync`/`ListenAsync` 가 허브 생성 직후 호출한다. 수동 조립에서만 직접 호출 필요. 수신자 필터를 등록하고 `EnableFeatureNegotiation` 이 켜져 있고 계약이 이미 게시됐으면 보류된 hello 를 송신한다(null 이면 `ArgumentNullException`). **`PeerFeatures` 는 더 이상 여기서 쓰지 않는다** — 협상 결과는 허브 상태(`HubBase.PeerFeatures`)뿐이다 |
 | `protected void PublishContract(string contractDescriptor)` | 이 허브의 계약 선언과 피어 hello(id 3) 송신 — 단 `EnableFeatureNegotiation` 이 켜졌을 때만. 생성 `RegisterRpcHandlers()` 가 호출. 호출하지 않는 허브는 구버전 피어와 동일하게 동작(hello 없음 = 스스로는 협상하지 않음) |
 | `protected void PublishMethodTable(Dictionary<int, Func<byte[], Task<byte[]>>> actions, Dictionary<int, RpcDeliveryMode> modes, Dictionary<int, string>? methodNames, bool usesCallContext)` | `SetMethodTable` 의 확장 게시 — 메서드 이름표(메트릭 `method` 태그)와 `RpcCallContext` 사용 여부를 함께 게시한다. 생성 코드 전용 |
 | `protected bool ShouldSendToPeer(string methodName)` | 생성된 one-way 스텁이 호출하는 수신자 판정. 필터 없으면 항상 true(동작 불변) |
@@ -198,7 +198,8 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | `RpcPeerFeatures` · `RpcContract.LocalFeatures` | 기능 비트 — `Cancellation`(0x1), `DeadlineBudget`(0x2) |
 | `RpcContract.ComputeHash(string)` | 16 hex 계약 해시(FNV-1a 64) |
 | `RpcEndpointOptions.EnableFeatureNegotiation` | **기본 `false`** = hello 를 한 번도 보내지 않는다(ack 은 피어가 hello 를 보냈을 때만 나간다 — 3.7.0 피어와 혼용 배포 안전). `true` 면 `PublishContract`/`AttachEndpointOptions` 시점에 hello 를 보내고 ack 를 기다린다. 활성화는 모든 피어가 3.8 이상일 때만 |
-| `RpcEndpointOptions.PeerFeatures` | 협상 결과(양쪽 교집합). 협상 전·미수신이면 `None`. 수신한 hello 에는 옵션과 무관하게 ack 로 답하고 그 피어에 대해 기능을 활성화한다 |
+| `RpcEndpointOptions.PeerFeatures` | **사용 중지(호환용)** — 항상 `None`. `internal set` 만 남아 있어 외부에서 쓸 수 없고 허브도 쓰지 않는다. 협상 결과는 `HubBase.PeerFeatures` 로 읽는다 — 허브는 연결 단위 상태이므로 공유 옵션 인스턴스로는 표현할 수 없다(서버 피어 N개가 하나의 옵션을 공유한다). 수신한 hello 에는 옵션과 무관하게 ack 로 답하고 그 피어에 대해 기능을 활성화한다 |
+| `HubBase.PeerFeatures` | 그 연결의 협상 결과(양쪽 교집합). 협상 전·미수신·미협상이면 `None`. 서버는 피어 허브마다 따로 갖는다 |
 | `RpcEndpointOptions.RejectContractMismatch` | 기본 `false` = 버전·해시 불일치여도 **호출 허용** + `rpc.peer.contract_mismatch` 카운터 + Trace 경고 1회. `true` 면 불일치 시 접속을 끊는다 |
 | `IHubBase.OnReceivePeerHelloMessage/…AckMessage` | 새 수신 진입점 — 빈 본문 DIM 이라 기존 구현체 수정 불필요 |
 

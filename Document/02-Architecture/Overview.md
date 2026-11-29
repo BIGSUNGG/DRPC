@@ -88,7 +88,7 @@ DRPC.Shared  HubBase ── ISession.SendAsync(msg, RudpSendOptions) ──▶ C
 
 ## 라운드 2 확장 (F04·F02·F01·F10·F11)
 
-**계약 협상 (F04) — 옵트인** — 생성된 `RegisterRpcHandlers()` 는 등록표 게시 직후 `PublishContract(descriptor)` 를 호출한다. descriptor 는 두 계약 선언 인터페이스 전체의 `MethodId=시그니처해시` 를 정렬 집계한 문자열이고, 허브가 이를 FNV-1a 64 로 16 hex 해시로 만든다. hello(`RpcPeerHelloMessage`, id 3) 송신은 **`RpcEndpointOptions.EnableFeatureNegotiation`(기본 `false`)이 켜졌을 때만** 일어난다. 기본값에서는 hello 를 와이어에 한 번도 보내지 않고(ack 은 피어가 hello 를 보냈을 때만 나간다) `PeerFeatures` 는 `None` 이며 V1 경로·바이트 레이아웃이 3.7.0 과 같다 — 구버전 피어는 id 3 을 역직렬화하지 못해 세션을 스스로 끊으므로, 혼용 배포 안전이 기본값의 존재 이유다(스크립트: `Sandbox/mixed-version-check.sh`, 직전 태그 트리와 양방향 실측). **수신은 옵션과 무관**하다: 남이 보낸 hello 는 항상 `RpcPeerHelloAckMessage`(id 4)로 답하고 그 피어에 대해 기능을 활성화한다(hello 를 보내는 빌드는 id 3·4 를 아는 신버전뿐이라 수신은 안전하다). 양쪽 `FeatureFlags` 의 **교집합**만 활성화되고 `RpcEndpointOptions.PeerFeatures` 로 읽힌다. 버전·해시 불일치는 호출을 막지 않고 카운터(`rpc.peer.contract_mismatch`)와 Trace 1회로만 남기며, `RejectContractMismatch = true` 일 때만 접속을 끊는다(이때 ack 도 hello 도 보내지 않는다 — 거부 후 전송 금지). 계약 게시 전에 도착한 hello 는 평가를 확정하지 않고, 게시가 버전·해시 비교를 완성한다. 옵션은 커넥션 쪽에서 허브가 `PublishContract` 를 이미 실행한 뒤 `AttachEndpointOptions` 로 도착하므로, `AttachEndpointOptions` 가 보류된 hello 를 대신 송신한다(반대 순서면 `PublishContract` 가 보낸다).
+**계약 협상 (F04) — 옵트인** — 생성된 `RegisterRpcHandlers()` 는 등록표 게시 직후 `PublishContract(descriptor)` 를 호출한다. descriptor 는 두 계약 선언 인터페이스 전체의 `MethodId=시그니처해시` 를 정렬 집계한 문자열이고, 허브가 이를 FNV-1a 64 로 16 hex 해시로 만든다. hello(`RpcPeerHelloMessage`, id 3) 송신은 **`RpcEndpointOptions.EnableFeatureNegotiation`(기본 `false`)이 켜졌을 때만** 일어난다. 기본값에서는 hello 를 와이어에 한 번도 보내지 않고(ack 은 피어가 hello 를 보냈을 때만 나간다) `PeerFeatures` 는 `None` 이며 V1 경로·바이트 레이아웃이 3.7.0 과 같다 — 구버전 피어는 id 3 을 역직렬화하지 못해 세션을 스스로 끊으므로, 혼용 배포 안전이 기본값의 존재 이유다(스크립트: `Sandbox/mixed-version-check.sh`, 직전 태그 트리와 양방향 실측). **수신은 옵션과 무관**하다: 남이 보낸 hello 는 항상 `RpcPeerHelloAckMessage`(id 4)로 답하고 그 피어에 대해 기능을 활성화한다(hello 를 보내는 빌드는 id 3·4 를 아는 신버전뿐이라 수신은 안전하다). 양쪽 `FeatureFlags` 의 **교집합**만 활성화되고 **`HubBase.PeerFeatures`**(허브 = 연결 단위 상태)로 읽힌다 — `RpcEndpointOptions.PeerFeatures` 는 3.8.0 소비자 소스 호환을 위해 속성만 남아 있고 허브가 더 이상 쓰지 않으므로 항상 `None` 이다(서버는 피어마다 하나의 공유 옵션 인스턴스를 쓰므로 거기에 협상 결과를 쓰면 "마지막 hello 를 보낸 피어" 값이 남아 다른 피어·서버 관점에서 거짓이 된다). 버전·해시 불일치는 호출을 막지 않고 카운터(`rpc.peer.contract_mismatch`)와 Trace 1회로만 남기며, `RejectContractMismatch = true` 일 때만 접속을 끊는다(이때 ack 도 hello 도 보내지 않는다 — 거부 후 전송 금지). 계약 게시 전에 도착한 hello 는 평가를 확정하지 않고, 게시가 버전·해시 비교를 완성한다. 옵션은 커넥션 쪽에서 허브가 `PublishContract` 를 이미 실행한 뒤 `AttachEndpointOptions` 로 도착하므로, `AttachEndpointOptions` 가 보류된 hello 를 대신 송신한다(반대 순서면 `PublishContract` 가 보낸다).
 
 **취소·예산 (F02)** — `Cancellation`/`DeadlineBudget` 이 협상된 쌍에서만 V2 요청(id 5)을 쓴다. 송신 측은 로컬 대기를 먼저 끝낸 뒤 cancel(id 6)을 **1회** 보낸다(PendingCall 제거가 코얼레싱 지점이라 중복 전송이 없다). 수신 측은 `DeadlineUnixMs` 로 `CancellationTokenSource` 를 만들고 cancel 도착 시 취소한다. 예산이 이미 0 이면 핸들러를 실행하지 않고 `Timeout` 으로 답한다. 응답은 **정확히 1회** — 피어 취소로 끝난 호출은 `Cancelled`(8) 오류이고 슬롯은 반드시 회수된다. 핸들러는 `CallContext = true` 로 `RpcCallContext` 를 받는데, 이 값은 디스패치 델리게이트 시그니처를 바꾸지 않기 위해 AsyncLocal 주변 컨텍스트로 전달된다.
 
@@ -97,6 +97,19 @@ DRPC.Shared  HubBase ── ISession.SendAsync(msg, RudpSendOptions) ──▶ C
 **장애 조치 (F10)** — 클라이언트가 후보 목록을 순서대로 시도하고, 전부 실패하면 `ReconnectPolicy.NextDelay` 로 대기 후 반복한다. 와이어 무변경, 재시도 루프는 DRPC 소유.
 
 **수신자 필터 (F11)** — one-way 송신 직전 `ReceiverFilter` 판정. 기본 `null` 은 기존 브로드캐스트와 완전히 동일하고, 판정은 페이로드 직렬화 이전에 이뤄진다.
+
+## 라운드 3 수렴 (감사 후속 — 계약·수명 경계)
+
+라운드 2 확장의 구멍 7건을 코드로 메웠고 공개 표면은 그대로다(add-only 유지, 옵션 속성 삭제 0).
+
+- **수신 상태 수명** — in-flight 등록이 **권한 확인 이전**으로 올라갔다(`RequestEnvelope` 단위). 그래서 `AuthorizeRequestAsync` 가 결정하는 동안 도착한 cancel(id 6)도 핸들러 토큰에 전달된다. 등록·해제는 인스턴스 단위(`ConcurrentDictionary` 의 `TryAdd` + `ICollection.Remove(KVP)`)이므로 같은 CallId 의 두 번째 요청은 `ValidationFailed` 로 거부되고 살아 있는 호출의 상태·토큰을 건드리지 않는다.
+- **끊김 = 토큰 취소** — `Disconnect()`·`NotifyDisconnected` 가 pending 대기표를 실패시키는 것에 더해 in-flight 수신 토큰을 모두 취소한다(`RemoteCancelled` 표시 → `CancellationTokenSource.Cancel()`, 남은 예외는 삼킨다). 기다리지 않으므로 `Dispose` 지연은 늘지 않는다.
+- **호출 id 경계** — 응답의 `CallId` 는 32비트(`uint`)라 수신측이 0..`uint.MaxValue` 밖의 V2 요청 id 를 거부하고 그 피어를 끊는다(잘린 응답이 다른 대기표를 완료시키는 사고 방지). 경계값 `uint.MaxValue` 는 정상 처리된다.
+- **계약 평가 게이트** — `PublishContract` 와 hello 수신이 동시에 들어와도 `lock (_contractGate)` 안에서 모든 쓰기·비교·`_contractEvaluated=1` 이 일어나므로, 두 진입점 중 늦은 쪽이 반드시 결론을 남긴다. `Disconnect()` 는 락 밖에서 호출해 사용자 `Disconnected` 핸들러가 허브를 다시 만져도 교착이 없다.
+- **계측 일관성** — "시작을 보고했을 때만 완료·소요시간·활성 게이지를 보고한다" 는 지역 불리언으로 강제된다(부분 수집기에서 시작 없는 완료·업타임 소요·음수 활성 게이지가 나오지 않는다).
+- **클라이언트 연결 게이지** — 구독 직후 `IsDisconnected` 를 재확인하고 `Interlocked` 게이트로 −1 을 정확히 한 번만 적용해, 구독 전에 끊긴 커넥션이 게이지를 영구 +1 로 남기지 않는다.
+- **`PeerFeatures` 정본** — 허브 상태만 정본이다(위 문단). 옵션 속성은 호환용이며 항상 `None`.
+- **혼용 배포 스크립트** — `Sandbox/mixed-version-check.sh` 가 빈 UDP 포트를 동적으로 골라 두 트리에 `--port` 로 넘기고(직전 태그 트리는 임시 사본에서 포트 리터럴만 치환), 로그·종료코드 폴링으로 준비를 기다리며, 기준 태그가 워킹트리와 같은 빌드면 거부하고, 통과 건수를 코드로 강제한다(`== 2`). 고정 포트·`sleep` 경쟁·유출된 stdin 홀더가 없어졌다.
 
 ## 관련
 
