@@ -445,6 +445,7 @@ var options = new RpcEndpointOptions
 - Budget belongs to the call: time spent disconnected still counts down, and a call that expired meanwhile fails with `TimeoutException` instead of being replayed.
 - Giving up (`AbandonSessionResume`) fails the remaining calls with `SessionLost` and raises `Disconnected` once. An explicit `Disconnect()` always wins over resume.
 - Contract and identity are per connection: a resumed session renegotiates both from scratch.
+- A replay waits for that handshake: it goes out only after contract, features and identity are renegotiated, so a `RequirePeerIdentity` listener never sees an early replay (`PermissionDenied`). The replay also keeps the wire deadline the first attempt carried, so the remaining budget survives the reconnect instead of resetting.
 
 ## Error Model
 

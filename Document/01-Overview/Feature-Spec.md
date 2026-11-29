@@ -391,6 +391,8 @@ Roslyn incremental generator. `partial` Hub + Hub 베이스 상속을 탐지해 
 - 재개 중에는 `Disconnected` 가 즉시 울리지 않는다(성공: 계속, 포기: `SessionLost` + `Disconnected` **1회**). 재개를 켜지 않은 허브는 지금처럼 즉시 `Disconnected` 다. 명시적 `Disconnect()` 는 재개보다 우선한다(터미널).
 - 예산은 호출에 속한다: 끊긴 시간이 예산을 되돌려주지 않고, 재전송은 남은 데드라인으로 V2 요청을 다시 만든다. 끊긴 동안 만료된 호출은 재전송 대신 `TimeoutException` 이다.
 - 재전송은 **같은 callId**·최초 레이아웃(V1/V2)을 유지하고, 새 세션에서 계약·기능·신원을 처음부터 다시 협상한다.
+- 재전송은 **협상이 끝난 뒤에** 나간다. 재개 직후 바로 쏘면 신원을 요구하는 리스너(`RequirePeerIdentity`)가 아직 검증 전인 요청을 `PermissionDenied`(6)로 거부한다 — 그래서 재개는 hello 만 보내고, 계약·기능·신원 협상이 끝나는 시점에 대기 호출을 풀어 놓는다.
+- 재전송이 싣는 예산은 **그 호출이 처음 실었던 와이어 데드라인**이다(제1 시도가 데드라인을 실었는지 `ResendDescriptor` 에 기록). 재협상 결과를 다시 읽지 않으므로, 새 세션의 기능 교집합이 달라도 남은 예산이 0 으로 사라지거나 되살아나지 않는다.
 - 관측: `rpc.connections.active` 는 상태 전이로 이동한다(재개 성공 재증가·포기 시 감소), 검증 안 된 신원 거부는 `rpc.requests.dropped`(`identity_unverified`), 재전송 실패는 `rpc.calls.failed`(`resend_failed`)로 보인다.
 - 구버전 공존: 옵션을 쓰지 않으면 재개 경로는 존재하지 않는다 — 재전송 사전조차 할당되지 않아 요청 경로에 추가 할당이 없다.
 

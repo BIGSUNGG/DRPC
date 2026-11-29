@@ -190,6 +190,142 @@ public class SessionResumeTests
         Assert.True(resumable.IsSessionResumeEnabled);
     }
 
+    /// <summary>
+    /// B1: identity and resume together. The replay waits for the new session's handshake, so the identity frame reaches
+    /// the peer before the resent request. Resending from <see cref="HubBase.ReattachSession"/> put the request first and a
+    /// listener that requires peer identity refused it with <c>PermissionDenied</c> — the last assertion of this test is
+    /// that listener, fed exactly the frames the client produced.
+    /// </summary>
+    [Fact]
+    public async Task A_resent_call_follows_the_renegotiated_identity_instead_of_racing_it()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        hub.AttachEndpointOptions(new RpcEndpointOptions
+        {
+            EnableFeatureNegotiation = true,
+            PeerIdentity = new RpcPeerIdentityOptions { PeerId = "client-1" },
+            SessionResume = new RpcSessionResumeOptions
+            {
+                Mode = RpcSessionResumeMode.ResendIdempotent,
+                IsIdempotent = (_, methodId) => methodId == 1,
+            },
+        });
+        hub.PublishContractForTest(ContractDescriptor);
+        hub.OnReceivePeerHelloAckMessage(new RpcPeerHelloAckMessage(
+            RpcContract.Version, (uint)RpcContract.LocalFeatures, ContractDescriptor));
+
+        Task<byte[]> call = hub.RequestRPC(1, new byte[] { 4 }, RpcDeliveryMode.ReliableOrdered);
+
+        DropSession(hub);
+        await WaitAsync(() => !call.IsCompleted);
+
+        // Nothing but the hello goes out on the new session: identity is not negotiated yet, so no request may precede it.
+        var next = new FakeSession();
+        hub.ReattachSession(next);
+        Assert.Equal(new[] { "hello" }, NegotiationFrames(next.Sent));
+        Assert.False(call.IsCompleted);
+
+        hub.OnReceivePeerHelloAckMessage(new RpcPeerHelloAckMessage(
+            RpcContract.Version, (uint)RpcContract.LocalFeatures, ContractDescriptor));
+
+        // The resend is behind the handshake, not in front of it.
+        Assert.Equal(new[] { "hello", "identity", "request" }, NegotiationFrames(next.Sent));
+
+        var resent = next.Sent.OfType<ProcedureCallRequestMessageV2>().Single();
+
+        // The listener sees the same order and accepts the call: identity verified, response back, no refusal.
+        var listenerSession = new FakeSession();
+        using var listener = new TestHub(listenerSession);
+        listener.AttachEndpointOptions(new RpcEndpointOptions
+        {
+            EnableFeatureNegotiation = true,
+            PeerIdentity = new RpcPeerIdentityOptions { RequirePeerIdentity = true },
+        });
+        listener.PublishContractForTest(ContractDescriptor);
+        listener.Register(1, _ => Task.FromResult(new byte[] { 8 }));
+
+        listener.OnReceivePeerHelloMessage(next.Sent.OfType<RpcPeerHelloMessage>().Single());
+        listener.OnReceivePeerIdentityMessage(next.Sent.OfType<RpcPeerIdentityMessage>().Single());
+        listener.OnReceiveRPCRequestMessage(resent);
+
+        await WaitAsync(() => listenerSession.Sent.Any(message => message is ProcedureCallResponseMessage or ProcedureCallErrorMessage));
+        Assert.DoesNotContain(listenerSession.Sent, message => message is ProcedureCallErrorMessage);
+
+        hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage((uint)resent.CallId, new byte[] { 8 }));
+        Assert.Equal(new byte[] { 8 }, await call);
+    }
+
+    /// <summary>
+    /// B2: the resend keeps the wire deadline the first attempt carried. The descriptor records whether the request was
+    /// sent with one, because the new session's own verdict may differ — here it comes back without the budget feature
+    /// (a reconnect onto a node that does not advertise it), and the call's budget still travels with the call
+    /// (ADR-0007 decision 10). Reading the feature bit again at resend time stamped <c>DeadlineUnixMs = 0</c>.
+    /// </summary>
+    [Fact]
+    public async Task A_resent_call_keeps_its_remaining_wire_deadline()
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        hub.AttachEndpointOptions(new RpcEndpointOptions
+        {
+            EnableFeatureNegotiation = true,
+            SessionResume = new RpcSessionResumeOptions
+            {
+                Mode = RpcSessionResumeMode.ResendIdempotent,
+                IsIdempotent = (_, _) => true,
+            },
+        });
+        hub.PublishContractForTest(ContractDescriptor);
+        hub.OnReceivePeerHelloAckMessage(new RpcPeerHelloAckMessage(
+            RpcContract.Version, (uint)RpcContract.LocalFeatures, ContractDescriptor));
+
+        Task<byte[]> call = hub.RequestRPC(1, new byte[] { 4 }, RpcDeliveryMode.ReliableOrdered, TimeSpan.FromSeconds(30));
+        var original = session.Sent.OfType<ProcedureCallRequestMessageV2>().Single();
+        Assert.True(original.DeadlineUnixMs > 0);
+
+        DropSession(hub);
+        var next = new FakeSession();
+        hub.ReattachSession(next);
+
+        // The new session negotiates its own features — without the budget one this time.
+        hub.OnReceivePeerHelloAckMessage(new RpcPeerHelloAckMessage(
+            RpcContract.Version, (uint)RpcPeerFeatures.Cancellation, ContractDescriptor));
+        Assert.Equal(RpcPeerFeatures.Cancellation, hub.PeerFeatures);
+
+        var resent = next.Sent.OfType<ProcedureCallRequestMessageV2>().Single();
+        Assert.Equal(original.CallId, resent.CallId);
+        Assert.True(resent.DeadlineUnixMs > 0, "the resend dropped the wire deadline the first attempt carried");
+        // The same budget, less the time already spent — never extended, never reset.
+        Assert.InRange(resent.DeadlineUnixMs, original.DeadlineUnixMs - 5000, original.DeadlineUnixMs);
+
+        hub.OnReceiveRPCResponseMessage(new ProcedureCallResponseMessage((uint)resent.CallId, new byte[] { 8 }));
+        Assert.Equal(new byte[] { 8 }, await call);
+    }
+
+    const string ContractDescriptor = "IServerProcedures:0=aaaabbbb";
+
+    /// <summary>The negotiation frames a hub has sent, in wire order — the ordering B1 is about, nothing else.</summary>
+    static IEnumerable<string> NegotiationFrames(IReadOnlyList<object> sent)
+    {
+        foreach (object message in sent)
+        {
+            switch (message)
+            {
+                case RpcPeerHelloMessage:
+                    yield return "hello";
+                    break;
+                case RpcPeerIdentityMessage:
+                    yield return "identity";
+                    break;
+                case ProcedureCallRequestMessage:
+                case ProcedureCallRequestMessageV2:
+                    yield return "request";
+                    break;
+            }
+        }
+    }
+
     static void AttachForTest(TestHub hub) => hub.Register(1, _ => Task.FromResult(new byte[] { 1 }));
 
     /// <summary>

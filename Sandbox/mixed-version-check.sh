@@ -11,7 +11,8 @@
 #
 # Each case requires the client's Add(2, 3) -> 5 answer AND the server's EchoSum callback -> 7.75, the client to exit 0,
 # and the server's listener line to name the port this case allocated — so the round trip, the server-to-client call and
-# the identity of both processes all have to hold. The temp trees are deleted on exit; only this script is committed.
+# the identity of both processes all have to hold. The temp trees are deleted on exit; only this script is committed, so a
+# failure copies every case log to ${TMPDIR}/drpc-mixed-logs-<stamp> (override with DRPC_MIXED_LOG_DIR) and names it.
 #
 # Ports: every case allocates its own free UDP port, and both roles are told to use it (`--port <n>`). The baseline tag
 # predates that flag and hardcodes 9050, so the harness rewrites ONLY that port literal inside its own temp copy of the
@@ -30,6 +31,8 @@ baseline_tag=${1:-${BASELINE_TAG:-v3.7.0}}
 work=$(mktemp -d "${TMPDIR:-/tmp}/drpc-mixed.XXXXXX")
 log_dir="$work/logs"
 mkdir -p "$log_dir"
+per_case_server_log=''
+per_case_client_log=''
 passes=0
 
 # Every role's process is tracked, including the silent writer that holds the server's stdin open: a leftover writer (or
@@ -64,11 +67,18 @@ stop_role_all() {
 }
 
 fail() {
+  local preserved
   echo "FAIL: $1" >&2
   echo '--- server log ---' >&2
-  cat "$log_dir/server.log" 2>/dev/null >&2 || true
+  cat "${per_case_server_log:-$log_dir/server.log}" 2>/dev/null >&2 || true
   echo '--- client log ---' >&2
-  cat "$log_dir/client.log" 2>/dev/null >&2 || true
+  cat "${per_case_client_log:-$log_dir/client.log}" 2>/dev/null >&2 || true
+  # The temp tree goes away on exit, and with it every log: a failure would leave nothing behind to explain it. Copy the
+  # case logs somewhere stable and name it. The copy lives outside the repo, so it never dirties the work tree.
+  preserved="${DRPC_MIXED_LOG_DIR:-${TMPDIR:-/tmp}/drpc-mixed-logs-$(date +%Y%m%d-%H%M%S)}"
+  mkdir -p "$preserved" 2>/dev/null || true
+  cp "$log_dir"/case-*.log "$preserved"/ 2>/dev/null || true
+  echo "logs kept in: $preserved" >&2
   exit 1
 }
 
@@ -155,36 +165,40 @@ assert_baseline_is_a_different_build() {
 # run_case <case name> <server tree> <client tree>
 run_case() {
   local name=$1 server_tree=$2 client_tree=$3
-  local server_dll client_dll port
+  local server_dll client_dll port slug
   server_dll=$(dll_of "$server_tree" Sandbox.Server)
   client_dll=$(dll_of "$client_tree" Sandbox.Client)
   port=$(free_udp_port)
   [[ "$port" =~ ^[0-9]+$ ]] || fail "$name: could not allocate a UDP port (got '$port')"
+  # One log pair per case: a back-to-back second case used to truncate the first one's evidence.
+  slug=${name//[^A-Za-z0-9]/-}
+  per_case_server_log="$log_dir/case-$slug-server.log"
+  per_case_client_log="$log_dir/case-$slug-client.log"
 
   echo
   echo "== case: $name (port $port)"
   echo "   server: $server_tree"
   echo "   client: $client_tree"
 
-  : >"$log_dir/server.log"
-  : >"$log_dir/client.log"
+  : >"$per_case_server_log"
+  : >"$per_case_client_log"
 
   # A redirected stdin means "run until killed" in the sandbox server, so /dev/null keeps it up with no holder process
   # to leak. Its stdout stays in the case log.
-  dotnet "$server_dll" --port "$port" </dev/null >"$log_dir/server.log" 2>&1 &
+  dotnet "$server_dll" --port "$port" </dev/null >"$per_case_server_log" 2>&1 &
   server_pid=$!
 
   # Ready = the sandbox server announced the port this case allocated. Polling the log (not a fixed sleep) is also what
   # rules out a PASS borrowed from a stale listener on some other port.
   local ready=0
   for _ in $(seq 1 150); do
-    if grep -q "RUDP listener running (127.0.0.1:$port" "$log_dir/server.log" 2>/dev/null; then ready=1; break; fi
+    if grep -q "RUDP listener running (127.0.0.1:$port" "$per_case_server_log" 2>/dev/null; then ready=1; break; fi
     kill -0 "$server_pid" 2>/dev/null || fail "$name: server exited before it was listening on port $port"
     sleep 0.1
   done
   [[ "$ready" == 1 ]] || fail "$name: server did not start listening on port $port within 15s"
 
-  dotnet "$client_dll" --port "$port" </dev/null >"$log_dir/client.log" 2>&1 &
+  dotnet "$client_dll" --port "$port" </dev/null >"$per_case_client_log" 2>&1 &
   client_pid=$!
 
   local done_at=0
@@ -199,16 +213,24 @@ run_case() {
   client_pid=''
   [[ "$client_status" == 0 ]] || fail "$name: client exited with status $client_status"
 
-  grep -q '\[client\] Add(2, 3) -> 5' "$log_dir/client.log" \
+  grep -q '\[client\] Add(2, 3) -> 5' "$per_case_client_log" \
     || fail "$name: the client never got its Add(2, 3) -> 5 answer"
-  grep -q '\[client\] disconnected' "$log_dir/client.log" \
+  grep -q '\[client\] disconnected' "$per_case_client_log" \
     || fail "$name: the client did not reach a clean disconnect"
-  grep -q '\[server\] EchoSum -> 7.75' "$log_dir/server.log" \
-    || fail "$name: the server's server-to-client EchoSum call did not complete"
+
+  # The server calls back into the client as soon as it accepts, but that is a second, independent round trip on the
+  # same link: sampling the log the instant the client exits loses it whenever the reverse call lands late. Poll for a
+  # bounded window instead — both roles are still up here — and a call that never completes still fails the case.
+  local echoed=0
+  for _ in $(seq 1 100); do
+    if grep -q '\[server\] EchoSum -> 7.75' "$per_case_server_log" 2>/dev/null; then echoed=1; break; fi
+    sleep 0.1
+  done
+  [[ "$echoed" == 1 ]] || fail "$name: the server's server-to-client EchoSum call did not complete"
 
   echo "   PASS  client Add(2, 3) -> 5 (exit 0)"
   echo "   PASS  server EchoSum -> 7.75"
-  sed 's/^/   | /' "$log_dir/client.log"
+  sed 's/^/   | /' "$per_case_client_log"
   stop_role_all
   passes=$((passes + 1))
 }

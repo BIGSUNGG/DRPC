@@ -27,20 +27,31 @@ await using var handle = await GameServerHub.ListenAsync(port, serverOptions, as
 {
     Console.WriteLine("[server] client connected — server starts calling back into the client");
 
-    // Outgoing stubs of the client contract (IGameClientProcedures): simply await them.
-    float sum = await hub.EchoSumAsync(new List<float> { 1.5f, 2.25f, 4f });
-    Console.WriteLine($"[server] EchoSum -> {sum}");
-
-    int count = await hub.CountConfigAsync("arena", new[] { 1, 2, 3 });
-    Console.WriteLine($"[server] CountConfig -> {count}");
-
-    // OneWay is sent without waiting for a response.
-    await hub.NotifyScoreAsync(new ScoreBoard
+    var step = "EchoSum";
+    try
     {
-        Map = "arena",
-        Lines = { new ScoreLine { PlayerId = 7, Score = 42 } },
-    });
-    Console.WriteLine("[server] NotifyScore(one-way) sent");
+        // Outgoing stubs of the client contract (IGameClientProcedures): simply await them.
+        float sum = await hub.EchoSumAsync(new List<float> { 1.5f, 2.25f, 4f });
+        Console.WriteLine($"[server] EchoSum -> {sum}");
+
+        step = "CountConfig";
+        int count = await hub.CountConfigAsync("arena", new[] { 1, 2, 3 });
+        Console.WriteLine($"[server] CountConfig -> {count}");
+
+        // OneWay is sent without waiting for a response.
+        step = "NotifyScore";
+        await hub.NotifyScoreAsync(new ScoreBoard
+        {
+            Map = "arena",
+            Lines = { new ScoreLine { PlayerId = 7, Score = 42 } },
+        });
+        Console.WriteLine("[server] NotifyScore(one-way) sent");
+    }
+    catch (Exception exception)
+    {
+        // A reverse call that fails used to leave no line at all, so the harness log could not say which call broke.
+        Console.WriteLine($"[server] {step} failed: {exception.GetType().Name}: {exception.Message}");
+    }
 });
 
 Console.WriteLine($"[server] RUDP listener running (127.0.0.1:{port}, key={ConnectionKey}{(tls ? ", DTLS ON" : "")})");

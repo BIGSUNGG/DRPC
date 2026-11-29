@@ -3,10 +3,20 @@ project: DS_RPC
 type: meta
 status: stable
 tags: [meta, changelog]
-updated: 2026-11-29
+updated: 2026-11-30
 ---
 
 # Changelog
+
+## 2026-11-30 — v3.9.0 재검토 BLOCK 해소: 재전송 순서·와이어 데드라인 + 혼용 배포 증거 보존
+
+리뷰 `.crew/reviews/lwave1-RPC.md` 의 BLOCK 2건을 고쳤다(브랜치 `feature/l1`, 커밋 접두 `fix(RPC)-review:`). 공개 표면·와이어 레이아웃·기본값은 그대로다.
+
+- **B1 — 재전송이 신원 협상보다 먼저 나갔다.** `ReattachSession` 이 재개 직후 `ResumePendingCalls` 를 바로 부르는 바람에 재전송이 hello/신원보다 앞서 나가고, `RequirePeerIdentity` 리스너가 그것을 `PermissionDenied`(6)로 거부했다. 이제 재개는 hello 만 보내고 래치(`_resumeAfterNegotiation`)를 세우며, `Negotiate` 가 계약·기능·신원(`SendPeerIdentity`)까지 끝낸 뒤 래치를 소비해 재전송을 푼다. 협상을 끄면 재개 시 바로 재전송한다(종전 동작). 회귀: `A_resent_call_follows_the_renegotiated_identity_instead_of_racing_it`(두 옵션 동시 사용 — 재개 직후 프레임은 `hello` 뿐, 협상 ack 후 `hello`·`identity`·`request` 순서, 실제 프레임을 `RequirePeerIdentity` 리스너에 재생해 `PermissionDenied` 대신 응답).
+- **B2 — 재전송이 와이어 데드라인을 잃었다.** 재전송 시점의 `PeerFeatures` 를 다시 읽어 V2 요청을 만들었는데, `ResetNegotiationForNewSession` 이 비트를 0 으로 만든 뒤라 `DeadlineUnixMs=0` 이 됐다. 이제 등록 시점에 `CarriesWireDeadline` 로 제1 시도의 판정을 `ResendDescriptor.HadWireDeadline` 에 기록하고 재전송은 그 값을 쓴다 — 새 세션의 교집합이 달라도 호출의 남은 예산은 그대로다([[05-Decisions/0007-peer-identity-and-session-resume|ADR-0007]] 결정 10). 회귀: `A_resent_call_keeps_its_remaining_wire_deadline`(30초 예산 → 끊김 → 재개 → 재전송 `DeadlineUnixMs > 0` 이고 `[원본−5초, 원본]` 범위 — 예산 유지, 연장·리셋 없음).
+- **되돌림 프로브 2건** — B1 만 되돌리면 순서 테스트만 `Expected: ["hello"] / Actual: ["hello", "request"]` 로 실패, B2 만 되돌리면 데드라인 테스트만 "the resend dropped the wire deadline the first attempt carried" 로 실패(각 8/9 통과 — 한 픽스가 다른 테스트를 구제하지 않음을 확인).
+- **N1 — 혼용 배포 스크립트 견고화.** 3회 중 1회 `v3.7.0 server + 새 client` 가 `[server] EchoSum -> 7.75` 줄을 못 남기고 타임아웃했다(브랜치 귀책 아님). 원인 후보는 역방향 콜백과 클라이언트 꼬리 대기의 경쟁(포트 재사용은 아님 — 케이스마다 새 포트를 잡고 준비 줄에서 포트까지 확인한다). 수정: 케이스별 로그 분리 + 실패 시 `${TMPDIR}/drpc-mixed-logs-<stamp>` 로 복사한 경로 출력(임시 트리와 함께 증거가 사라지던 문제), 역호출 줄은 즉시 grep 대신 최대 10초 폴링, 샌드박스 클라이언트 꼬리 대기 500ms→2s, 샌드박스 서버가 실패한 역호출을 `[server] <단계> failed: <예외>`로 기록(종전엔 한 줄도 없었다). 재시도 로직은 넣지 않았다 — 호환성 게이트의 재시도는 실제 회귀를 숨긴다. 증거: 5회 연속 PASS.
+- **게이트** — `dotnet build DRPC.slnx --no-incremental` 경고 0·오류 0, `-c Release --no-incremental` 경고 0·오류 0, `dotnet test DRPC.slnx -c Release --no-build` **330 통과 0 실패 0 건너뜀**(106 생성기·151 Shared·73 E2E — Shared +2), `--filter AllocationBudget` 6건 통과(Debug 모드에서는 이 머신에서 5건이 예산 초과로 실패하나 `git stash` 로 확인한 선존 환경 문제 — 할당 게이트는 Release 로 돌린다), `bash Sandbox/mixed-version-check.sh` **5회 연속 PASS**. 문서: Feature-Spec(3.9)·Architecture(Overview)·Configuration·Changelog·README·`skills/drpc/SKILL.md`. 상세 보고: `.crew/audit/lfeat/RPC_fix1_report.md`.
 
 ## 2026-11-29 — v3.9.0: 피어 신원(F06)·세션 재개(F08) — 순수 추가 와이어
 

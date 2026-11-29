@@ -609,6 +609,16 @@ public abstract class HubBase : IHubBase, IDisposable
         // Identity travels after the ack: both ends now know the shared feature set, so a peer that did not advertise
         // the identity bit never receives a message id it does not register.
         SendPeerIdentity();
+
+        // B1: a resume holds its resends for exactly this point. Identity closes the handshake, so replaying now puts every
+        // resent request behind the frame a listener verifies before it accepts one — replaying from ReattachSession put
+        // the request first and a listener with RequirePeerIdentity answered PermissionDenied. Consumed after the early
+        // returns on purpose: a refused session leaves its calls parked for the next one. Held calls stay bounded — the
+        // peer always acks a hello, the call's own budget keeps counting (ScanTimeouts), and AbandonSessionResume fails them.
+        if (Interlocked.Exchange(ref _resumeAfterNegotiation, 0) != 0)
+        {
+            ResumePendingCalls();
+        }
     }
 
     bool _contractMismatchRejected;
@@ -818,6 +828,12 @@ public abstract class HubBase : IHubBase, IDisposable
 
     int _resumeEnabled;
     int _resumeAbandoned;
+
+    /// <summary>
+    /// Set by <see cref="ReattachSession"/> when the new session still owes a negotiation: the resends wait for
+    /// <see cref="Negotiate"/> to close the handshake. See the B1 notes there and at the end of <see cref="Negotiate"/>.
+    /// </summary>
+    int _resumeAfterNegotiation;
     RpcSessionResumeOptions? _resumeOptions;
     IDisposable? _resumeDriver;
     ConcurrentDictionary<uint, ResendDescriptor>? _resendInfo;
@@ -825,12 +841,14 @@ public abstract class HubBase : IHubBase, IDisposable
     /// <summary>What replaying one in-flight call on a new session needs.</summary>
     sealed class ResendDescriptor
     {
-        public ResendDescriptor(int methodId, byte[] parameterData, RpcDeliveryMode mode, bool v2Layout)
+        public ResendDescriptor(int methodId, byte[] parameterData, RpcDeliveryMode mode, bool v2Layout,
+            bool hadWireDeadline)
         {
             MethodId = methodId;
             ParameterData = parameterData;
             Mode = mode;
             V2Layout = v2Layout;
+            HadWireDeadline = hadWireDeadline;
         }
 
         public int MethodId { get; }
@@ -844,6 +862,13 @@ public abstract class HubBase : IHubBase, IDisposable
         /// and the new hello may still be in flight when the resend goes out.
         /// </summary>
         public bool V2Layout { get; }
+
+        /// <summary>
+        /// Whether the first attempt carried a wire deadline (budget feature negotiated and an explicit per-call budget).
+        /// Recorded because the resend cannot re-derive it: <see cref="ResetNegotiationForNewSession"/> clears the
+        /// negotiated features until the new hello is answered, and reading them there turned every resent deadline into 0.
+        /// </summary>
+        public bool HadWireDeadline { get; }
     }
 
     /// <summary>
@@ -890,9 +915,15 @@ public abstract class HubBase : IHubBase, IDisposable
 
         if (_endpointOptions?.EnableFeatureNegotiation == true)
         {
+            // B1: contract, features and identity are per session, so the replay waits for the handshake to close on the
+            // new one — Negotiate sends the identity frame last and replays from there. Resending here put the request in
+            // front of the identity and a listener that requires it answered PermissionDenied.
+            Volatile.Write(ref _resumeAfterNegotiation, 1);
             SendHello();
+            return;
         }
 
+        // Negotiation is off: contract and identity are not per-session state here, so there is nothing to wait for.
         ResumePendingCalls();
     }
 
@@ -1007,7 +1038,9 @@ public abstract class HubBase : IHubBase, IDisposable
                 return;
             }
 
-            if ((PeerFeatures & RpcPeerFeatures.DeadlineBudget) != 0)
+            // B2: the descriptor's flag, not PeerFeatures — the reattach zeroed the negotiated features, so the feature
+            // test alone dropped the deadline of every resend (ADR-0007 decision 10: the budget travels with the call).
+            if (descriptor.HadWireDeadline)
             {
                 wireDeadline = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)(remainingSeconds * 1000);
             }
@@ -1182,17 +1215,20 @@ public abstract class HubBase : IHubBase, IDisposable
     /// travels — the hub default <see cref="RpcTimeout"/> stays a local limit, so the default send keeps its old shape.
     /// </summary>
     long ComputeWireDeadline(TimeSpan? explicitTimeout)
-    {
-        if ((PeerFeatures & RpcPeerFeatures.DeadlineBudget) == 0 ||
-            explicitTimeout is not { } budget ||
-            budget == Timeout.InfiniteTimeSpan ||
-            budget <= TimeSpan.Zero)
-        {
-            return 0;
-        }
+        => explicitTimeout is { } budget && CarriesWireDeadline(explicitTimeout)
+            ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)budget.TotalMilliseconds
+            : 0;
 
-        return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)budget.TotalMilliseconds;
-    }
+    /// <summary>
+    /// Whether a request is sent with a wire deadline. Split out of <see cref="ComputeWireDeadline"/> because the resend
+    /// has to remember the answer (<see cref="ResendDescriptor.HadWireDeadline"/>) instead of asking the negotiated
+    /// features again on a session that has not finished negotiating.
+    /// </summary>
+    bool CarriesWireDeadline(TimeSpan? explicitTimeout)
+        => (PeerFeatures & RpcPeerFeatures.DeadlineBudget) != 0 &&
+           explicitTimeout is { } budget &&
+           budget != Timeout.InfiniteTimeSpan &&
+           budget > TimeSpan.Zero;
 
     /// <summary>Best effort: the local wait is already over, so nothing waits on this send. Coalesced by the caller.</summary>
     void SendCallCancel(uint callId)
@@ -1277,7 +1313,8 @@ public abstract class HubBase : IHubBase, IDisposable
         // is never replayed on its behalf. Registered before the send, so a drop during the send is already covered.
         if (Volatile.Read(ref _resendInfo) is { } resendable && _resumeOptions!.IsIdempotentCall(MetricHubName, methodId))
         {
-            resendable[callId] = new ResendDescriptor(methodId, parameterData, mode, PeerFeatures != RpcPeerFeatures.None);
+            resendable[callId] = new ResendDescriptor(methodId, parameterData, mode,
+                PeerFeatures != RpcPeerFeatures.None, CarriesWireDeadline(timeout));
         }
 
         CancellationTokenRegistration cancellation = default;

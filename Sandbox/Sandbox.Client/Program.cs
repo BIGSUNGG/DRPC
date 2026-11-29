@@ -71,8 +71,11 @@ catch (RpcFaultException fault) when (fault.ErrorCode == RpcErrorCode.Validation
     Console.WriteLine($"[client] TransferGold(7, 7, -50) rejected: ErrorCode={fault.ErrorCode} ({fault.Message})");
 }
 
-// 11) Wait briefly so the receiving implementation has time to process the peer's one-way call.
-await Task.Delay(500);
+// 11) Stay up briefly so the server's own calls (EchoSum/CountConfig) complete against a live peer: this demo answers
+// them, and Sandbox/mixed-version-check.sh reads their lines as the server-to-client half of the check. The reverse
+// call is a second, independent round trip that needs its own cold start, so a 500 ms tail lost that race in 1 of 3
+// runs; the wait only has to outlast the server's callback, not the whole call sequence.
+await Task.Delay(2000);
 
 hub.Disconnect();
 Console.WriteLine("[client] disconnected");

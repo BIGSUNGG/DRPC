@@ -128,7 +128,7 @@ var options = new RpcEndpointOptions
 - `SessionResume` 을 주지 않으면(기본 `null`) 재개 경로가 없다 — 끊김은 지금처럼 즉시 종결이고, 요청 경로에 추가 할당도 없다.
 - 끊기면 재연결은 COM `ReconnectingConnector` + `ReconnectPolicy` 가 담당한다(중복 구현 금지). 성공하면 **같은 허브 인스턴스**가 새 세션에 다시 붙고(`ReattachSession`), 실패하면 `AbandonSessionResume` 이 대기 호출을 `SessionLost`(9) 로 종결하고 `Disconnected` 를 1회 올린다.
 - 재개 중에는 `Disconnected` 가 즉시 올리지 않는다 — `SessionLost` 이벤트가 "지금 재개 중"을 알리고, 최종 판정은 성공(계속) 또는 포기(`Disconnected`)다. 명시적 `Disconnect()` 는 재개를 이긴다.
-- 예산은 호출에 속한다: 끊긴 시간이 예산을 돌려주지 않고, 만료된 호출은 재전송 대신 `TimeoutException` 이다. 재전송은 같은 callId·최초 레이아웃(V1/V2)을 유지한다.
+- 예산은 호출에 속한다: 끊긴 시간이 예산을 돌려주지 않고, 만료된 호출은 재전송 대신 `TimeoutException` 이다. 재전송은 같은 callId·최초 레이아웃(V1/V2)을 유지하고 **최초 시도가 실었던 와이어 데드라인**도 함께 유지한다(새 세션의 기능 교집합을 다시 읽지 않는다). 재전송은 새 세션의 계약·기능·신원 협상이 끝난 뒤에 나간다 — 그 전에 보내면 `RequirePeerIdentity` 리스너가 `PermissionDenied`(6)로 거부한다.
 - `RpcSessionResumeOptions.SessionFactory` 는 재개 dial 로 얻은 새 채널로 세션을 만드는 팩토리다. 생성기가 만든 `ConnectAsync` 경로는 기본값으로 충분하지만, 허브를 수동 조립하며 큐 옵션을 직접 준 경우에는 반드시 자기 팩토리를 넣어야 한다(초기 채널을 닫은 팩토리를 재사용하면 새 채널과 무관한 세션이 만들어진다).
 - 재개는 `rpc.connections.active` 재가산으로 보인다(성공 시 +1, 포기 시 −1). 재전송 실패는 `rpc.calls.failed{reason=resend_failed}` 다.
 
