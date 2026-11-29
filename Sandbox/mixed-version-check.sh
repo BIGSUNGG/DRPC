@@ -140,19 +140,21 @@ patch_baseline_sandbox() {
 
 # A mixed-version check is only meaningful against a different build: the tag must not be this very tree.
 assert_baseline_is_a_different_build() {
-  local tag_commit head_commit
+  local tag_commit head_commit changes
   tag_commit=$(git -C "$repo_root" rev-parse "$baseline_tag^{commit}") \
     || fail "could not resolve baseline tag $baseline_tag"
   head_commit=$(git -C "$repo_root" rev-parse HEAD)
+  # Porcelain, not `git diff`: a staged change is still a different build from the tag.
+  changes=$(git -C "$repo_root" status --porcelain -- Source Sandbox)
 
-  if [[ "$tag_commit" == "$head_commit" ]] && git -C "$repo_root" diff --quiet -- Source Sandbox; then
-    fail "baseline $baseline_tag is this working tree (same commit, no uncommitted Source/Sandbox changes): there is no mixed version to check"
+  if [[ "$tag_commit" == "$head_commit" ]] && [[ -z "$changes" ]]; then
+    fail "baseline $baseline_tag is this working tree (same commit, no staged/unstaged/untracked Source or Sandbox changes): there is no mixed version to check"
   fi
 }
 
-# run_case <case name> <server tree> <client tree> <patched:1|0>
+# run_case <case name> <server tree> <client tree>
 run_case() {
-  local name=$1 server_tree=$2 client_tree=$3 patched=$4
+  local name=$1 server_tree=$2 client_tree=$3
   local server_dll client_dll port
   server_dll=$(dll_of "$server_tree" Sandbox.Server)
   client_dll=$(dll_of "$client_tree" Sandbox.Client)
@@ -226,8 +228,8 @@ build_tree "$work/old" "$baseline_tag"
 build_tree "$repo_root" "working tree"
 
 # Both directions, back to back: each case allocates its own port, so nothing has to drain in between.
-run_case "new server + $baseline_tag client" "$repo_root" "$work/old" 1
-run_case "$baseline_tag server + new client" "$work/old" "$repo_root" 1
+run_case "new server + $baseline_tag client" "$repo_root" "$work/old"
+run_case "$baseline_tag server + new client" "$work/old" "$repo_root"
 
 [[ "$passes" == 2 ]] || fail "expected 2 passing cases, ran $passes"
 
