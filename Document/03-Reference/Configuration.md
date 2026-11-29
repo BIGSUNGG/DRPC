@@ -31,7 +31,7 @@ DRPC가 노출하는 런타임 옵션 요약. 전송 스택의 전체 옵션 원
 | `Endpoints` | 장애 조치 후보 목록(`IReadOnlyList<RpcEndpoint>`). 설정하면 connect 인자의 `host`/`port` 를 무시한다 | `null` |
 | `ReconnectPolicy` | 후보 전체를 한 번 도는 라운드 사이 백오프(`Communication.Shared.Reconnect.ReconnectPolicy`) | `null` |
 | `ReceiverFilter` | one-way 송신 수신자 술어 `(connectionId, hubName, methodName) -> bool` | `null` |
-| `EnableFeatureNegotiation` | hello(3)/ack(4) 협상 옵트인. `false` 면 한 번도 송신하지 않아 3.7.0 피어와 혼용 배포가 안전하다(수신한 hello 에는 옵션과 무관하게 ack 로 답한다). 모든 피어가 3.8 이상일 때만 켜라 | `false` |
+| `EnableFeatureNegotiation` | hello(3)/ack(4) 협상 옵트인. `false` 면 hello 를 한 번도 보내지 않아 3.7.0 피어와 혼용 배포가 안전하다(ack 은 피어가 hello 를 보냈을 때만 나간다). 모든 피어가 3.8 이상일 때만 켜라 | `false` |
 | `PeerFeatures` | 협상 결과(교집합) — 허브가 채우는 **읽기 전용** 값 | `None` |
 | `RejectContractMismatch` | 계약 버전·해시 불일치 시 접속 거부 | `false` |
 

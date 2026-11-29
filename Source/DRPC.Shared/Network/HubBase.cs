@@ -452,6 +452,13 @@ public abstract class HubBase : IHubBase, IDisposable
 
     void SendHello()
     {
+        // A rejected peer is already gone (EvaluateContract disconnected it): a hello now would be a send onto a dead
+        // session that reports success. Negotiate guards the ack the same way.
+        if (_contractMismatchRejected)
+        {
+            return;
+        }
+
         // Opt-in (default off) — the mixed-deployment guarantee. A 3.7.0 peer has no handler for message id 3 and drops
         // the connection when one arrives, so an endpoint that did not ask for negotiation must never put a hello on the
         // wire. Checked before the one-shot flag: a hello withheld here must still be sendable once the options arrive.
@@ -529,8 +536,10 @@ public abstract class HubBase : IHubBase, IDisposable
         // Only the intersection is enabled — a feature one end does not advertise is silently off, never an error.
         var shared = (RpcPeerFeatures)(featureFlags & (uint)RpcContract.LocalFeatures);
         Volatile.Write(ref _negotiatedFeatures, (int)shared);
-        _peerContractVersion = contractVersion;
+        // Hash first, then a volatile version write: EvaluateContract on the publish thread reads the version with
+        // acquire semantics, so seeing the version guarantees the hash it compares is the one that hello carried.
         _peerContractHash = contractHash;
+        Volatile.Write(ref _peerContractVersion, contractVersion);
         _endpointOptions?.PeerFeatures = shared;
 
         EvaluateContract();
@@ -552,17 +561,26 @@ public abstract class HubBase : IHubBase, IDisposable
     /// </summary>
     void EvaluateContract()
     {
-        if (_peerContractVersion == NoPeerHello || Volatile.Read(ref _contractEvaluated) != 0)
+        int peerVersion = Volatile.Read(ref _peerContractVersion);
+        if (peerVersion == NoPeerHello || Volatile.Read(ref _contractEvaluated) != 0)
+        {
+            return;
+        }
+
+        // Our own hash only exists after PublishContract. Settling the comparison now would silently skip the hash half
+        // and PublishContract's re-entry could not redo it, so hold off — that publish re-enters this method and
+        // completes the comparison. A hub that never publishes has no contract to compare and never reports one.
+        string? localHash = _contractHash;
+        if (localHash is null)
         {
             return;
         }
 
         Volatile.Write(ref _contractEvaluated, 1);
 
-        bool versionMismatch = _peerContractVersion != RpcContract.Version;
+        bool versionMismatch = peerVersion != RpcContract.Version;
         bool hashMismatch = !string.IsNullOrEmpty(_peerContractHash) &&
-                            _contractHash is not null &&
-                            !string.Equals(_peerContractHash, _contractHash, StringComparison.Ordinal);
+                            !string.Equals(_peerContractHash, localHash, StringComparison.Ordinal);
 
         if (!versionMismatch && !hashMismatch)
         {
@@ -571,8 +589,8 @@ public abstract class HubBase : IHubBase, IDisposable
 
         Observability.RpcMetrics.PeerContractMismatch();
         System.Diagnostics.Trace.TraceWarning(
-            $"RPC peer contract mismatch on {GetType().Name}: peer version {_peerContractVersion} / hash '{_peerContractHash}', " +
-            $"local version {RpcContract.Version} / hash '{_contractHash}'. Calls continue unless RpcEndpointOptions.RejectContractMismatch is set.");
+            $"RPC peer contract mismatch on {GetType().Name}: peer version {peerVersion} / hash '{_peerContractHash}', " +
+            $"local version {RpcContract.Version} / hash '{localHash}'. Calls continue unless RpcEndpointOptions.RejectContractMismatch is set.");
 
         if (_endpointOptions?.RejectContractMismatch == true)
         {

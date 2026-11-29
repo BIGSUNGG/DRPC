@@ -41,7 +41,8 @@ public sealed class RpcEndpointOptions
     /// Backoff between full passes over <see cref="Endpoints"/> (or over the single endpoint). null (default) means
     /// one pass, then the documented <see cref="System.InvalidOperationException"/> — no retry and no waiting, which is
     /// the behavior every existing caller has. Set it to let the client ride out an unreachable host or a restarting
-    /// server; <see cref="ReconnectPolicy.MaxAttempts"/> bounds the passes (null retries until cancelled).
+    /// server; <see cref="ReconnectPolicy.MaxAttempts"/> bounds consecutive failed connect attempts — each failed
+    /// candidate try counts as one, not each full pass over the list (null retries until cancelled).
     /// </summary>
     public ReconnectPolicy? ReconnectPolicy { get; set; }
 
@@ -127,9 +128,9 @@ public sealed class RpcEndpointOptions
     /// <c>false</c>: nothing is put on the wire that a 3.7.0 peer would not understand.
     /// <para>
     /// <b>Mixed deployment.</b> A 3.7.0 peer does not register ids 3/4 and drops the connection when one arrives, so turn
-    /// this on only when <i>every</i> peer runs 3.8 or later. It must be enabled on both ends to gain the features, while a
-    /// peer that receives a hello always answers with an ack (receiving is safe: only a 3.8+ build sends one) — so an
-    /// older side may stay opted out and still end up with the negotiated features.
+    /// this on only when <i>every</i> peer runs 3.8 or later. Only the side that starts negotiation must opt in: a peer
+    /// that receives a hello always answers with an ack (receiving is safe: only a 3.8+ build sends one) and gains the
+    /// negotiated features without opting in — so an older side may stay opted out and still end up with them.
     /// </para>
     /// Read at the moment the contract is published or these options are attached, so a change after connect has no effect.
     /// </summary>

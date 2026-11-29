@@ -8,11 +8,22 @@ updated: 2026-11-29
 
 # Changelog
 
+## 2026-11-29 — 라운드 2 재리뷰 NOTE 4건 해소 (문구 정합 · XML 정정 · 계약 평가 완결)
+
+재리뷰 판정서(`.crew/reviews/round2-RPC-rereview.md`, PASS_WITH_NOTES)의 NOTE-1~NOTE-4 를 처리했다. 브랜치 `feature/round2`, 커밋 접두 `fix(RPC):`/`docs(RPC):`.
+
+- **NOTE-1 — "기본값이면 ack 도 0" 과장 5곳** — 기본값(`false`)도 옵트인 피어의 hello 에는 ack 로 답하므로(설계상 정상, E2E 3번 고정) `Document/_meta/Changelog.md`, `Document/03-Reference/{Configuration,Public-API}.md`, `Document/02-Architecture/Overview.md`, `skills/drpc/SKILL.md` 를 "hello 를 한 번도 보내지 않는다(ack 은 피어가 hello 를 보냈을 때만 나간다)"로 통일했다. `README.md`·`Public-API.md` 의 기존 정확한 문장과 같은 표현이다.
+- **NOTE-2 — `EnableFeatureNegotiation` XML 자기모순** — "양쪽 모두 켜야 한다"를 "시작하는 쪽만 옵트인하면 되고, hello 를 받은 피어는 옵트인 없이 ack 로 기능을 얻는다"로 고쳤다(NuGet XML 문서에 실리는 문장).
+- **NOTE-3 — `ReconnectPolicy` XML 이 pass 기준** — `MaxAttempts` 를 "라운드 수"가 아니라 "연속 접속 실패 수(후보 1회 시도 = 1)"로 정정했다. 구현(`RpcClient.cs` `NextDelay(consecutiveFailures - 1)`)·README·SKILL 과 일치.
+- **NOTE-4 — hello 가 `PublishContract` 보다 먼저 오면 해시 비교가 영구 생략** — `EvaluateContract()` 가 로컬 해시(`_contractHash`)가 아직 없으면 평가를 확정하지 않고 보류하며, `PublishContract` 의 재진입이 비교를 완성한다. 피어 해시→버전 순서로 쓰고 버전은 volatile 로 읽고 써서 게시 스레드가 hello 내용을 확실히 본다. 게시 시점에 완성된 거부는 hello 도 보내지 않는다(ack 과 같은 규칙). 계약을 게시하지 않는 수제 허브는 비교할 계약이 없으므로 불일치를 보고하지 않는다.
+- **회귀 그물** — `PeerContractNegotiationTests.Hello_before_the_contract_is_published_is_compared_once_the_contract_is_published` 와 `A_rejection_completed_by_the_publish_sends_no_hello` 가 새 경로를 고정한다(수정 전 코드에서 둘 다 실패함을 확인).
+- **게이트** — `dotnet build DRPC.slnx -c Release --no-incremental` 경고 0/오류 0, `dotnet test DRPC.slnx -c Release --no-build` **294 통과**(106 생성기 / 116 단위 / 72 E2E)·실패 0·건너뜀 0.
+
 ## 2026-11-29 — 라운드 2 리뷰 BLOCK 해소: 기능 협상을 **옵트인**으로 전환 (혼용 배포 안전)
 
 라운드 2 리뷰 판정서(`.crew/reviews/round2-RPC.md`, BLOCK)의 지적을 처리했다. 좌표사 결정: 혼용 배포 안전이 우선이므로 **기능 협상을 옵트인**으로 바꾼다. 커밋 접두 `fix(RPC)-F04:`, 브랜치 `feature/round2`.
 
-- **BLOCK — 혼용 배포 불가** — 라운드 2 구현은 새 허브가 생성자에서(계약 게시 직후) **무조건** hello(id 3)를 보냈다. 3.7.0 피어는 그 프레임을 역직렬화하지 못해(`Message type with ID 553648131 is not registered`) 세션을 스스로 끊었고, 양방향 모두 첫 호출조차 성립하지 않았다. `RpcEndpointOptions.EnableFeatureNegotiation`(기본 `false`)을 추가해 **기본값에서는 hello·ack 이 와이어에 한 번도 나가지 않게** 했다 — `PeerFeatures == None`, V1 경로·바이트 레이아웃이 3.7.0 과 동일하다. 혼용 배포 조건: **기본값 그대로면 3.7.0 피어와 양방향 통신**, 협상을 쓰려면 모든 피어가 3.8 이상이어야 한다(3.8 끝끼리는 한쪽만 켜도 되지만, 켜지 않은 쪽은 스스로 시작하지 않고 상대 hello 에만 ack 한다).
+- **BLOCK — 혼용 배포 불가** — 라운드 2 구현은 새 허브가 생성자에서(계약 게시 직후) **무조건** hello(id 3)를 보냈다. 3.7.0 피어는 그 프레임을 역직렬화하지 못해(`Message type with ID 553648131 is not registered`) 세션을 스스로 끊었고, 양방향 모두 첫 호출조차 성립하지 않았다. `RpcEndpointOptions.EnableFeatureNegotiation`(기본 `false`)을 추가해 **기본값에서는 hello 를 와이어에 한 번도 보내지 않게**(ack 은 피어가 hello 를 보냈을 때만 나간다) 했다 — `PeerFeatures == None`, V1 경로·바이트 레이아웃이 3.7.0 과 동일하다. 혼용 배포 조건: **기본값 그대로면 3.7.0 피어와 양방향 통신**, 협상을 쓰려면 모든 피어가 3.8 이상이어야 한다(3.8 끝끼리는 한쪽만 켜도 되지만, 켜지 않은 쪽은 스스로 시작하지 않고 상대 hello 에만 ack 한다).
 - **송신 시점** — 생성자는 옵션을 알기 전에 `PublishContract` 를 실행하고, 옵션은 접속/리스너 수락 직후 `AttachEndpointOptions` 로 도착한다. `SendHello` 가 옵션을 첫 검사로 보고(보류 시 `_helloSent` 를 소모하지 않는다), `AttachEndpointOptions` 가 계약이 이미 게시됐고 옵션이 켜졌으면 보류된 hello 를 송신한다.
 - **수신은 무조건** — 받은 hello 는 옵션과 무관하게 ack 로 응답하고 그 피어에 대해 기능을 활성화한다(hello 를 보내는 빌드는 id 3·4 를 아는 신버전뿐이라 안전). 거부 경로(`RejectContractMismatch`)에서는 `Disconnect()` 뒤 ack 를 보내지 않는다 — `Negotiate` 끝의 도달 불가 `if (_contractMismatchRejected) return;` 죽은 코드도 제거했다.
 - **F01 잔여 2건** — (a) `rpc.calls.failed` 의 `code` 는 `RpcErrorCode` 십진 문자열이거나 전송 실패 로컬 사유 `send_failed` 라는 것을 계기 설명·문서에 명시(와이어 코드가 없는 실패라 코드 값으로 바꾸지 않았다). (b) 응답 전송이 실패하면 종전에는 `failed{send_failed}` 와 `completed{status=ok}` 가 같이 남았다 — `SendOrRecordAsync` 가 전달 성공 여부를 돌려주고 `status` 가 `ok`/`error` 로 갈린다.

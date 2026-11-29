@@ -197,12 +197,12 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | `RpcContract.Version` | 계약 레이아웃 버전 상수(현재 `2`) |
 | `RpcPeerFeatures` · `RpcContract.LocalFeatures` | 기능 비트 — `Cancellation`(0x1), `DeadlineBudget`(0x2) |
 | `RpcContract.ComputeHash(string)` | 16 hex 계약 해시(FNV-1a 64) |
-| `RpcEndpointOptions.EnableFeatureNegotiation` | **기본 `false`** = hello·ack 을 한 번도 송신하지 않는다(3.7.0 피어와 혼용 배포 안전). `true` 면 `PublishContract`/`AttachEndpointOptions` 시점에 hello 를 보내고 ack 를 기다린다. 활성화는 모든 피어가 3.8 이상일 때만 |
+| `RpcEndpointOptions.EnableFeatureNegotiation` | **기본 `false`** = hello 를 한 번도 보내지 않는다(ack 은 피어가 hello 를 보냈을 때만 나간다 — 3.7.0 피어와 혼용 배포 안전). `true` 면 `PublishContract`/`AttachEndpointOptions` 시점에 hello 를 보내고 ack 를 기다린다. 활성화는 모든 피어가 3.8 이상일 때만 |
 | `RpcEndpointOptions.PeerFeatures` | 협상 결과(양쪽 교집합). 협상 전·미수신이면 `None`. 수신한 hello 에는 옵션과 무관하게 ack 로 답하고 그 피어에 대해 기능을 활성화한다 |
 | `RpcEndpointOptions.RejectContractMismatch` | 기본 `false` = 버전·해시 불일치여도 **호출 허용** + `rpc.peer.contract_mismatch` 카운터 + Trace 경고 1회. `true` 면 불일치 시 접속을 끊는다 |
 | `IHubBase.OnReceivePeerHelloMessage/…AckMessage` | 새 수신 진입점 — 빈 본문 DIM 이라 기존 구현체 수정 불필요 |
 
-계약 해시는 **두 계약 선언 인터페이스 전체**(수신·송신 MethodId + 시그니처 해시, 정렬 집계)를 덮는다. 한쪽만 해싱하면 모든 쌍이 불일치로 판정되기 때문이다. hello 송신은 `EnableFeatureNegotiation` 옵트인을 따른다 — 거부(`RejectContractMismatch`) 로 끊긴 경로에서는 ack 도 보내지 않는다.
+계약 해시는 **두 계약 선언 인터페이스 전체**(수신·송신 MethodId + 시그니처 해시, 정렬 집계)를 덮는다. 한쪽만 해싱하면 모든 쌍이 불일치로 판정되기 때문이다. hello 송신은 `EnableFeatureNegotiation` 옵트인을 따른다 — 거부(`RejectContractMismatch`) 로 끊긴 경로에서는 ack 도 hello 도 보내지 않는다. 계약 게시 전에 도착한 hello 는 평가를 확정하지 않고, 게시 시점에 버전·해시 비교가 완성된다.
 
 ### 취소·예산 (F02, 협상 활성 시에만)
 

@@ -219,6 +219,51 @@ public class PeerContractNegotiationTests
         Assert.Equal(0, serverSession.DisconnectCount);
     }
 
+    /// <summary>
+    /// The receive pump starts in the base constructor, so a peer hello can be dispatched before the hub publishes its
+    /// contract. That first evaluation must not settle the comparison with the hash half skipped — the publish completes
+    /// it (the method promises either event can be the one that finishes the comparison).
+    /// </summary>
+    [Fact]
+    public void Hello_before_the_contract_is_published_is_compared_once_the_contract_is_published()
+    {
+        var serverSession = new FakeSession();
+        using var server = new TestHub(serverSession);
+        using var listener = new ContractMismatchListener();
+
+        server.OnReceivePeerHelloMessage(
+            new RpcPeerHelloMessage(RpcContract.Version, (uint)RpcPeerFeatures.Cancellation, RpcContract.ComputeHash("different")));
+
+        // No local hash yet, so nothing can be decided or counted.
+        Assert.Equal(0, listener.Count);
+
+        server.PublishContractForTest(ContractA);
+
+        Assert.Equal(1, listener.Count);
+    }
+
+    /// <summary>
+    /// A rejection that only becomes decidable when the contract is published must not be followed by the hello that
+    /// publish would otherwise send — same rule as the ack in <c>Negotiate</c>: never send onto a session we just killed.
+    /// </summary>
+    [Fact]
+    public void A_rejection_completed_by_the_publish_sends_no_hello()
+    {
+        var options = new RpcEndpointOptions { EnableFeatureNegotiation = true, RejectContractMismatch = true };
+        var serverSession = new FakeSession();
+        using var server = new TestHub(serverSession);
+        server.AttachEndpointOptions(options);
+
+        server.OnReceivePeerHelloMessage(
+            new RpcPeerHelloMessage(RpcContract.Version, (uint)RpcContract.LocalFeatures, RpcContract.ComputeHash("different")));
+        Assert.Equal(0, serverSession.DisconnectCount);
+
+        server.PublishContractForTest(ContractA);
+
+        Assert.Equal(1, serverSession.DisconnectCount);
+        Assert.Empty(serverSession.Sent.OfType<RpcPeerHelloMessage>());
+    }
+
     /// <summary>The wire hash is the specified 16 hex characters, stable, and sensitive to the descriptor.</summary>
     [Fact]
     public void Contract_hash_is_16_lowercase_hex_characters_and_descriptor_sensitive()
