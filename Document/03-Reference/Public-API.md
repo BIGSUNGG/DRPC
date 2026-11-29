@@ -198,7 +198,7 @@ public partial class GameClientHub : ClientHub<IGameServerProcedures, IGameClien
 | `RpcPeerFeatures` · `RpcContract.LocalFeatures` | 기능 비트 — `Cancellation`(0x1), `DeadlineBudget`(0x2) |
 | `RpcContract.ComputeHash(string)` | 16 hex 계약 해시(FNV-1a 64) |
 | `RpcEndpointOptions.EnableFeatureNegotiation` | **기본 `false`** = hello 를 한 번도 보내지 않는다(ack 은 피어가 hello 를 보냈을 때만 나간다 — 3.7.0 피어와 혼용 배포 안전). `true` 면 `PublishContract`/`AttachEndpointOptions` 시점에 hello 를 보내고 ack 를 기다린다. 활성화는 모든 피어가 3.8 이상일 때만 |
-| `RpcEndpointOptions.PeerFeatures` | **사용 중지(호환용)** — 항상 `None`. `internal set` 만 남아 있어 외부에서 쓸 수 없고 허브도 쓰지 않는다. 협상 결과는 `HubBase.PeerFeatures` 로 읽는다 — 허브는 연결 단위 상태이므로 공유 옵션 인스턴스로는 표현할 수 없다(서버 피어 N개가 하나의 옵션을 공유한다). 수신한 hello 에는 옵션과 무관하게 ack 로 답하고 그 피어에 대해 기능을 활성화한다 |
+| `RpcEndpointOptions.PeerFeatures` | **`[Obsolete]`(호환용)** — 항상 `None`, 읽으면 CS0618 경고. `internal set` 만 남아 있어 외부에서 쓸 수 없고 허브도 쓰지 않는다. 협상 결과는 `HubBase.PeerFeatures` 로 읽는다 — 허브는 연결 단위 상태이므로 공유 옵션 인스턴스로는 표현할 수 없다(서버 피어 N개가 하나의 옵션을 공유한다). 수신한 hello 에는 옵션과 무관하게 ack 로 답하고 그 피어에 대해 기능을 활성화한다 |
 | `HubBase.PeerFeatures` | 그 연결의 협상 결과(양쪽 교집합). 협상 전·미수신·미협상이면 `None`. 서버는 피어 허브마다 따로 갖는다 |
 | `RpcEndpointOptions.RejectContractMismatch` | 기본 `false` = 버전·해시 불일치여도 **호출 허용** + `rpc.peer.contract_mismatch` 카운터 + Trace 경고 1회. `true` 면 불일치 시 접속을 끊는다 |
 | `IHubBase.OnReceivePeerHelloMessage/…AckMessage` | 새 수신 진입점 — 빈 본문 DIM 이라 기존 구현체 수정 불필요 |

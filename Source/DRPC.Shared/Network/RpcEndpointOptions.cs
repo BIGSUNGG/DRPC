@@ -137,7 +137,7 @@ public sealed class RpcEndpointOptions
     public bool EnableFeatureNegotiation { get; set; }
 
     /// <summary>
-    /// Always <see cref="RpcPeerFeatures.None"/> since 3.8.1 — kept so existing code compiles, not populated by any hub.
+    /// Always <see cref="RpcPeerFeatures.None"/> — no hub populates it, and it is kept only so existing code compiles.
     /// </summary>
     /// <remarks>
     /// <b>Not the negotiation result.</b> One server options instance is shared by every accepted peer, so it has no single
@@ -145,6 +145,7 @@ public sealed class RpcEndpointOptions
     /// <see cref="HubBase.PeerFeatures"/> (a hub owns one session), which is also what <c>ValidatePeerFeatures</c>-style
     /// code should read. For the client's single connection the two used to agree; they no longer do.
     /// </remarks>
+    [System.Obsolete("Read HubBase.PeerFeatures instead — a server shares one options instance across its peers, so this value is always None.")]
     public RpcPeerFeatures PeerFeatures { get; internal set; }
 
     /// <summary>

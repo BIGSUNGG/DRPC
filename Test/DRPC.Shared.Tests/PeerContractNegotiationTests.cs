@@ -3,6 +3,10 @@ using DRPC.Shared.Message;
 using DRPC.Shared.Network;
 using Xunit;
 
+// The legacy RpcEndpointOptions.PeerFeatures is [Obsolete] on purpose: these tests pin it at None to prove source
+// compatibility (ARCH-011), so they have to read it.
+#pragma warning disable CS0618
+
 namespace DRPC.Shared.Tests;
 
 /// <summary>
@@ -365,3 +369,5 @@ public class PeerContractNegotiationTests
         public void Dispose() => _listener.Dispose();
     }
 }
+
+#pragma warning restore CS0618

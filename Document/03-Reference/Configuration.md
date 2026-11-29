@@ -32,7 +32,7 @@ DRPC가 노출하는 런타임 옵션 요약. 전송 스택의 전체 옵션 원
 | `ReconnectPolicy` | 후보 전체를 한 번 도는 라운드 사이 백오프(`Communication.Shared.Reconnect.ReconnectPolicy`) | `null` |
 | `ReceiverFilter` | one-way 송신 수신자 술어 `(connectionId, hubName, methodName) -> bool` | `null` |
 | `EnableFeatureNegotiation` | hello(3)/ack(4) 협상 옵트인. `false` 면 hello 를 한 번도 보내지 않아 3.7.0 피어와 혼용 배포가 안전하다(ack 은 피어가 hello 를 보냈을 때만 나간다). 모든 피어가 3.8 이상일 때만 켜라 | `false` |
-| `PeerFeatures` | **사용 중지(호환용)** — 허브가 더 이상 쓰지 않아 항상 `None`. 협상 결과는 연결마다 존재하므로 `HubBase.PeerFeatures` 로 읽는다(서버는 피어들이 옵션 인스턴스를 공유한다) | `None` |
+| `PeerFeatures` | **`[Obsolete]`(호환용)** — 허브가 더 이상 쓰지 않아 항상 `None`. 협상 결과는 연결마다 존재하므로 `HubBase.PeerFeatures` 로 읽는다(서버는 피어들이 옵션 인스턴스를 공유한다). 읽으면 컴파일 경고 CS0618 이 난다 | `None` |
 | `RejectContractMismatch` | 계약 버전·해시 불일치 시 접속 거부 | `false` |
 
 TLS 필드가 모두 `null` 이면 평문이다. 하나라도 설정하면 양단 모두 DTLS 1.2 여야 한다(와이어 비호환).

@@ -9,6 +9,10 @@ using DRPC.Shared.Message;
 using DRPC.Shared.Network;
 using Xunit;
 
+// The legacy RpcEndpointOptions.PeerFeatures is [Obsolete] on purpose: these tests pin it at None to show that the
+// negotiated result never lands on the shared options instance (ARCH-011), so they have to read it.
+#pragma warning disable CS0618
+
 namespace DRPC.E2E.Tests;
 
 /// <summary>
@@ -1139,3 +1143,5 @@ public partial class RogueClientHub : ClientHub<IRogueServerProcedures, IRogueCl
     public Task<byte[]> ProbeAsync(int methodId, byte[] parameterData)
         => RequestRPC(methodId, parameterData, RpcDeliveryMode.ReliableOrdered);
 }
+
+#pragma warning restore CS0618
