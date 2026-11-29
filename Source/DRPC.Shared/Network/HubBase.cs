@@ -699,7 +699,11 @@ public abstract class HubBase : IHubBase, IDisposable
     /// <summary>The ambient context of the inbound call running on this logical flow.</summary>
     protected RpcCallContext CurrentCallContext => _callContext.Value;
 
-    /// <summary>Remaining budget in ms; 0 when the deadline already passed, -1 when the call has none.</summary>
+    /// <summary>
+    /// Remaining budget in ms; 0 when the deadline already passed, -1 when the call has none. A budget beyond
+    /// <see cref="int.MaxValue"/> ms saturates at <see cref="int.MaxValue"/>: the wire deadline has no upper bound, and the
+    /// value feeds a <c>CancelAfter</c> timer that cannot represent more than the platform maximum (~49.7 days) anyway.
+    /// </summary>
     static long RemainingBudgetMs(long deadlineUnixMs)
     {
         if (deadlineUnixMs <= 0)
@@ -708,7 +712,11 @@ public abstract class HubBase : IHubBase, IDisposable
         }
 
         long remaining = deadlineUnixMs - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        return remaining > 0 ? remaining : 0;
+
+        // Saturated, not truncated: the result becomes a CancelAfter timer, and an unbounded wire value would otherwise
+        // overflow TimeSpan.FromMilliseconds or exceed CancelAfter's maximum — an Unhandled error on a legitimate call.
+        // A positive budget stays positive, so saturation can never be mistaken for the already-expired (0) case.
+        return remaining > 0 ? Math.Min(remaining, int.MaxValue) : 0;
     }
 
     /// <summary>Registers the call for cancellation/deadline tracking, or reports that it must not run at all.</summary>

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using DRPC.Shared.Message;
 using DRPC.Shared.Network;
 using Xunit;
@@ -438,6 +439,44 @@ public class InboundCallLifecycleTests
         Assert.Equal(0, Volatile.Read(ref handled));
         Assert.Equal(0, InFlightCallCount(hub));
         Assert.Empty(session.Sent);
+    }
+
+    /// <summary>
+    /// SEC-002: the wire deadline has no upper bound, but the remaining budget was fed straight into a CancelAfter timer.
+    /// A deadline past <c>int.MaxValue</c> ms (~24.8 days) overflowed <c>TimeSpan.FromMilliseconds</c> or exceeded
+    /// CancelAfter's own 49.7-day maximum, so an ordinary long call was answered <c>Unhandled</c> with a stack trace
+    /// instead of running its handler. The budget saturates at <c>int.MaxValue</c>; saturation is not expiry, so the call
+    /// still runs and is answered normally.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_budget_past_the_timer_maximum_still_runs_the_handler(bool unboundedDeadline)
+    {
+        var session = new FakeSession();
+        using var hub = new TestHub(session);
+        int runs = 0;
+
+        hub.PublishForTest(
+            new Dictionary<int, Func<byte[], Task<byte[]>>>
+            {
+                [3] = _ =>
+                {
+                    Interlocked.Increment(ref runs);
+                    return Task.FromResult(new byte[] { 9 });
+                },
+            },
+            new Dictionary<int, RpcDeliveryMode> { [3] = RpcDeliveryMode.ReliableOrdered });
+
+        // A hostile absolute deadline, and an ordinary 60-day one that already exceeds CancelAfter's maximum.
+        long deadline = unboundedDeadline
+            ? long.MaxValue
+            : DateTimeOffset.UtcNow.AddDays(60).ToUnixTimeMilliseconds();
+        await hub.DispatchForTest(new HubBase.RequestEnvelope(11, 3, Payload, deadline, cancellable: true));
+
+        Assert.Equal(1, Volatile.Read(ref runs));
+        Assert.IsType<ProcedureCallResponseMessage>(Assert.Single(session.Sent));
+        Assert.Equal(0, InFlightCallCount(hub));
     }
 
     /// <summary>
