@@ -1,6 +1,6 @@
 ---
 name: drpc
-description: Usage manual for DRPC (DS_RPC) — a declarative RPC library for .NET/Unity over reliable UDP. Use when writing or debugging C# code that consumes the DRPC NuGet packages (DRPC.Attribute, DRPC.Shared, DRPC.Client, DRPC.Server, DRPC.CodeGenerator) — declaring RPC contracts, implementing client/server hubs, connecting and listening, choosing delivery modes, handling RPC exceptions and faults, tuning timeouts/concurrency/encryption (DTLS), or fixing DRPCGEN* source-generator diagnostics.
+description: Usage manual for DRPC (DS_RPC) — a declarative RPC library for .NET/Unity over reliable UDP or TCP. Use when writing or debugging C# code that consumes the DRPC NuGet packages (DRPC.Attribute, DRPC.Shared, DRPC.Client, DRPC.Server, DRPC.CodeGenerator) — declaring RPC contracts, implementing client/server hubs, connecting and listening, choosing delivery modes, handling RPC exceptions and faults, tuning timeouts/concurrency/encryption (DTLS/TLS), switching transport to TCP, or fixing DRPCGEN* source-generator diagnostics.
 ---
 
 # DRPC — Agent Usage Manual
@@ -11,7 +11,7 @@ This is the operator's manual for **consuming** DRPC as a library (from another 
 
 DRPC is a distributed RPC framework for .NET that runs over reliable UDP (RUDP). You declare your API as C# interfaces, annotate methods with `[RemoteProcedure]`, and a Roslyn source generator emits typed async call stubs, inbound dispatch, connection wiring, and payload encoding. You never write transport or serialization code.
 
-- **Transport** (RUDP, DTLS 1.2) is delegated to `DS_Communication` (NuGet: `Communication.Network.RUDP.*`, `Communication.Shared`).
+- **Transport** (RUDP with DTLS 1.2, or TCP with TLS 1.2/1.3 since 3.10) is delegated to `DS_Communication` (NuGet: `Communication.Network.RUDP.*` / `Communication.Network.TCP.*`, `Communication.Shared`).
 - **Serialization** is delegated to `DS_MessageProtocol` (NuGet: `MessageProtocol`).
 - **DRPC** owns contract declaration, source generation, and the runtime hubs.
 
@@ -218,7 +218,7 @@ Generated connection surfaces per hub (overload families):
 - Outgoing stubs are **async-only** (`{Method}Async`); round-trip stubs take an optional trailing `CancellationToken`. One-way stubs take no token (nothing to wait for).
 - `RpcListenHandle`: `IAsyncDisposable`, `ListenTask` (always completes on stop/cancel), `ActiveConnectionCount`.
 
-For code that composes hubs manually instead of using generated wiring: `RpcClient.ConnectAsync<THub>(...)` (has a connect-timeout-ms overload) and `RpcHost.ListenAsync<THub>(...)` (has a `maxConnections` overload), with `HubSessionFactory.CreateRudpSession(channel, hub)` as the session factory.
+For code that composes hubs manually instead of using generated wiring: `RpcClient.ConnectAsync<THub>(...)` (has a connect-timeout-ms overload) and `RpcHost.ListenAsync<THub>(...)` (has a `maxConnections` overload), with `HubSessionFactory.CreateRudpSession(channel, hub)` as the session factory. The TCP twins take the byte-channel factory instead: `RpcClient.ConnectTcpAsync<THub>(host, port, RpcEndpointOptions, Func<IByteChannel, THub>, ct)` and `RpcHost.ListenTcpAsync<THub>(port, RpcEndpointOptions, Func<IByteChannel, THub>, onConnected, ct)`, with `HubSessionFactory.CreateTcpSession(channel, hub)`.
 
 ## Exception & Error
 
@@ -292,6 +292,20 @@ catch (RpcFaultException fault) when (fault.ErrorCode == RpcErrorCode.Validation
 ## Advanced
 
 ### Transport & call tuning
+
+**Transport selection (3.10, opt-in).** Leave `RpcEndpointOptions.Transport` unset for the unchanged RUDP path. Setting `Transport = RpcTransport.Tcp` runs the *same* hubs and stubs over `TcpConnector`/`TcpListener`; the generated `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` stubs dispatch on it, so nothing else in consumer code changes. TLS comes from `TcpTls = new TcpTlsOptions { … }` (the Communication type, reused verbatim; `null` = plaintext). See README §TCP Transport and ADR-0008 for the decision record.
+
+| Aspect | RUDP (default) | TCP |
+| --- | --- | --- |
+| Delivery modes | Per-method `RpcDeliveryMode` is meaningful | Always reliable + ordered — the value is accepted but changes nothing |
+| `SessionResume` | Supported | Not supported (`NotSupportedException`) |
+| Streams per connection | Multiplexed | One |
+| Keep-alive | Communication RUDP settings | `TcpTransportOptions.KeepAlive` defaults (enabled, 60 s idle, 15 s, 4 probes) |
+| `EnableCrc32c` / `DisconnectTimeoutMs` | Opt-in / heartbeat window | Both `NotSupportedException` (TCP checksums; EOF/reset + keep-alive decide) |
+| `ConnectionKey` | Supported (not auth) | Ignored — the one documented exception, so a shared config keeps working |
+| Encryption | DTLS 1.2 via the TLS fields | TLS 1.2/1.3 via `TcpTls`; the DTLS fields throw instead of being dropped |
+
+Pitfalls: RUDP-only settings set together with `Transport = Tcp` throw `NotSupportedException` from `ToTcpTransportOptions()` (which runs right before connect/listen — not at property assignment). `ToTransportOptions()` throws under TCP and `ToTcpTransportOptions()` throws under RUDP, so a half-configured endpoint fails loudly. Mixing transports fails closed: a TCP client against a RUDP listener exhausts its attempts and throws `InvalidOperationException` — there is no negotiation. `MaxConnections = 0` (unlimited) means `int.MaxValue` on RUDP but `null` on TCP.
 
 **Timeout budgets.** `hub.RpcTimeout` is the hub-wide response wait (default 30 s; `TimeSpan.Zero`/negative or `Timeout.InfiniteTimeSpan` = unlimited; expiry = `TimeoutException`). Don't stretch the hub default to accommodate one slow call — that weakens protection for everything else. Give the slow call its own budget instead:
 
@@ -406,7 +420,7 @@ await using var handle = await RpcHost.ListenAsync<GameServerHub>(9050, 100, "se
 ```
 
 - `RpcHost.ListenAsync<THub>(port, connectionKey, hubFactory, onConnected, ct)` is the no-cap overload (the listen-side cap is still the finite `RpcEndpointOptions.DefaultMaxConnections` = 1024); `onConnected` may be `null`.
-- Options-batch variants bundle everything: `RpcClient.ConnectWithOptionsAsync<THub>(host, port, RpcEndpointOptions, hubFactory, ct)` and `RpcHost.ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — key, connect timeout, `MaxConnections`, CRC32c, `AllowInsecurePlaintextDefaults`, and DTLS in one object. `MaxConnections = 0` there restores unlimited accepts (sent to the transport as `int.MaxValue`, not `null` — 2.8.0 reads `null` as its 1000 default).
+- Options-batch variants bundle everything: `RpcClient.ConnectWithOptionsAsync<THub>(host, port, RpcEndpointOptions, hubFactory, ct)` and `RpcHost.ListenWithOptionsAsync<THub>(port, RpcEndpointOptions, hubFactory, onConnected, ct)` — key, connect timeout, `MaxConnections`, CRC32c, `AllowInsecurePlaintextDefaults`, and DTLS in one object. `MaxConnections = 0` there restores unlimited accepts (sent to the transport as `int.MaxValue`, not `null` — 2.8.0 reads `null` as its 1000 default). These are the RUDP entry points; a TCP options bundle throws. The generated stubs pick `ConnectTcpAsync`/`ListenTcpAsync` for you when `Transport = RpcTransport.Tcp`.
 
 ### Error hygiene & recovery
 
@@ -434,6 +448,7 @@ await using var handle = await RpcHost.ListenAsync<GameServerHub>(9050, 100, "se
 - One-way call failures are silent by design (no response channel).
 - Round-2 features (cancel propagation, deadline budget) are active only between peers that both negotiate them; a legacy peer silently keeps the V1 path.
 - A collection length prefix is validated before any allocation, in three ordered steps: (1) a negative count is always rejected; (2) collections of **reference** element types (`[Message]` objects, `string`, nested arrays/`List<T>`) also get an absolute count cap of 2^20 (`1048576`), because their per-element heap cost (an 8-byte reference plus an object header) is decoupled from payload bytes; (3) every collection must satisfy `count × minimum wire bytes ≤ remaining payload` (`bool`/`byte`/`sbyte` = 1, `char`/`short`/`ushort` = 2, `int`/`uint`/`float` = 4, `long`/`ulong`/`double` = 8, `decimal` = 16, `string` = 4, `Nullable<T>` = 1, arrays and `List<T>` = 4, `[Message]` = 1 because the MessageProtocol generated serializer always writes its header byte first). Value-element collections have **no** count cap, so a legal maximum frame carrying more than 2^20 of them (e.g. 1M+ `bool`s) is accepted. `byte[]` is not covered by this guard — its length is bounded by the existing `EnsureRemaining` frame check. Violations throw `InvalidDataException`, which surfaces as `Unhandled` (1) on the caller; one-way calls are dropped (no response channel).
+- **TCP (3.10) has no session resume, no stream multiplexing, and no meaningful delivery modes** — the transport is always reliable-ordered and one stream per connection; RUDP-only settings (`EnableCrc32c`, `DisconnectTimeoutMs`, `SessionResume`, the DTLS fields, `AllowInsecurePlaintextDefaults = false`) throw instead of being ignored, and `ConnectionKey` is silently ignored by design. Transport-level tuning (keep-alive, no-delay, max connections) stays with DS_Communication's `TcpTransportOptions`.
 - Wire payload format is one-way encoded — no cross-version compatibility promise.
 - Generic type constraints (`where T :`) unsupported; overload sets unsupported.
 - `MaxPendingCalls` enforcement is approximate (admission race can transiently exceed the cap by one).

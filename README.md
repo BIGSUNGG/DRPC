@@ -2,7 +2,7 @@
 
 DRPC is a distributed RPC library for .NET that runs over reliable UDP. You declare your API as C# interfaces, annotate methods with `[RemoteProcedure]`, and a Roslyn source generator emits typed async stubs, incoming dispatch, connection wiring, and payload encoding — you never write transport or serialization code.
 
-- **Transport** (RUDP, DTLS 1.2) is delegated to [DS_Communication](https://github.com/BIGSUNGG/DS_Communication).
+- **Transport** (RUDP with optional DTLS 1.2, or TCP with optional TLS 1.2/1.3) is delegated to [DS_Communication](https://github.com/BIGSUNGG/DS_Communication).
 - **Serialization** is delegated to [DS_MessageProtocol](https://github.com/BIGSUNGG/DS_MessageProtocol).
 - **DRPC itself** handles contract declaration, source generation, and the runtime hubs.
 
@@ -18,6 +18,7 @@ All runtime packages target `netstandard2.1` (the source generator targets `nets
 - Generic procedures (`[GenericProcedure]`) with compile-time-checked allowed type sets.
 - Per-call response timeouts (`TimeoutMs`), caller-side cancellation tokens, and an opt-in server-side validation gate (`Validation = true`).
 - Opt-in DTLS 1.2 packet encryption with certificate pinning.
+- Transport selection (3.10): keep the default reliable-UDP path, or set `Transport = RpcTransport.Tcp` to run the same hubs over DS_Communication's TCP stack with TLS 1.2/1.3 — no contract, wire, or code-generation change.
 - A structured error model surfaced as `RpcFaultException` with typed error codes.
 - Peer contract negotiation (round 2): both ends exchange a version and a contract hash on connect, and a mismatch is counted and logged rather than made fatal.
 - Cancellation and deadline propagation (round 2): a cancelled call also cancels the remote handler through an optional `RpcCallContext` parameter.
@@ -166,7 +167,7 @@ That is the full loop: `ListenAsync` on the server, `ConnectAsync` on the client
 | `DRPC.Client` / `DRPC.Server` | Side-specific hub bases, generated `ConnectAsync` / `ListenAsync` wiring |
 | `DRPC.CodeGenerator` | Roslyn source generator (development dependency, analyzer-only reference) |
 
-Current versions: DRPC packages **3.5.0** (release tags are authoritative), `MessageProtocol` **3.1.0** (the unified `[Message]` attribute — see below), `Communication.Network.RUDP.*` / `Communication.Shared` **2.7.0**.
+Current versions: DRPC packages **3.10.0** (release tags are authoritative), `MessageProtocol` **3.6.0** (the unified `[Message]` attribute — see below), `Communication.Network.RUDP.*` / `Communication.Network.TCP.*` / `Communication.Shared` **3.2.2**.
 
 Runtime packages target `netstandard2.1` and run on Unity and other `netstandard2.1`-capable frameworks. Building this repository or the sandbox from source requires the .NET 10 SDK.
 
@@ -329,9 +330,56 @@ Rules that matter:
 - `ConnectionKey` left `null`/unset does **not** mean "no key": it falls back to the transport layer's default key — a public constant, not authentication. Never rely on it for access control; pair it with DTLS and app-layer authorization (`AuthorizeRequestAsync`).
 - A plaintext listener that keeps that default key still starts: `RpcEndpointOptions.AllowInsecurePlaintextDefaults` defaults to `true` in DRPC, preserving the behavior before the Communication 2.8.0 pin. Set it to `false` to adopt the transport's fail-closed guard — a listener with no TLS and the public default key is then refused at start.
 
+## TCP Transport (3.10)
+
+RUDP stays the default: if you never touch `Transport`, the wire, the behavior, and every existing test are unchanged. Setting `Transport = RpcTransport.Tcp` moves the *same* hubs onto DS_Communication's `TcpConnector`/`TcpListener` — DRPC still owns only contracts, stubs, and routing. The generated `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` stubs dispatch on the option, so consumer code does not change.
+
+```csharp
+// Server: TCP + TLS 1.2/1.3
+var serverOptions = new RpcEndpointOptions
+{
+    Transport = RpcTransport.Tcp,
+    TcpTls = new TcpTlsOptions { ServerCertificate = certificate },
+};
+await using var handle = await GameServerHub.ListenAsync(9050, serverOptions, OnConnected);
+
+// Client: verify the certificate by pinning (fail-closed when no validation is provided)
+var clientOptions = new RpcEndpointOptions
+{
+    Transport = RpcTransport.Tcp,
+    TcpTls = new TcpTlsOptions
+    {
+        RemoteCertificateValidation = (_, cert, _, _) =>
+            cert is not null && cert.GetCertHashString() == expectedThumbprint,
+    },
+};
+using var hub = await GameClientHub.ConnectAsync("127.0.0.1", 9050, clientOptions);
+```
+
+What changes, and what does not:
+
+| Aspect | RUDP (default) | TCP |
+| ------ | -------------- | --- |
+| Ordering / delivery modes | `RpcDeliveryMode` is meaningful per method | Always reliable and in order — a mode value is accepted but makes no observable difference |
+| Session resume (`SessionResume`) | Supported (3.9) | **Not supported** — `NotSupportedException` |
+| Streams per connection | Multiple (multiplexed) | **One** |
+| Keep-alive | Communication's RUDP settings | `TcpTransportOptions.KeepAlive`, i.e. Communication's defaults (enabled, 60 s idle, 15 s interval, 4 probes) — not re-exposed by DRPC |
+| Integrity (`EnableCrc32c`) | Opt-in CRC32c | `NotSupportedException` (TCP already checksums) |
+| Dead-peer detection (`DisconnectTimeoutMs`) | Heartbeat window | `NotSupportedException` — EOF/reset and keep-alive decide |
+| `ConnectionKey` | Supported (not authentication) | **Ignored** (documented) — a datagram key has no meaning on a stream, so a shared config keeps working |
+| Encryption | DTLS 1.2 (TLS fields on the options) | TLS 1.2/1.3 via `TcpTls`; the DTLS fields throw instead of being silently dropped |
+| Accept cap | `MaxConnections` (0 = unlimited → `int.MaxValue`) | Same value (0 = unlimited → `null`) |
+
+Rules that matter:
+
+- **RUDP-only settings are refused, not ignored.** `EnableCrc32c`, `DisconnectTimeoutMs`, `SessionResume`, the DTLS cluster (`ServerCertificate`, `TlsTargetHost`, `TlsCertificateValidation`, `TlsAllowNameOnlyCertificateMatch`), and `AllowInsecurePlaintextDefaults = false` throw `NotSupportedException` from `ToTcpTransportOptions()` when `Transport = Tcp`. Silently dropping a security or timeout setting would leave you believing it applied. `ConnectionKey` is the single documented exception.
+- **The option bundles are transport-specific.** `ToTransportOptions()` (RUDP) throws when the transport is TCP and `ToTcpTransportOptions()` throws when it is RUDP — a half-configured endpoint fails loudly instead of being reinterpreted.
+- **Mixing transports fails closed.** A TCP client pointed at a RUDP listener runs out its attempts and throws `InvalidOperationException`; there is no transport negotiation or silent fallback.
+- TLS handshakes complete before a connection is handed to a hub, so a failed handshake never becomes a hub. See DS_Communication's `TCP.md` for the transport-level details.
+
 ## Connection Options
 
-`RpcEndpointOptions` bundles endpoint settings (all default to unset except the finite cap): `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, default `RpcEndpointOptions.DefaultMaxConnections` = 1024; 0 = unlimited, the previous behavior — sent to the transport as `int.MaxValue`, since Communication 2.8.0 reads a null cap as 1000), `EnableCrc32c`, `AllowInsecurePlaintextDefaults` (server-side; default `true` keeps keyless plaintext listeners working, `false` makes the transport refuse them), the TLS fields above, and — since round 2 — `Endpoints`, `ReconnectPolicy`, `ReceiverFilter`, `RejectContractMismatch`, `EnableFeatureNegotiation` (off by default: no hello leaves the endpoint, which is what keeps a mixed 3.7.0 fleet working), plus the read-only negotiated `PeerFeatures` (kept for source compatibility only and marked obsolete, always `None` — read the per-connection result from `HubBase.PeerFeatures` instead, because a server's peers share one options instance). Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
+`RpcEndpointOptions` bundles endpoint settings (all default to unset except the finite cap): `Transport` (`Rudp` by default, or `Tcp` — see §TCP Transport above), `TcpTls` (TCP TLS options, reused verbatim from Communication), `ConnectionKey`, `ConnectTimeoutMs` (0 = built-in default of roughly 5 s), `DisconnectTimeoutMs` (0 = built-in default of roughly 5 s, dead-peer detection), `MaxConnections` (server-side concurrent-accept cap, default `RpcEndpointOptions.DefaultMaxConnections` = 1024; 0 = unlimited, the previous behavior — sent to the transport as `int.MaxValue`, since Communication 2.8.0 reads a null cap as 1000), `EnableCrc32c`, `AllowInsecurePlaintextDefaults` (server-side; default `true` keeps keyless plaintext listeners working, `false` makes the transport refuse them), the TLS fields above, and — since round 2 — `Endpoints`, `ReconnectPolicy`, `ReceiverFilter`, `RejectContractMismatch`, `EnableFeatureNegotiation` (off by default: no hello leaves the endpoint, which is what keeps a mixed 3.7.0 fleet working), plus the read-only negotiated `PeerFeatures` (kept for source compatibility only and marked obsolete, always `None` — read the per-connection result from `HubBase.PeerFeatures` instead, because a server's peers share one options instance). Pass it to `ConnectAsync(host, port, options)` / `ListenAsync(port, options, onConnected)` instead of the plain `connectionKey` string overloads.
 
 For code that composes hubs manually instead of using generated wiring, `RpcClient.ConnectAsync<THub>` (with a connect-timeout overload) and `RpcHost.ListenAsync<THub>` (with a `maxConnections` overload) are the underlying helpers.
 
@@ -518,7 +566,7 @@ Declaring your own hub constructor skips the generated one, so that constructor 
 
 ```powershell
 dotnet build DRPC.slnx -c Release
-dotnet test  DRPC.slnx -c Release     # 227 tests: 98 generator, 76 unit, 53 E2E over real RUDP loopback
+dotnet test  DRPC.slnx -c Release     # 341 tests: 106 generator, 151 unit, 84 E2E over real RUDP/TCP loopback
 ```
 
 Use `-c Release`: Debug builds can fail to copy `DRPC.CodeGenerator.dll` while a language server holds the file.

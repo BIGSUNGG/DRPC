@@ -18,7 +18,8 @@ DRPC가 노출하는 런타임 옵션 요약. 전송 스택의 전체 옵션 원
 
 | 옵션 | 설명 | 기본 |
 | ------ | ------ | ------ |
-| `ConnectionKey` | 접속 키. `null`/빈 문자열이면 전송 기본 키(공개 상수) — 인증 아님 | `null` |
+| `Transport` | 전송 선택 — `RpcTransport.Rudp`(기본) 또는 `RpcTransport.Tcp`. TCP 경로는 DS_Communication 의 `TcpConnector`/`TcpListener` 를 쓰고, 아래 RUDP 전용 옵션은 TCP 에서 예외다(§전송 선택) | `Rudp` |
+| `ConnectionKey` | 접속 키. `null`/빈 문자열이면 전송 기본 키(공개 상수) — 인증 아님. **TCP 에서는 무시**(dtagram 키 개념 없음) | `null` |
 | `ConnectTimeoutMs` | 클라이언트 연결 시도 상한(ms). 0=전송 기본(약 5초), 음수 거부 | `0` |
 | `DisconnectTimeoutMs` | 끊김 판정 창(ms). 0=전송 기본(5000ms), 음수 거부 | `0` |
 | `MaxConnections` | 서버 동시 수락 상한. 0=무제한(전송 옵션에 **`int.MaxValue`** 로 실어 보낸다 — Communication 2.8.0 은 `null` 을 `?? DefaultMaxConnections`(1000)로 해석하므로 null 은 무제한이 아니다), 음수 거부 | `1024`(`DefaultMaxConnections`) |
@@ -28,6 +29,7 @@ DRPC가 노출하는 런타임 옵션 요약. 전송 스택의 전체 옵션 원
 | `TlsTargetHost` | 클라이언트 SAN/CN 검증 대상. `TlsAllowNameOnlyCertificateMatch` 옵트인 필요 | `null` |
 | `TlsAllowNameOnlyCertificateMatch` | 이름 전용 매칭 옵트인(fail-closed 기본) | `false` |
 | `TlsCertificateValidation` | 클라이언트 인증서 핀닝 콜백(DER → 신뢰 여부) | `null` |
+| `TcpTls` | **TCP 전용 TLS** 옵션(`Communication.Network.TCP.TcpTlsOptions` 그대로 — 서버 인증서·최소 TLS 버전·클라 검증 콜백). `Transport = Tcp` 일 때만 쓰인다 | `null`(평문) |
 | `Endpoints` | 장애 조치 후보 목록(`IReadOnlyList<RpcEndpoint>`). 설정하면 connect 인자의 `host`/`port` 를 무시한다 | `null` |
 | `ReconnectPolicy` | 후보 전체를 한 번 도는 라운드 사이 백오프(`Communication.Shared.Reconnect.ReconnectPolicy`) | `null` |
 | `SessionResume` | 끊김 후 재개 옵트인(`RpcSessionResumeOptions`). `null` 이면 끊김이 곧 종결이다 | `null` |
@@ -156,6 +158,33 @@ await using var handle = await GameServerHub.ListenAsync(9050, options, OnConnec
 - `ConnectionKey` 를 바꾸거나 TLS 를 켜면 이 플래그와 무관하게 시작한다(전송 가드는 공개 기본 키 조합만 본다).
 - 키 없이 평문으로 여는 경로는 여전히 인증이 아니다. 인터넷 노출은 DTLS + 앱 계층 인가와 함께 쓴다.
 
+## 전송 선택 (RUDP·TCP, 3.10.0)
+
+```csharp
+// 서버 (TCP + TLS)
+var serverOptions = new RpcEndpointOptions
+{
+    Transport = RpcTransport.Tcp,
+    TcpTls = new TcpTlsOptions { ServerCertificate = certificate },
+};
+await using var handle = await GameServerHub.ListenAsync(9050, serverOptions, OnConnected);
+
+// 클라이언트 — 같은 옵션 모양, 인증서는 핀닝 콜백으로 검증
+var clientOptions = new RpcEndpointOptions
+{
+    Transport = RpcTransport.Tcp,
+    TcpTls = new TcpTlsOptions { RemoteCertificateValidation = (_, cert, _, _) => Pinned(cert) },
+};
+using var hub = await GameClientHub.ConnectAsync("127.0.0.1", 9050, clientOptions);
+```
+
+- `Transport` 를 지정하지 않으면 지금까지와 **같은 RUDP 경로**다(와이어·동작·테스트 불변). 생성된 `ConnectAsync`/`ListenAsync` 의 옵션 오버로드가 `Transport` 로 분기하므로 소비자 코드는 전송을 몰라도 된다.
+- **RUDP 전용 설정을 TCP 에 두면 `NotSupportedException`** 이다(조용히 버리지 않는다): `EnableCrc32c`, `DisconnectTimeoutMs`, `SessionResume`, DTLS 클러스터(`ServerCertificate`/`TlsTargetHost`/`TlsCertificateValidation`/`TlsAllowNameOnlyCertificateMatch`), `AllowInsecurePlaintextDefaults = false`. 예외는 `ToTcpTransportOptions()`(=연결·리스너 시작 직전)에서 난다.
+- 예외 하나: `ConnectionKey` 는 TCP 에서 **받아들이고 무시**한다 — RUDP 와 같은 설정 객체를 공유한 채 전송만 바꿔 기동할 수 있게 하기 위해서다(문서화된 유일한 무시 항목).
+- 옵션 번들 교차 사용도 예외다: `ToTransportOptions()`(RUDP)는 `Transport = Tcp` 에서, `ToTcpTransportOptions()` 는 `Rudp` 에서 `InvalidOperationException`.
+- TCP 는 **순서 보장·스트림 1개·재개 없음**이고, keep-alive·프레이밍·TLS 핸드셰이크는 Communication 기본값을 그대로 쓴다(특성 표: [[../01-Overview/Feature-Spec|Feature-Spec]] §3.10, 결정: [[../05-Decisions/0008-tcp-transport-selection|ADR-0008]]).
+- 혼용은 fail-closed — TCP 클라이언트가 RUDP 리스너에 붙으면 시도 소진 후 `InvalidOperationException` 이다(전송 자동 협상 없음).
+
 ## HubSessionFactory.CreateTransportOptions
 
 ```csharp
@@ -173,6 +202,10 @@ RudpTransportOptions CreateTransportOptions(
 `true` 라 기존 호출처는 무변경 호환이다. `maxConnections = 0` 은 전송 옵션에 `int.MaxValue` 를 실어
 DRPC 문서의 "무제한" 의미를 유지한다(정수 상한을 넘는 값만 실질 무제한이다 — Communication 2.8.0 은 `null` 을
 `?? DefaultMaxConnections`(1000)로 해석하고 0 은 설정자에서 거부한다).
+
+TCP 쪽 같은 역할은 `CreateTcpTransportOptions(int connectTimeoutMs = 0, int maxConnections = 0, TcpTlsOptions? tls = null)`
+이다. 차이는 딱 하나 — `maxConnections = 0`(무제한)이 TCP 전송 옵션에는 **`null`** 로 실린다
+(`TcpTransportOptions.MaxConnections` 가 0 을 거부하므로). 음수 인자는 양쪽 다 `ArgumentOutOfRangeException` 이다.
 
 ## 관련
 

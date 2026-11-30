@@ -3,7 +3,7 @@ project: DS_RPC
 type: overview
 status: stable
 tags: [scope, spec, feature]
-updated: 2026-11-11
+updated: 2026-11-30
 ---
 
 # Feature Spec — 재구축 구현 기능 명세
@@ -14,7 +14,7 @@ updated: 2026-11-11
 
 ## 구현 상태 (2026-09-09)
 
-> 현행(2026-11-29): `dotnet test DRPC.slnx -c Release` **304개 통과**(생성기 106 · Shared 126 · E2E 72, 실패·건너뜀 0), 형제 스택 **MessageProtocol 3.2.2**·**Communication 2.8.0**. 아래 본문의 수치·버전은 그 시점 기록이다.
+> 현행(2026-11-30): `dotnet test DRPC.slnx -c Release` **341개 통과**(생성기 106 · Shared 151 · E2E 84, 실패·건너뜀 0), 형제 스택 **MessageProtocol 3.6.0**·**Communication 3.2.2**. 아래 본문의 수치·버전은 그 시점 기록이다.
 
 F1–F9·F11 구현 완료 + **제네릭 프로시저(F12)·**패킷 암호화(F13)**·구현 전 검증 게이트(F14)** 구현 완료**(`dotnet test DRPC.slnx` 141개 통과) — 형제 NuGet **MessageProtocol 3.1.0**(2026-09-14 채택 — KI-43 게이트 완결·CodeGenerator 의존성 전파, 와이어·공개 API 무변화; 3.0.0 파괴 변경 마이그레이션 이력·카테고리 배분표는 [[../03-Reference/Public-API|Public-API]]), **Communication.Network.RUDP.*/Communication.Shared 2.7.0**(2026-09-14 채택 — TargetHost 이름 전용 매칭 옵트인 전환[`TlsAllowNameOnlyCertificateMatch`]·2.6.0 DTLS 최적화 포함. CRC32c 무결성·흐름제어·프레임 상한·ConnectTimeout·끊김 레치 재생 + **DTLS 1.2 패킷 암호화** 채택). F10(Template)만 범위 밖.
 **`v2.1.0` 릴리스** — 태그 푸시 → run 34136624883 success, 5개 패키지 2.1.0 NuGet 업로드 확인.
@@ -24,7 +24,7 @@ F1–F9·F11 구현 완료 + **제네릭 프로시저(F12)·**패킷 암호화(F
 
 1. **레거시 패리티 우선**: 아래 기능은 레거시와 동일한 동작이 기준이다. 단 §재구축 결정에서 확정한 항목은 새 설계가 기준이다.
 2. **재구축으로 자연 해소되는 항목**은 새 이름/설계로 바로 반영한다 (§ 재구축 결정).
-3. **형제 프로젝트 경계 유지**: 전송 = DS_Communication(RUDP), 직렬화 = DS_MessageProtocol. 직접 구현하지 않는다.
+3. **형제 프로젝트 경계 유지**: 전송 = DS_Communication(RUDP·TCP), 직렬화 = DS_MessageProtocol. 직접 구현하지 않는다.
 4. 수용 기준 미달 기능은 완료로 보지 않는다.
 
 ---
@@ -46,6 +46,8 @@ F1–F9·F11 구현 완료 + **제네릭 프로시저(F12)·**패킷 암호화(F
 | F11 | 테스트 인프라 | Test/* | P0–P2 |
 | F12 | 제네릭 프로시저 호출 | DRPC.Attribute·CodeGenerator | P0 |
 | F13 | 패킷 암호화 (DTLS 1.2 옵트인) | DRPC.Shared | P0 |
+| F14 | 구현 전 검증 게이트 (Validation 옵트인) | DRPC.Shared·CodeGenerator | P1 |
+| F15 | 전송 선택 (RUDP·TCP) — 감사 F09 | DRPC.Shared·Client·Server·CodeGenerator | P1 |
 
 ---
 
@@ -401,6 +403,44 @@ Roslyn incremental generator. `partial` Hub + Hub 베이스 상속을 탐지해 
 - `PeerIdentityTests` 10건: 제출·ack 검증, 허용 목록 수용, 거부(aack flush + 끊김 + 사유 전달), 신원 미광고 피어 거부(호출 거부 `PermissionDenied`), 비트 밖 신원 거부, 중복 신원 거부, 신원 미광고 피어에 프레임 연송, 옵션 없이 신원 설정 시 예외.
 - `SessionResumeTests` 8건: 멱등 재전송(같은 callId), 비멱등 `SessionLost`, 끊긴 동안 만료 → `TimeoutException`(재전송 0), 포기 시 `SessionLost` + `Disconnected` 1회 + 이후 재개 불가, 옵션 없이는 즉시 끊김, 새 세션에서 협상·신원 재수립, 재개 옵션 유무로 재개 가능성 판정.
 - 하위호환: 옵션 미사용 기본 빌드가 3.7.0 피어와 양방향 호출 성공(`mixed-version-check.sh` PASS), `--filter AllocationBudget` 6건 무변경 통과.
+
+## 3.10 확장 — 전송 선택: TCP (감사 `RPC-F09`)
+
+`3.9.0` 위에 얹힌 **순수 추가**다. `RpcEndpointOptions.Transport` 를 주지 않은 배포는 3.9.0 과 같은 와이어·같은 동작이며(기존 330 테스트 그대로 통과), TCP 경로는 DS_Communication 3.2.2 의 `TcpConnector`/`TcpListener`/`TcpSession` 위에서 돈다. 버전 판단 근거는 [[../05-Decisions/0008-tcp-transport-selection|ADR-0008]](`3.10.0`).
+
+### 표면
+
+- `RpcTransport`(`DRPC.Shared.Network`) — `Rudp = 0`(기본)·`Tcp = 1`. `RpcEndpointOptions.Transport` 로 선택하고, TCP 전용 TLS 는 `RpcEndpointOptions.TcpTls`(`TcpTlsOptions`)에 둔다. RUDP 의 DTLS 클러스터(`ServerCertificate`/`TlsTargetHost`/`TlsCertificateValidation`/`TlsAllowNameOnlyCertificateMatch`)는 TCP 에서 쓰지 않는다 — TLS 설정 경로가 둘로 갈리지 않게 하려는 의도다.
+- 옵션 번들은 전송별로 하나씩이다: `ToTransportOptions()`(RUDP)는 `Transport = Tcp` 에서, `ToTcpTransportOptions()`(TCP)는 `Transport = Rudp` 에서 `InvalidOperationException` 을 던진다. 조용히 다른 전송의 설정을 읽지 않는다.
+- 세션 팩토리 — `HubSessionFactory.CreateTcpSession(IByteChannel, IHubBase[, MessageQueueOptions])` 가 `new TcpSession(channel, Converter, session => new DRPCMessageHandler(session, hub), queueOptions)` 를 만든다. 허브는 전송을 모른다(`HubBase` 는 `ISession` 만 받는다) — RUDP/TCP 가 같은 라우팅·오류·관측 코드를 그대로 쓴다.
+- 진입점 — `RpcClient.ConnectTcpAsync<THub>(host, port, RpcEndpointOptions, Func<IByteChannel,THub>, ct)`, `RpcHost.ListenTcpAsync<THub>(port, RpcEndpointOptions, Func<IByteChannel,THub>, onConnected, ct)`. 생성 스텁 `ConnectAsync`/`ListenAsync`(옵션 오버로드)는 `options.Transport` 로 분기한다(3줄) — 소비자는 전송을 몰라도 되고, 전송별 위임 타입(`IMessageChannel` vs `IByteChannel`)은 스텁이 흡수한다. 기존 `Func<IMessageChannel,THub>` 오버로드는 그대로 남아 있다(소스·바이너리 호환).
+
+### 특성·제약 (전송별 계약)
+
+| 항목 | RUDP (기본, 3.9.0 그대로) | TCP (`Transport = Tcp`) |
+| ---- | ---------------------- | ---------------------- |
+| 전달 보장·순서 | `RpcDeliveryMode` 4종이 의미를 가진다 | 스트림이라 **항상 신뢰·도착 순서**. 모드 지정은 받아들이되 관측 차이가 없다 |
+| 재개(`SessionResume`) | 지원(ADR-0007) | **없음** — `NotSupportedException`. 스트림 연결에는 재개 훅이 없다 |
+| 연결당 스트림 | 다중 스트림(`StreamMultiplexer`) | **1개**(TCP 스트림 하나) |
+| 프레이밍 | datagram 경계 | 4바이트 길이 접두사(Communication `MessagePipeline`) |
+| keep-alive | Communication RUDP 설정 | `TcpTransportOptions.KeepAlive` — Communication 기본값(활성·60s·15s·4회) **재사용**, DRPC 노출 없음 |
+| 무결성(`EnableCrc32c`) | 옵트인 CRC32c | `NotSupportedException`(TCP 가 이미 체크섬) |
+| 연결 키 | 지원(인증 아님) | **무시**(문서화) — datagram 키 개념이 없다. RUDP 와 설정을 공유해도 기동된다 |
+| 끊김 판정(`DisconnectTimeoutMs`) | 하트비트 타임아웃 | `NotSupportedException` — EOF/RST·keep-alive 가 판정 |
+| 암호화 | DTLS 1.2(RUDP TLS 클러스터) | **TLS 1.2/1.3**(`TcpTls`), 핸드셰이크 완료 후에만 채널 전달 |
+| 연결 상한 | `MaxConnections`(기본 1024, 0=무제한 → `int.MaxValue`) | 같은 값(0=무제한 → `null` — 전송이 0 을 거부한다) |
+| 수신 거절 | 키/필터/상한 | 상한·TLS 검증. 핸드셰이크 실패 채널은 허브가 되지 않고 게이지에도 잡히지 않는다 |
+| 압축 | Communication 옵션(기본 off) | 같은 계층·같은 기본값 |
+
+- **전송 혼용은 fail-closed** 다 — TCP 클라이언트는 RUDP 리스너에 붙으면 `InvalidOperationException`(시도 소진)으로 끝나고 무응답 대기로 남지 않는다. `mixed-version-check.sh` 는 RUDP 기본 경로만 검사한다.
+- **거부 표면의 목적은 조용한 무시 금지**다. RUDP 전용 옵션을 TCP 에서 그냥 버리면 배포자는 보안/타임아웃을 걸었다고 믿게 되므로, 명시 설정은 전부 예외로 알린다(예외 목록: `EnableCrc32c`, `DisconnectTimeoutMs`, `SessionResume`, DTLS 클러스터, `AllowInsecurePlaintextDefaults = false`). 예외는 `ToTcpTransportOptions()` 호출 시점(=연결/리스너 시작 직전)에 난다.
+- 관측: 전송과 무관하게 같은 계측기 이름(`rpc.connections.active` 등)을 쓰고, 태그도 그대로다 — 대시보드를 전송별로 쪼개지 않는다.
+
+### 수용 기준
+
+- `TcpTransportTests` **11건 통과**(실제 TCP 루프백): 왕복, 1MB 대용량, 동시 24호출, one-way + 서버→클라 콜백, 핸들러 예외 → `RpcFaultException(Unhandled)` 후 같은 연결로 다음 호출 성공, TLS 핀닝 왕복, TLS 거부(fail-closed + 연결 회수), 무응답 포트 접속 실패(상한 내), 호출 취소, 기본값·거부 표면 단위 검증, 전송 혼용 실패.
+- 기본값 불변: 옵션 미지정 빌드가 기존 330 테스트를 그대로 통과하고, 생성 스텁의 RUDP 분기가 종전 문자열 그대로다(`RpcHubGeneratorTests` 2건이 고정).
+- 되돌림 프로브 2건: ① 생성 스텁의 전송 분기를 없애면 TCP 테스트 8건이 실패, ② `RejectRudpOnlySettings()` 호출을 빼면 거부 표면 테스트가 실패.
 
 ## 오픈 이슈
 

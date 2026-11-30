@@ -8,6 +8,34 @@ updated: 2026-11-30
 
 # Changelog
 
+## 2026-11-30 — v3.10.0 전송 선택: TCP (L 라운드 3a · F09)
+
+`3.9.0` 위에 얹힌 **순수 추가** 릴리스다. `RpcEndpointOptions.Transport` 를 지정하지 않은 배포는 3.9.0 과 **같은 와이어·같은 동작**이고(기존 330 테스트 그대로 통과), `RpcTransport.Tcp` 를 고르면 같은 허브·같은 생성 스텁이 DS_Communication **3.2.2** 의 `TcpConnector`/`TcpListener`/`TcpSession` 위에서 돈다. F07(스트리밍)은 이번 범위가 아니다.
+
+### 표면 (전부 가산 — 기존 시그니처 불변)
+
+- **`RpcTransport`**(`DRPC.Shared.Network`) — `Rudp = 0`(기본)·`Tcp = 1`.
+- **`RpcEndpointOptions`** — `Transport`(기본 `Rudp`)와 `TcpTls`(`TcpTlsOptions`, `null` = 평문) 추가. 전송별 번들은 하나씩이다: `ToTransportOptions()`(RUDP)는 `Transport = Tcp` 에서, `ToTcpTransportOptions()`(TCP)는 `Rudp` 에서 `InvalidOperationException` — 반쯤 설정된 엔드포인트를 다른 의미로 재해석하지 않는다.
+- **`HubSessionFactory`** — `CreateTcpSession(IByteChannel, IHubBase[, MessageQueueOptions?])`(`new TcpSession(...)` 로 같은 `DRPCMessageHandler`·같은 `Converter`)와 `CreateTcpTransportOptions(int connectTimeoutMs = 0, int maxConnections = 0, TcpTlsOptions? tls = null)`.
+- **수동 조립 경로** — `RpcClient.ConnectTcpAsync<THub>(host, port, RpcEndpointOptions, Func<IByteChannel, THub>, ct)`·`RpcHost.ListenTcpAsync<THub>(port, RpcEndpointOptions, Func<IByteChannel, THub>, onConnected, ct)`. 기존 `Func<IMessageChannel, THub>` 오버로드는 그대로 RUDP 다.
+- **생성 스텁** — 옵션 오버로드가 `options.Transport == RpcTransport.Tcp ? ConnectTcpAsync(...)/ListenTcpAsync(...) : ConnectWithOptionsAsync(...)/ListenWithOptionsAsync(...)` 3줄로 분기한다. 비-옵션 오버로드는 손대지 않았고, RUDP 분기 문자열을 그대로 두어 `RpcHubGeneratorTests` 의 기존 단정이 유지된다.
+- **허브는 전송을 모른다** — `HubBase` 는 `ISession` 만 받으므로 라우팅·오류 모델·관측·협상 코드가 두 전송에서 같은 경로다.
+
+### 계약 차이 (문서화한 특성·제약)
+
+순서 보장(전달 모드 값은 받아들이되 관측 차이 없음) · **재개 없음**(`SessionResume` 은 `NotSupportedException`) · **연결당 스트림 1개** · keep-alive 는 Communication `TcpTransportOptions` 기본값(활성·60 s·15 s·4회) 재사용 · `EnableCrc32c`·`DisconnectTimeoutMs`·`AllowInsecurePlaintextDefaults = false` 도 TCP 에서 예외 · TLS 는 `TcpTls`(1.2/1.3)이고 DTLS 클러스터(`ServerCertificate`/`TlsTargetHost`/`TlsCertificateValidation`/`TlsAllowNameOnlyCertificateMatch`)는 예외 — **보안·타임아웃 설정을 조용히 버리지 않는다**. 유일한 무시 항목은 `ConnectionKey`(스트림에는 데이터그램 키 개념이 없고, RUDP 와 같은 설정 객체를 공유한 채 전송만 바꿀 수 있어야 한다). 혼용은 fail-closed: TCP 클라이언트 → RUDP 리스너는 시도 소진 후 `InvalidOperationException`(자동 협상·폴백 없음). `MaxConnections = 0`(무제한)은 RUDP 에서 `int.MaxValue`, TCP 에서 `null` 이다.
+
+### 검증
+
+- **빌드** — `dotnet build DRPC.slnx -c Release --no-incremental` **경고 0·오류 0**(12개 프로젝트 전부).
+- **테스트** — `dotnet test DRPC.slnx -c Release` **341 통과 · 실패 0 · 건너뜀 0**(생성기 106 · Shared 151 · E2E 84). 신규 `Test/DRPC.E2E.Tests/TcpTransportTests.cs` **11건**: TCP 왕복(정수·문자열·DTO), 1 MB 대용량, 한 연결 위 24건 동시 호출, OneWay + 서버→클라이언트 역호출, 핸들러 예외 → `RpcFaultException(Unhandled)` 후 연결 재사용, TLS 인증서 핀닝 왕복, 클라이언트가 거부한 인증서(TLS 실패) → 시도 소진 예외 + 연결 0 수렴, 리스너 없음(타임아웃), 진행 중 호출 취소(협상 피어), 기본값 `Rudp` + 전송별 번들·RUDP 전용 설정 예외, TCP 클라이언트 → RUDP 리스너 실패.
+- **되돌림 프로브 2건(실측)** — ① 생성 스텁의 전송 분기를 `return false` 로 되돌리면 11건 중 **8건 실패**, ② `ToTcpTransportOptions()` 의 `RejectRudpOnlySettings()` 호출을 지우면 옵션 표면 테스트가 `NotSupportedException` 기대에서 **실패**. 둘 다 원복 후 0 마커·전체 통과 재확인.
+- **혼용** — `bash Sandbox/mixed-version-check.sh` **3회 연속 PASS**.
+
+### 문서
+
+[[../05-Decisions/0008-tcp-transport-selection|ADR-0008]] 신규, [[../01-Overview/Feature-Spec|Feature-Spec]] §3.10(F15 행·표면·특성 표·수용 기준), [[../03-Reference/Public-API|Public-API]](핀 3.6.0/3.2.2·새 표면·전송 비교 표), [[../03-Reference/Configuration|Configuration]] §전송 선택·`CreateTcpTransportOptions`, [[../03-Reference/Packages|Packages]](TCP 패키지 의존), `README.md`(§TCP Transport·버전·테스트 수), `skills/drpc/SKILL.md`(전송 선택·함정), [[../00-AI/CONTEXT|CONTEXT]]·[[../00-AI/PENDING|PENDING]](보류 질문 → 채택 종결).
+
 ## 2026-11-30 — v3.9.0 재검토 BLOCK 해소: 재전송 순서·와이어 데드라인 + 혼용 배포 증거 보존
 
 리뷰 `.crew/reviews/lwave1-RPC.md` 의 BLOCK 2건을 고쳤다(브랜치 `feature/l1`, 커밋 접두 `fix(RPC)-review:`). 공개 표면·와이어 레이아웃·기본값은 그대로다.
