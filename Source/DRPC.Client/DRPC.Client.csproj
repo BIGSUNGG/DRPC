@@ -2,13 +2,14 @@
 
   <PropertyGroup>
     <PackageId>DRPC.Client</PackageId>
-    <Description>Client-side runtime for DRPC — a distributed RPC library for .NET that runs over reliable UDP. Provides the client hub: connect over RUDP with connection keys and handshake timeouts, optionally wrapped in DTLS 1.2 packet encryption with hostname matching and certificate-pin validation, then invoke your contract through the typed await hub.MethodAsync(...) stubs emitted by DRPC.CodeGenerator — round-trip calls with per-call timeouts and cancellation, fire-and-forget one-way sends, and two-way callbacks from the server through the same stub pattern. Targets netstandard2.1, so it works from modern .NET apps and Unity 2021.2+ clients.</Description>
+    <Description>Client-side runtime for DRPC — a distributed RPC library for .NET. Provides the client hub: connect over reliable UDP (optionally wrapped in DTLS 1.2 packet encryption with hostname matching and certificate-pin validation) or over TCP (optionally wrapped in TLS 1.2/1.3), then invoke your contract through the typed await hub.MethodAsync(...) stubs emitted by DRPC.CodeGenerator — round-trip calls with per-call timeouts and cancellation, fire-and-forget one-way sends, and two-way callbacks from the server through the same stub pattern. Targets netstandard2.1, so it works from modern .NET apps and Unity 2021.2+ clients.</Description>
     <RootNamespace>DRPC</RootNamespace>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="Communication.Network.RUDP.Client" Version="$(CommunicationPackageVersion)" />
     <PackageReference Include="Communication.Network.RUDP.Shared" Version="$(CommunicationPackageVersion)" />
+    <PackageReference Include="Communication.Network.TCP.Client" Version="$(CommunicationPackageVersion)" />
   </ItemGroup>
 
   <ItemGroup>

@@ -289,6 +289,12 @@ internal static partial class RpcHubEmitter
         string connectBody =
             $"channel => new {hub}(h => global::DRPC.Shared.Network.HubSessionFactory.CreateRudpSession(channel, h))";
 
+        // F09: the options overload is the ONE place the transport is chosen, because RpcEndpointOptions carries it at
+        // runtime. Both branches build the session through HubSessionFactory and hand the hub the same ISession shape,
+        // so nothing downstream of connect changes. The connectionKey overloads stay RUDP-only (no transport field).
+        string tcpConnectBody =
+            $"tcpChannel => new {hub}(h => global::DRPC.Shared.Network.HubSessionFactory.CreateTcpSession(tcpChannel, h))";
+
         sb.AppendLine($"{indent}/// <summary>Connects to the server and creates a hub. Defined only on generated hubs (not inherited from the base class).</summary>");
         sb.AppendLine($"{indent}public static global::System.Threading.Tasks.Task<{hub}> ConnectAsync(string host, int port, global::System.Threading.CancellationToken cancellationToken = default)");
         sb.AppendLine($"{indent}    => ConnectAsync(host, port, (string?)null, cancellationToken);");
@@ -296,9 +302,18 @@ internal static partial class RpcHubEmitter
         sb.AppendLine($"{indent}public static global::System.Threading.Tasks.Task<{hub}> ConnectAsync(string host, int port, string? connectionKey, global::System.Threading.CancellationToken cancellationToken = default)");
         sb.AppendLine($"{indent}    => global::DRPC.Client.Network.RpcClient.ConnectAsync(host, port, connectionKey, {connectBody}, cancellationToken);");
         sb.AppendLine();
-        sb.AppendLine($"{indent}/// <summary>Connects with transport options (key, DTLS, timeout, etc.) specified in bulk via RpcEndpointOptions.</summary>");
+        sb.AppendLine($"{indent}/// <summary>Connects with transport options (transport, key, DTLS/TLS, timeout, etc.) specified in bulk via RpcEndpointOptions.</summary>");
         sb.AppendLine($"{indent}public static global::System.Threading.Tasks.Task<{hub}> ConnectAsync(string host, int port, global::DRPC.Shared.Network.RpcEndpointOptions options, global::System.Threading.CancellationToken cancellationToken = default)");
-        sb.AppendLine($"{indent}    => global::DRPC.Client.Network.RpcClient.ConnectWithOptionsAsync(host, port, options, {connectBody}, cancellationToken);");
+        sb.AppendLine($"{indent}{{");
+        sb.AppendLine($"{indent}    if (options is null)");
+        sb.AppendLine($"{indent}    {{");
+        sb.AppendLine($"{indent}        throw new global::System.ArgumentNullException(nameof(options));");
+        sb.AppendLine($"{indent}    }}");
+        sb.AppendLine();
+        sb.AppendLine($"{indent}    return options.Transport == global::DRPC.Shared.Network.RpcTransport.Tcp");
+        sb.AppendLine($"{indent}        ? global::DRPC.Client.Network.RpcClient.ConnectTcpAsync<{hub}>(host, port, options, {tcpConnectBody}, cancellationToken)");
+        sb.AppendLine($"{indent}        : global::DRPC.Client.Network.RpcClient.ConnectWithOptionsAsync(host, port, options, {connectBody}, cancellationToken);");
+        sb.AppendLine($"{indent}}}");
         sb.AppendLine();
     }
 
@@ -307,6 +322,10 @@ internal static partial class RpcHubEmitter
         string listenFactory =
             $"channel => new {hub}(h => global::DRPC.Shared.Network.HubSessionFactory.CreateRudpSession(channel, h))";
 
+        // F09: same single dispatch point as EmitConnectAsync — the options overload reads RpcEndpointOptions.Transport.
+        string tcpListenFactory =
+            $"tcpChannel => new {hub}(h => global::DRPC.Shared.Network.HubSessionFactory.CreateTcpSession(tcpChannel, h))";
+
         sb.AppendLine($"{indent}/// <summary>Listens on the port and creates a hub per peer. Disposing the returned handle stops the listener and disposes all peers.</summary>");
         sb.AppendLine($"{indent}public static global::System.Threading.Tasks.Task<global::DRPC.Shared.Network.RpcListenHandle> ListenAsync(int port, global::System.Func<{hub}, global::System.Threading.Tasks.Task> onConnected, global::System.Threading.CancellationToken cancellationToken = default)");
         sb.AppendLine($"{indent}    => ListenAsync(port, (string?)null, onConnected, cancellationToken);");
@@ -314,9 +333,18 @@ internal static partial class RpcHubEmitter
         sb.AppendLine($"{indent}public static global::System.Threading.Tasks.Task<global::DRPC.Shared.Network.RpcListenHandle> ListenAsync(int port, string? connectionKey, global::System.Func<{hub}, global::System.Threading.Tasks.Task> onConnected, global::System.Threading.CancellationToken cancellationToken = default)");
         sb.AppendLine($"{indent}    => global::DRPC.Server.Network.RpcHost.ListenAsync(port, connectionKey, {listenFactory}, onConnected, cancellationToken);");
         sb.AppendLine();
-        sb.AppendLine($"{indent}/// <summary>Listens with transport options (key, DTLS, timeout, etc.) specified in bulk via RpcEndpointOptions.</summary>");
+        sb.AppendLine($"{indent}/// <summary>Listens with transport options (transport, key, DTLS/TLS, timeout, etc.) specified in bulk via RpcEndpointOptions.</summary>");
         sb.AppendLine($"{indent}public static global::System.Threading.Tasks.Task<global::DRPC.Shared.Network.RpcListenHandle> ListenAsync(int port, global::DRPC.Shared.Network.RpcEndpointOptions options, global::System.Func<{hub}, global::System.Threading.Tasks.Task> onConnected, global::System.Threading.CancellationToken cancellationToken = default)");
-        sb.AppendLine($"{indent}    => global::DRPC.Server.Network.RpcHost.ListenWithOptionsAsync(port, options, {listenFactory}, onConnected, cancellationToken);");
+        sb.AppendLine($"{indent}{{");
+        sb.AppendLine($"{indent}    if (options is null)");
+        sb.AppendLine($"{indent}    {{");
+        sb.AppendLine($"{indent}        throw new global::System.ArgumentNullException(nameof(options));");
+        sb.AppendLine($"{indent}    }}");
+        sb.AppendLine();
+        sb.AppendLine($"{indent}    return options.Transport == global::DRPC.Shared.Network.RpcTransport.Tcp");
+        sb.AppendLine($"{indent}        ? global::DRPC.Server.Network.RpcHost.ListenTcpAsync<{hub}>(port, options, {tcpListenFactory}, onConnected, cancellationToken)");
+        sb.AppendLine($"{indent}        : global::DRPC.Server.Network.RpcHost.ListenWithOptionsAsync(port, options, {listenFactory}, onConnected, cancellationToken);");
+        sb.AppendLine($"{indent}}}");
         sb.AppendLine();
         sb.AppendLine($"{indent}public static global::System.Threading.Tasks.Task<global::DRPC.Shared.Network.RpcListenHandle> ListenAsync(int port, global::System.Threading.CancellationToken cancellationToken = default)");
         sb.AppendLine($"{indent}    => global::DRPC.Server.Network.RpcHost.ListenAsync(port, null, {listenFactory}, null, cancellationToken);");

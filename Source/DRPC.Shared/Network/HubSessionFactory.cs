@@ -1,5 +1,6 @@
 using System.Buffers;
 using Communication.Network.RUDP;
+using Communication.Network.TCP;
 using Communication.Shared.Channels;
 using Communication.Shared.Messages;
 using Communication.Shared.Sessions;
@@ -34,6 +35,23 @@ public static class HubSessionFactory
     public static ISession CreateRudpSession(IMessageChannel channel, IHubBase hub,
         Communication.Shared.Messages.MessageQueueOptions? queueOptions)
         => new RudpSession(channel, Converter, session => new DRPCMessageHandler(session, hub), queueOptions);
+
+    /// <summary>
+    /// Creates an RPC session over a TCP channel (<see cref="RpcTransport.Tcp"/>). The session owns the channel, so
+    /// disposing the session also disposes the channel. Framing is the transport's length-prefixed one, so the RPC wire
+    /// on top is identical to the RUDP path.
+    /// </summary>
+    public static ISession CreateTcpSession(IByteChannel channel, IHubBase hub)
+        => CreateTcpSession(channel, hub, null);
+
+    /// <summary>
+    /// Queue/dispatch options variant of <see cref="CreateTcpSession(IByteChannel, IHubBase)"/> — the same
+    /// <see cref="Communication.Shared.Messages.MessageQueueOptions"/> policies apply to a TCP session, so a custom hub
+    /// factory can tune both transports identically.
+    /// </summary>
+    public static ISession CreateTcpSession(IByteChannel channel, IHubBase hub,
+        Communication.Shared.Messages.MessageQueueOptions? queueOptions)
+        => new TcpSession(channel, Converter, session => new DRPCMessageHandler(session, hub), queueOptions);
 
     /// <summary>
     /// Connection options. When <paramref name="connectionKey"/> is null/empty, the transport stack's
@@ -117,8 +135,50 @@ public static class HubSessionFactory
         return options;
     }
 
-    sealed class MessageProtocolConverter : IMessageConverter
+    /// <summary>
+    /// TCP connection options (Communication 3.2.2 <c>TcpTransportOptions</c>). A positive
+    /// <paramref name="connectTimeoutMs"/> bounds an unresponsive host to that duration; 0 (default) keeps the OS
+    /// default, negative values are rejected. A positive <paramref name="maxConnections"/> caps concurrently accepted
+    /// connections (server side only); 0 (default) means unlimited, which the transport spells <c>null</c> — its setter
+    /// rejects 0 itself. Negative values are rejected. Keep-alive and <c>NoDelay</c> stay at the transport defaults
+    /// (keep-alive enabled, 60s idle / 15s interval / 4 retries; Nagle off).
+    /// When <paramref name="tls"/> is set, the connection is delivered only after a TLS 1.2/1.3 handshake completes;
+    /// null (default) means plaintext.
+    /// </summary>
+    public static TcpTransportOptions CreateTcpTransportOptions(
+        int connectTimeoutMs = 0,
+        int maxConnections = 0,
+        TcpTlsOptions? tls = null)
     {
+        if (connectTimeoutMs < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(connectTimeoutMs));
+        }
+
+        if (maxConnections < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxConnections));
+        }
+
+        var options = new TcpTransportOptions();
+
+        if (connectTimeoutMs > 0)
+        {
+            options.ConnectTimeout = connectTimeoutMs;
+        }
+
+        // DRPC's 0 means "no cap"; null is the transport's only unlimited value (its setter rejects 0).
+        options.MaxConnections = maxConnections > 0 ? maxConnections : null;
+
+        if (tls is not null)
+        {
+            options.Tls = tls;
+        }
+
+        return options;
+    }
+
+    sealed class MessageProtocolConverter : IMessageConverter    {
         public void Serialize(object message, IBufferWriter<byte> writer)
         {
             var buffer = MessageBufferWriter.Create();
