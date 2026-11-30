@@ -282,7 +282,7 @@ public abstract class HubBase : IHubBase, IDisposable
     /// <summary>Outgoing calls currently waiting for a response (the same counter the pending-call cap checks).</summary>
     public int PendingCallCount => Volatile.Read(ref _pendingCount);
 
-    /// <summary>Inbound requests currently executing, including their response send.</summary>
+    /// <summary>Inbound requests currently executing (including their response send) and inbound streams being served.</summary>
     public int InFlightRequestCount => Volatile.Read(ref _inFlightIncoming);
 
     /// <summary>Initializes the hub by opening its session through the factory.</summary>
@@ -2278,10 +2278,11 @@ public abstract class HubBase : IHubBase, IDisposable
     }
 
     /// <summary>
-    /// Graceful shutdown: refuses new incoming requests and waits until the handlers already running finish.
-    /// A request that arrives during the drain is answered with <see cref="RpcErrorCode.Overloaded"/>; a one-way
-    /// request is dropped (it has no response channel). Handlers are never cancelled — a response a completing
-    /// handler sends is delivered normally. Returns <c>true</c> when every in-flight request completed, <c>false</c>
+    /// Graceful shutdown: refuses new incoming requests and streams, and waits until the requests and streams
+    /// already running finish. A request that arrives during the drain is answered with
+    /// <see cref="RpcErrorCode.Overloaded"/>; a one-way request is dropped (it has no response channel). Handlers are
+    /// never cancelled — a response or stream element a completing handler sends is delivered normally. Returns
+    /// <c>true</c> when every in-flight request and stream completed, <c>false</c>
     /// when <paramref name="timeout"/> elapsed first (the handlers keep running; call again to keep waiting).
     /// </summary>
     /// <remarks>
@@ -2291,7 +2292,7 @@ public abstract class HubBase : IHubBase, IDisposable
     /// <see cref="Timeout.InfiniteTimeSpan"/> waits without a limit; <see cref="TimeSpan.Zero"/> polls — it reports
     /// <c>true</c> only when nothing is in flight. Cancelling the wait leaves the hub draining.
     /// </remarks>
-    /// <param name="timeout">Maximum wait for the in-flight requests to complete.</param>
+    /// <param name="timeout">Maximum wait for the in-flight requests and streams to complete.</param>
     /// <param name="cancellationToken">Cancels the wait (not the drain itself).</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative and not infinite.</exception>
     public async Task<bool> DrainAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
@@ -2590,6 +2591,10 @@ public abstract class HubBase : IHubBase, IDisposable
         using CancellationTokenSource callLifetime = new();
         try
         {
+            // Counted from serving entry, not from the handler call: a drain must wait for the whole element loop and
+            // the half-close, or it reports success and the caller's Dispose cuts the stream mid-transfer.
+            Interlocked.Increment(ref _inFlightIncoming);
+
             if (!await AwaitPeerFeatureAsync(RpcPeerFeatures.DownloadStreams, callLifetime.Token).ConfigureAwait(false))
             {
                 // The peer opened a stream this connection never negotiated — not an answerable call, so reset it
@@ -2710,9 +2715,18 @@ public abstract class HubBase : IHubBase, IDisposable
         }
         finally
         {
-            if (stream.IsOpen)
+            try
             {
-                stream.Dispose();
+                if (stream.IsOpen)
+                {
+                    stream.Dispose();
+                }
+            }
+            finally
+            {
+                // Matching decrement for the admission above; the inner finally keeps the count symmetric even if the
+                // handle's disposal throws, because a leaked count would block every later drain.
+                EndInFlightRequest();
             }
         }
     }
@@ -2936,6 +2950,10 @@ public abstract class HubBase : IHubBase, IDisposable
         using CancellationTokenSource callLifetime = new();
         try
         {
+            // Same accounting as a download: the drain must wait for the upload's handler, the response frame and the
+            // half-close before Dispose is allowed to disconnect the peer.
+            Interlocked.Increment(ref _inFlightIncoming);
+
             if (!await AwaitPeerFeatureAsync(RpcPeerFeatures.UploadStreams, callLifetime.Token).ConfigureAwait(false))
             {
                 // Same rule as the download gate: unknown is not the same as refused, so the wait above decides first.
@@ -3036,9 +3054,17 @@ public abstract class HubBase : IHubBase, IDisposable
         }
         finally
         {
-            if (stream.IsOpen)
+            try
             {
-                stream.Dispose();
+                if (stream.IsOpen)
+                {
+                    stream.Dispose();
+                }
+            }
+            finally
+            {
+                // Matching decrement for the admission above; a leaked count would block every later drain.
+                EndInFlightRequest();
             }
         }
     }

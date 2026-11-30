@@ -168,7 +168,7 @@ That is the full loop: `ListenAsync` on the server, `ConnectAsync` on the client
 | `DRPC.Client` / `DRPC.Server` | Side-specific hub bases, generated `ConnectAsync` / `ListenAsync` wiring |
 | `DRPC.CodeGenerator` | Roslyn source generator (development dependency, analyzer-only reference) |
 
-Current versions: DRPC packages **3.11.0** (release tags are authoritative), `MessageProtocol` **3.6.0** (the unified `[Message]` attribute — see below), `Communication.Network.RUDP.*` / `Communication.Network.TCP.*` / `Communication.Shared` **3.2.2**.
+Current versions: DRPC packages **3.11.2** (release tags are authoritative), `MessageProtocol` **3.6.0** (the unified `[Message]` attribute — see below), `Communication.Network.RUDP.*` / `Communication.Network.TCP.*` / `Communication.Shared` **3.2.2**.
 
 Runtime packages target `netstandard2.1` and run on Unity and other `netstandard2.1`-capable frameworks. Building this repository or the sandbox from source requires the .NET 10 SDK.
 
@@ -611,7 +611,7 @@ hub.Dispose();                              // cancels pending calls, closes the
 
 - `MaxConcurrentIncoming` (default 32): excess non-one-way calls get `Overloaded`; one-way calls are dropped. Only set it immediately after connection or while idle. `0` = unlimited (the previous default).
 - `MaxPendingCalls` (default 256): `0` = unlimited (the previous default).
-- Graceful shutdown (opt-in): `await handle.DrainAsync(TimeSpan.FromSeconds(10))` stops accepting, refuses new requests (`Overloaded` / one-way dropped) and waits for the handlers already running; then call `Dispose()`. `Dispose()` alone keeps its immediate, non-waiting behavior.
+- Graceful shutdown (opt-in): `await handle.DrainAsync(TimeSpan.FromSeconds(10))` stops accepting, refuses new requests and streams (`Overloaded` / one-way dropped) and waits for the handlers and stream transfers already running; then call `Dispose()`. `Dispose()` alone keeps its immediate, non-waiting behavior.
 - `SendErrorDetails` (default `true`): `false` sends a fixed generic message instead of exception details — recommended for internet-exposed endpoints. Server-side trace logs always keep the full detail.
 - `AuthorizeRequestAsync(int methodId)`: override on a server hub for per-method permission checks. Denials return `PermissionDenied` (one-way calls are dropped silently). The check runs before the method table lookup, so it does not reveal whether a method exists.
 - `LastDisconnectReason`: read inside the `Disconnected` handler for the observed cause of the drop.

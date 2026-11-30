@@ -3,10 +3,10 @@ project: DS_RPC
 type: reference
 status: stable
 tags: [reference, api, packages, nuget]
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
-# Public-API — 재구축 3.11.0
+# Public-API — 재구축 3.11.2
 
 사용자가 실제로 만지는 표면만 싣는다. 생성 산출물(`{Hub}.g.cs`)의 멤버는 §생성기가 만드는 것 참고.
 
@@ -20,7 +20,7 @@ updated: 2026-11-30
 | `CommunicationPackageVersion` | `3.2.2` | `Communication.Shared`, `Communication.Network.RUDP.{Shared,Client,Server}`, `Communication.Network.TCP.{Shared,Client,Server}` (라운드 3a 에서 2.9.0 → 3.2.2 — TCP 전송(`TcpConnector`/`TcpListener`/`TcpSession`)·`TlsHandshake`·keep-alive 표면 채택) |
 
 저장소 자체는 어떤 형제 프로젝트 경로도 참조하지 않는다(`Source/Sandbox/Test`의 csproj에서 `ProjectReference` 가
-`../../DS_…` 로 가는 경우 없음 — 계약 확인 항목). DRPC 패키지 자체 버전은 릴리스 태그(`v*`)가 권위 — 현재 **3.11.0**(Round L 3b — F07a 서버→클라이언트 다운로드 스트림 + F07b 클라이언트→서버 업로드 스트림, MP 3.6.0·Communication 3.2.2 핀, add-only; 직전 **3.10.0**(F09 TCP 전송 선택, add-only); 3.9.0 은 Round 1 감사 — F06 피어 신원·F08 세션 재개, add-only; 3.8.0 은 협상·취소·관측성·다중 엔드포인트, 3.7.0 은 Round 1 감사 — MP 3.2.2·Communication 2.8.0 핀, 3.6.0 은 MP 3.2.1·Communication 2.7.1 채택).
+`../../DS_…` 로 가는 경우 없음 — 계약 확인 항목). DRPC 패키지 자체 버전은 릴리스 태그(`v*`)가 권위 — 현재 **3.11.2**(L 라운드 6 — `DrainAsync` 가 진행 중 스트림 서빙까지 대기, patch; 직전 **3.11.0**(Round L 3b — F07a 서버→클라이언트 다운로드 스트림 + F07b 클라이언트→서버 업로드 스트림, MP 3.6.0·Communication 3.2.2 핀, add-only; 직전 **3.10.0**(F09 TCP 전송 선택, add-only); 3.9.0 은 Round 1 감사 — F06 피어 신원·F08 세션 재개, add-only; 3.8.0 은 협상·취소·관측성·다중 엔드포인트, 3.7.0 은 Round 1 감사 — MP 3.2.2·Communication 2.8.0 핀, 3.6.0 은 MP 3.2.1·Communication 2.7.1 채택).
 
 ### MessageCategory 니블 배분표 (MessageProtocol 3.0.0 마이그레이션, 2026-09-11)
 
@@ -124,9 +124,9 @@ public abstract class ServerHub<TSPD, TCPD> : HubBase<TSPD, TCPD> { /* 위와 �
 | `protected bool ShouldSendToPeer(string methodName)` | 생성된 one-way 스텁이 호출하는 수신자 판정. 필터 없으면 항상 true(동작 불변) |
 | `protected RpcCallContext CurrentCallContext { get; }` | 진행 중 수신 호출의 컨텍스트(`CallId`·`CancellationToken`·`Deadline`). 생성 스텁이 핸들러에 전달 |
 | `protected Task ProcessRequestAsync(RequestEnvelope envelope)` | 취소·예산을 실은 디스패치 시임(V1 오버로드는 그대로 유지). 테스트 이중 관측용 |
-| `int PendingCallCount { get; }` · `int InFlightRequestCount { get; }` | 대기 중 outgoing 호출 수 · 진행 중 수신 요청 수(진단·누수 확인) |
+| `int PendingCallCount { get; }` · `int InFlightRequestCount { get; }` | 대기 중 outgoing 호출 수 · 진행 중 수신 요청·스트림 서빙 수(진단·누수 확인) |
 | `int MaxPendingCalls { get; set; }` | 기본 **256**. 0 = 무제한(이전 기본 동작 복원). 응답 대기 중 outgoing 호출 상한 — 도달 시 새 호출은 즉시 `InvalidOperationException`(fail-fast). 검사·등록 경쟁으로 순간적 초과 가능(근사 강제) |
-| `Task<bool> DrainAsync(TimeSpan timeout, CancellationToken cancellationToken = default)` | 그레이스풀 종료: 새 수신 요청 거부(non-one-way 는 `Overloaded`, one-way 는 폐기) 후 **진행 중 핸들러가 끝날 때까지 대기**. true = 전부 완료, false = 타임아웃(핸들러는 취소되지 않음). 단방향 래치 — 한 번 시작한 허브는 남은 수명 동안 새 요청을 받지 않는다. 음수 타임아웃(무한 제외)은 `ArgumentOutOfRangeException` |
+| `Task<bool> DrainAsync(TimeSpan timeout, CancellationToken cancellationToken = default)` | 그레이스풀 종료: 새 수신 요청·스트림 거부(non-one-way 는 `Overloaded`, one-way 는 폐기) 후 **진행 중 핸들러와 스트림 서빙이 끝날 때까지 대기**. true = 전부 완료, false = 타임아웃(핸들러는 취소되지 않음). 단방향 래치 — 한 번 시작한 허브는 남은 수명 동안 새 요청을 받지 않는다. 음수 타임아웃(무한 제외)은 `ArgumentOutOfRangeException` |
 | `event Action? Disconnected` | 끊김 1회(대기 호출은 이미 실패 처리된 뒤) |
 | `void Disconnect()` | 대기 취소 + 세션 끊김 + 이벤트 |
 | `void NotifyDisconnected(Exception? reason)` · `void NotifyDisconnected(Exception? reason, DisconnectReason disconnectReason)` · `void NotifyDisconnected(Exception? reason, DisconnectReason? disconnectReason)` | 수신 경로(세션 이벤트)가 호출. 사유가 있으면 `LastDisconnectReason` 에 기록한 뒤 대기 호출을 실패시키고 `Disconnected` 를 1회 발화. **비-널러블 오버로드가 `IHubBase` 구현**이므로 인터페이스 타입(`DRPCMessageHandler`)으로 호출해도 사유가 유실되지 않는다. `null` 리터럴은 널러블 오버로드로만 해석된다(비-널러블 enum 으로 변환 불가 — 모호성 없음). DIM 지원은 Unity 6 IL2CPP 실기에서 확인됨 — [[../03-Reference/IL2CPP-Verification|IL2CPP-Verification]] |

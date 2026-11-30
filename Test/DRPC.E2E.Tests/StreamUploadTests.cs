@@ -197,6 +197,30 @@ public class StreamUploadTests
     }
 
     [Fact]
+    public async Task Listener_drain_does_not_return_true_while_an_upload_stream_is_in_progress()
+    {
+        var (client, handle, server) = await PairAsync(new StreamOptions());
+        using (client)
+        using (handle)
+        {
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            Task<int> call = client.SumAsync(
+                EndlessNumbers(_ => { }, cancellation.Token), cancellation.Token);
+
+            await WaitUntilAsync(() => server.Consumed >= 5, "the handler to consume a few elements");
+
+            // The upload is being served: a drain must not report success while its handler is still pulling elements.
+            Assert.False(await handle.DrainAsync(TimeSpan.FromMilliseconds(300)));
+
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+
+            // Ending the stream releases its in-flight count, so the same latch now drains to true (no leaked count).
+            Assert.True(await handle.DrainAsync(TimeSpan.FromSeconds(15)));
+        }
+    }
+
+    [Fact]
     public async Task Upload_stream_fault_reaches_the_caller()
     {
         var (client, handle, server) = await PairAsync(new StreamOptions());
