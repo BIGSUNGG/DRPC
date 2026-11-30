@@ -1521,5 +1521,131 @@ public class RpcHubGeneratorTests
         Assert.Empty(result.CompileErrors());
     }
 
+    [Fact]
+    public void Stream_method_emits_a_download_enumerable_and_an_element_payload_pair()
+    {
+        // F07a: an IAsyncEnumerable<T> return means "server→client download stream". The stub is not a Task, and the
+        // payload helpers describe the element, not the enumerable (which is not a wire type).
+        var result = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 31)] IAsyncEnumerable<int> Count(int count);"));
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Contains(" CountAsync(global::System.Int32 count", result.GeneratedSource);
+        Assert.Contains("OpenDownloadStreamAsync<", result.GeneratedSource);
+        Assert.Contains("(31, __payload, __ReadElement_", result.GeneratedSource);
+        Assert.Contains("__WriteElement_", result.GeneratedSource);
+        Assert.Contains("__ReadElement_", result.GeneratedSource);
+        Assert.DoesNotContain("__WriteReturn_ITestServerProcedures_Count(", result.GeneratedSource);
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void Stream_method_is_served_by_a_stream_handler_instead_of_a_call_action()
+    {
+        // A stream method must not land in __actions: that table answers one call with one byte[], and its handler
+        // signature cannot carry an element sequence.
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 32)] IAsyncEnumerable<int> Count(int count);",
+            hubBody: """
+                private partial async IAsyncEnumerable<int> Count_Implementation(int count)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        yield return i;
+                    }
+
+                    await Task.CompletedTask;
+                }
+                """));
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Contains("__streams.Add(32, Count_Streamed)", result.GeneratedSource);
+        Assert.Contains("PublishStreamHandlers(__streams)", result.GeneratedSource);
+        Assert.DoesNotContain("__actions.Add(32", result.GeneratedSource);
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void DRPCGEN015_when_a_stream_method_is_generic()
+    {
+        var result = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 34)] IAsyncEnumerable<T> Count<T>(int count) where T : struct;"));
+
+        Diagnostic_AssertIds(result, "DRPCGEN015");
+        Assert.Contains("be generic", result.WithId("DRPCGEN015").Single().GetMessage());
+    }
+
+    [Fact]
+    public void Upload_method_emits_a_task_stub_and_an_element_payload_pair()
+    {
+        // F07b: an IAsyncEnumerable<T> parameter means "client→server upload stream". The stub stays a Task — the
+        // elements are the argument's stream, and the method's return payload is still the answer.
+        var result = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 35)] int Sum(IAsyncEnumerable<int> values, int scale);"));
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Contains(" SumAsync(global::System.Collections.Generic.IAsyncEnumerable<", result.GeneratedSource);
+        Assert.Contains("SendUploadStreamAsync<global::System.Int32>(35, __payload, values,", result.GeneratedSource);
+        Assert.Contains("__WriteElement_", result.GeneratedSource);
+        Assert.Contains("__ReadElement_", result.GeneratedSource);
+        Assert.Contains("__WriteReturn_ITestServerProcedures_Sum(", result.GeneratedSource);
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void Upload_method_is_served_by_an_upload_handler_instead_of_a_call_action()
+    {
+        // The upload handler receives raw element frames, so it cannot live in __actions (one byte[] in, one out) and it
+        // is not a download handler either — a separate table is what keeps the two directions apart.
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 36)] int Sum(IAsyncEnumerable<int> values);",
+            hubBody: """
+                private partial async Task<int> Sum_Implementation(IAsyncEnumerable<int> values)
+                {
+                    int total = 0;
+                    await foreach (int value in values)
+                    {
+                        total += value;
+                    }
+
+                    return total;
+                }
+                """));
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Contains("__uploads.Add(36, Sum_Uploaded)", result.GeneratedSource);
+        Assert.Contains("PublishUploadHandlers(__uploads)", result.GeneratedSource);
+        Assert.Contains("ReadUploadElementsAsync<", result.GeneratedSource);
+        Assert.DoesNotContain("__actions.Add(36", result.GeneratedSource);
+        Assert.DoesNotContain("__streams.Add", result.GeneratedSource);
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void DRPCGEN016_rejects_upload_stream_shapes()
+    {
+        // An upload answers with the method's return payload, so every shape that hides or duplicates that answer is
+        // refused at generation time instead of half-working at run time.
+        var oneWay = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableUnordered, 37, OneWay = true)] void N(IAsyncEnumerable<int> values);"));
+        Diagnostic_AssertIds(oneWay, "DRPCGEN016");
+        Assert.Contains("be one-way", oneWay.WithId("DRPCGEN016").Single().GetMessage());
+
+        var validation = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 38, Validation = true)] int N(IAsyncEnumerable<int> values);"));
+        Diagnostic_AssertIds(validation, "DRPCGEN016");
+        Assert.Contains("enable Validation", validation.WithId("DRPCGEN016").Single().GetMessage());
+
+        var two = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 39)] int N(IAsyncEnumerable<int> a, IAsyncEnumerable<int> b);"));
+        Diagnostic_AssertIds(two, "DRPCGEN016");
+        Assert.Contains("more than one", two.WithId("DRPCGEN016").Single().GetMessage());
+
+        var both = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 40)] IAsyncEnumerable<int> N(IAsyncEnumerable<int> values);"));
+        Diagnostic_AssertIds(both, "DRPCGEN016");
+        Assert.Contains("receive and return a stream", both.WithId("DRPCGEN016").Single().GetMessage());
+    }
+
     static int CountTokens(string source, string token) => source.Split(token).Length - 1;
 }

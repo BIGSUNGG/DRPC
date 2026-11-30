@@ -3,7 +3,7 @@ project: DS_RPC
 type: reference
 status: stable
 tags: [reference, packages, nuget]
-updated: 2026-09-14
+updated: 2026-11-30
 ---
 
 # Packages
@@ -14,9 +14,9 @@ NuGet 게시 5패키지. **패키지 설명(Description)의 원천은 각 csproj
 | -------- | ----- | ------ | ------ |
 | `DRPC.Attribute` | netstandard2.1 | (없음) | 계약 선언 — `[RemoteProcedure]`·`RpcDeliveryMode`·OneWay/TimeoutMs/Validation/제네릭 옵션. 계약 프로젝트 전용 |
 | `DRPC.CodeGenerator` | netstandard2.0 | CodeAnalysis(팩 내 미포함) | Roslyn 소스 생성기 — Analyzer 참조. 스텁·디스패치·접속·페이로드 생성 + DRPCGEN 진단 |
-| `DRPC.Shared` | netstandard2.1 | Attribute + MessageProtocol·Communication.Shared·Communication.Network.RUDP.Shared(NuGet) | 공통 런타임 — `HubBase`·와이어 메시지·`RpcFaultException` 오류 모델·수신 라우팅 |
-| `DRPC.Client` | netstandard2.1 | Shared + RUDP.Client(NuGet) | 클라이언트 허브·RUDP 접속(DTLS 1.2 옵션) |
-| `DRPC.Server` | netstandard2.1 | Shared + RUDP.Server(NuGet) | 서버 허브·RUDP 리스너(연결 키·인증 훅·DTLS 1.2 옵션) |
+| `DRPC.Shared` | netstandard2.1 | Attribute + MessageProtocol·Communication.Shared·Communication.Network.RUDP.Shared·Communication.Network.TCP.Shared(NuGet) | 공통 런타임 — `HubBase`·와이어 메시지·`RpcFaultException` 오류 모델·수신 라우팅·전송 선택(`RpcTransport`) |
+| `DRPC.Client` | netstandard2.1 | Shared + RUDP.Client·TCP.Client(NuGet) | 클라이언트 허브·RUDP/TCP 접속(DTLS 1.2 / TLS 1.2·1.3 옵션) |
+| `DRPC.Server` | netstandard2.1 | Shared + RUDP.Server·TCP.Server(NuGet) | 서버 허브·RUDP/TCP 리스너(연결 키·인증 훅·전송별 TLS 옵션) |
 
 ## Unity 소비 — 메인라인 통합 (3.5.0부터)
 

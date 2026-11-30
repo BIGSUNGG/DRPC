@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Communication.Shared.Connection;
 using Communication.Shared.Sessions;
+using Communication.Shared.Streaming;
 using DRPC.Shared.Interface;
 using DRPC.Shared.Message;
 
@@ -293,6 +294,10 @@ public abstract class HubBase : IHubBase, IDisposable
         }
 
         _session = sessionFactory.Invoke(this);
+
+        // F07a: the stream channel is a session event, not a message handler, so the hub subscribes once per session. A
+        // session whose pipeline has no Streams configured never raises it, so this costs a null-event add by default.
+        SubscribeStreamChannel(_session);
     }
 
     /// <summary>The transport entry point, also used to observe session events. Protected surface used by generated code.</summary>
@@ -369,6 +374,22 @@ public abstract class HubBase : IHubBase, IDisposable
     /// </remarks>
     public RpcPeerFeatures PeerFeatures => (RpcPeerFeatures)Volatile.Read(ref _negotiatedFeatures);
 
+    /// <summary>
+    /// The feature bits this end advertises on the hello. F07a's download-stream bit is advertised only when the endpoint
+    /// configured <see cref="RpcEndpointOptions.Streams"/>: an endpoint that never enabled the stream channel keeps the
+    /// pre-F07 feature set on the wire, so the negotiation result of an existing deployment does not change.
+    /// </summary>
+    RpcPeerFeatures LocalFeatures
+    {
+        get
+        {
+            RpcPeerFeatures features = RpcContract.LocalFeatures;
+            return _endpointOptions?.Streams is null
+                ? features
+                : features | RpcPeerFeatures.DownloadStreams | RpcPeerFeatures.UploadStreams;
+        }
+    }
+
     int _negotiatedFeatures;
     int _helloSent;
     int _helloAckSent;
@@ -378,6 +399,95 @@ public abstract class HubBase : IHubBase, IDisposable
     string? _peerContractHash;
     string? _contractHash;
     RpcEndpointOptions? _endpointOptions;
+
+    /// <summary>
+    /// Completes when this connection's negotiation stops being <i>pending</i> — a hello/ack was processed, or the
+    /// connection ended. Completion says "no longer pending", never "streams agreed": a waiter re-reads
+    /// <see cref="PeerFeatures"/>. Per connection, so a new session completes this one and installs a fresh signal.
+    /// </summary>
+    TaskCompletionSource<bool> _negotiationSettled = NewNegotiationSignal();
+
+    static TaskCompletionSource<bool> NewNegotiationSignal()
+        => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Whether this connection negotiates at all — without a hello, no feature bit can ever arrive.</summary>
+    bool NegotiationExpected => _endpointOptions?.EnableFeatureNegotiation == true;
+
+    /// <summary>Wakes every negotiation waiter without claiming any feature was granted.</summary>
+    void SettleNegotiation() => Volatile.Read(ref _negotiationSettled).TrySetResult(true);
+
+    /// <summary>Bound for the negotiation wait when <see cref="RpcTimeout"/> is unlimited: a gate must give up.</summary>
+    static readonly TimeSpan NegotiationWaitFallback = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// True when <paramref name="feature"/> is shared with the peer, waiting while the negotiation is still in flight.
+    /// </summary>
+    /// <remarks>
+    /// A hello is an ordinary message, so the peer's first stream frame can reach a serving gate before the hello is
+    /// read: evaluating the gate first aborted a stream the peer was entitled to, because a connection whose hello is
+    /// still queued looked exactly like one that never negotiates (F07c). The wait is bounded by
+    /// <see cref="RpcTimeout"/> — <see cref="NegotiationWaitFallback"/> when that is unlimited — and a connection that
+    /// ends wakes it, so a peer that never answers fails the call instead of holding it forever. Both "settled without
+    /// the bit" and "never answered" return false: the caller must not continue into an unagreed stream either way.
+    /// </remarks>
+    async ValueTask<bool> AwaitPeerFeatureAsync(RpcPeerFeatures feature, CancellationToken cancellationToken)
+    {
+        if ((PeerFeatures & feature) == feature)
+        {
+            return true;
+        }
+
+        // No hello was sent and none is expected here, so no bit can arrive: the verdict is final and waiting would only
+        // add latency to a refusal that is already certain.
+        if (!NegotiationExpected)
+        {
+            return false;
+        }
+
+        TaskCompletionSource<bool> signal = Volatile.Read(ref _negotiationSettled);
+        if (!signal.Task.IsCompleted)
+        {
+            TimeSpan budget = RpcTimeout;
+            if (budget == Timeout.InfiniteTimeSpan || budget <= TimeSpan.Zero)
+            {
+                budget = NegotiationWaitFallback;
+            }
+
+            using var waitGate = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Task expiry = Task.Delay(budget, waitGate.Token);
+            await Task.WhenAny(signal.Task, expiry).ConfigureAwait(false);
+            // Stops the timer now instead of leaving it scheduled for a wait that already ended.
+            waitGate.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        return (PeerFeatures & feature) == feature;
+    }
+
+    /// <summary>
+    /// Refuses a stream call this connection has not agreed to, before a single stream frame is written (F07c).
+    /// </summary>
+    /// <remarks>
+    /// Refusing locally is not politeness: an endpoint with no stream channel treats the first stream frame as a protocol
+    /// error and drops the whole session, so a premature frame would cost the connection, not just the stream. The peer's
+    /// hello may still be queued when the caller makes its first stream call right after connect, so the gate waits for it
+    /// (bounded, see <see cref="AwaitPeerFeatureAsync"/>) instead of guessing either way.
+    /// </remarks>
+    async ValueTask RequirePeerStreamFeatureAsync(RpcPeerFeatures feature, string direction, CancellationToken cancellationToken)
+    {
+        if (await AwaitPeerFeatureAsync(feature, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        string reason = Volatile.Read(ref _peerContractVersion) == NoPeerHello
+            ? "the peer never completed its feature negotiation on this connection"
+            : "the peer did not advertise the stream bit in its feature negotiation";
+
+        throw new NotSupportedException(
+            $"The peer cannot take {direction} streams: {reason}. RpcEndpointOptions.Streams must be assigned on both ends " +
+            "with EnableFeatureNegotiation = true.");
+    }
 
     /// <summary>Hub ids are process-local and monotonic; 0 is never handed out so a filter can treat it as "unknown".</summary>
     static long s_nextConnectionId;
@@ -415,6 +525,9 @@ public abstract class HubBase : IHubBase, IDisposable
 
             Volatile.Write(ref _identityRequired, identity.IsVerificationRequired ? 1 : 0);
         }
+
+        // Streams/negotiation compatibility is validated in RpcEndpointOptions.ToTcpTransportOptions (the one gate both
+        // ConnectAsync and ListenAsync pass through before any hub exists), so it fails at connect time, not per peer.
 
         if (endpointOptions.SessionResume is { } resume)
         {
@@ -513,7 +626,7 @@ public abstract class HubBase : IHubBase, IDisposable
             return;
         }
 
-        SendNegotiationMessage(new RpcPeerHelloMessage(RpcContract.Version, (uint)RpcContract.LocalFeatures, LocalContractHash()));
+        SendNegotiationMessage(new RpcPeerHelloMessage(RpcContract.Version, (uint)LocalFeatures, LocalContractHash()));
     }
 
     void SendHelloAck()
@@ -523,7 +636,7 @@ public abstract class HubBase : IHubBase, IDisposable
             return;
         }
 
-        SendNegotiationMessage(new RpcPeerHelloAckMessage(RpcContract.Version, (uint)RpcContract.LocalFeatures, LocalContractHash()));
+        SendNegotiationMessage(new RpcPeerHelloAckMessage(RpcContract.Version, (uint)LocalFeatures, LocalContractHash()));
     }
 
     string LocalContractHash() => _contractHash ?? RpcContract.UnhashedContract;
@@ -575,8 +688,10 @@ public abstract class HubBase : IHubBase, IDisposable
     void Negotiate(int contractVersion, uint featureFlags, string? contractHash, bool replyWithAck)
     {
         // Only the intersection is enabled — a feature one end does not advertise is silently off, never an error.
-        var shared = (RpcPeerFeatures)(featureFlags & (uint)RpcContract.LocalFeatures);
+        var shared = (RpcPeerFeatures)(featureFlags & (uint)LocalFeatures);
         Volatile.Write(ref _negotiatedFeatures, (int)shared);
+        // Wakes a gate that is waiting for this verdict — after the write above, so a woken waiter cannot read 0.
+        SettleNegotiation();
         // Hash first, then the version: EvaluateContract serializes on _contractGate and only reads the hash once the
         // version says a hello arrived, so the pair it compares is always the one that hello carried.
         _peerContractHash = contractHash;
@@ -911,6 +1026,8 @@ public abstract class HubBase : IHubBase, IDisposable
 
         // Volatile: the field is read without a lock from the send paths, and this write must be visible to them.
         Volatile.Write(ref _session, session);
+        // The stream event belongs to the session, so the reconnect must re-subscribe on the new one.
+        SubscribeStreamChannel(session);
         ResetNegotiationForNewSession();
 
         if (_endpointOptions?.EnableFeatureNegotiation == true)
@@ -976,6 +1093,9 @@ public abstract class HubBase : IHubBase, IDisposable
         }
 
         Volatile.Write(ref _negotiatedFeatures, 0);
+        // The next connection negotiates from scratch, so it gets a fresh pending signal; the old one wakes (a stream call
+        // parked on the previous session must not inherit a verdict nobody re-proved).
+        Interlocked.Exchange(ref _negotiationSettled, NewNegotiationSignal()).TrySetResult(true);
         Volatile.Write(ref _helloSent, 0);
         Volatile.Write(ref _helloAckSent, 0);
         _contractMismatchRejected = false;
@@ -2100,6 +2220,9 @@ public abstract class HubBase : IHubBase, IDisposable
 
     void NotifyDisconnectedCore(Exception? reason, DisconnectReason? disconnectReason)
     {
+        // A gate waiting for the hello ends with the connection: its verdict is "not negotiated", never a hang.
+        SettleNegotiation();
+
         if (disconnectReason is { } observed)
         {
             LastDisconnectReason = observed;
@@ -2271,6 +2394,687 @@ public abstract class HubBase : IHubBase, IDisposable
             SemaphoreSlim? gate = _incomingGate;
             Volatile.Write(ref _incomingGate, null);
             gate?.Dispose();
+        }
+    }
+
+    // ---- server→client download streams (F07a) ----
+
+    /// <summary>Nothing published: a hand-built hub answers <see cref="RpcErrorCode.UnknownMethod"/> for every stream.</summary>
+    static readonly Dictionary<int, Func<byte[], CancellationToken, IAsyncEnumerable<byte[]>>> NoStreamHandlers = new();
+
+    /// <summary>MethodId → stream handler. Published by generated hubs only; null-shaped until then, so an inbound stream
+    /// is answered with a fault instead of being silently accepted.</summary>
+    Dictionary<int, Func<byte[], CancellationToken, IAsyncEnumerable<byte[]>>> _streamHandlers = NoStreamHandlers;
+
+    /// <summary>
+    /// Publishes the generated inbound table for server→client download streams. Kept beside
+    /// <see cref="PublishMethodTable"/> rather than inside it: a stream handler has a different shape (it produces a
+    /// sequence, not one response payload) and a hub with no stream method must stay byte-identical on the wire.
+    /// </summary>
+    protected void PublishStreamHandlers(Dictionary<int, Func<byte[], CancellationToken, IAsyncEnumerable<byte[]>>> streamHandlers)
+    {
+        if (streamHandlers is null)
+        {
+            throw new ArgumentNullException(nameof(streamHandlers));
+        }
+
+        Volatile.Write(ref _streamHandlers, streamHandlers);
+    }
+
+    void SubscribeStreamChannel(ISession session)
+    {
+        // Only a transport with a stream channel (TCP today) exposes the event at all; RUDP sessions never have one.
+        if (session is Session streamSession)
+        {
+            streamSession.StreamOpened += OnStreamOpened;
+        }
+    }
+
+    /// <summary>
+    /// Enumerates a server→client download stream (F07a). The generated stub for a contract method whose return type is
+    /// <c>IAsyncEnumerable&lt;T&gt;</c> calls this: one DS_Communication stream is opened, the method id and the same
+    /// parameter bytes a request would carry are written once, and each frame the handler produced is deserialized into
+    /// <typeparamref name="T"/>.
+    /// </summary>
+    /// <remarks>
+    /// Requires <see cref="RpcEndpointOptions.Streams"/> on BOTH ends, <c>EnableFeatureNegotiation = true</c>, and a TCP
+    /// transport (RUDP has no stream channel). Breaking out of the enumeration aborts the stream, so the handler stops
+    /// instead of producing into a window nobody reads. Flow control is DS_Communication's credit window; this method
+    /// never buffers more than one element.
+    /// </remarks>
+    protected async IAsyncEnumerable<T> OpenDownloadStreamAsync<T>(
+        int methodId,
+        byte[] parameterData,
+        Func<byte[], T> readElement,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        if (parameterData is null)
+        {
+            throw new ArgumentNullException(nameof(parameterData));
+        }
+
+        if (readElement is null)
+        {
+            throw new ArgumentNullException(nameof(readElement));
+        }
+
+        IStreamHandle stream = await OpenDownloadStreamHandleAsync(methodId, parameterData, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            while (true)
+            {
+                RpcStreamFrame? frame = await ReadDownloadStreamFrameAsync(stream, cancellationToken).ConfigureAwait(false);
+                if (frame is null)
+                {
+                    yield break;
+                }
+
+                RpcStreamFrame current = frame.Value;
+                if (current.Tag == RpcStreamFrames.TagFault)
+                {
+                    (int errorCode, string message) = RpcStreamFrames.DecodeFault(current.Payload);
+                    throw new RpcFaultException(0, errorCode, message);
+                }
+
+                if (current.Tag != RpcStreamFrames.TagElement)
+                {
+                    throw new RpcFaultException(0, RpcErrorCode.Unhandled,
+                        $"The peer sent an unknown RPC download-stream frame (tag {current.Tag}).");
+                }
+
+                yield return readElement(current.Payload);
+            }
+        }
+        finally
+        {
+            // Aborts a stream the caller abandoned half way (break, throw, cancellation); a no-op once both halves closed.
+            stream.Dispose();
+        }
+    }
+
+    async Task<IStreamHandle> OpenDownloadStreamHandleAsync(int methodId, byte[] parameterData, CancellationToken cancellationToken)
+    {
+        await RequirePeerStreamFeatureAsync(RpcPeerFeatures.DownloadStreams, "server→client download", cancellationToken).ConfigureAwait(false);
+        IStreamHandle stream = await OpenStreamChannelAsync(RpcDownloadStream.Route, "download", cancellationToken).ConfigureAwait(false);
+        long callId = Interlocked.Increment(ref _nextCallId);
+        try
+        {
+            byte[] request = RpcStreamFrames.EncodeRequest(methodId, callId, parameterData);
+            await RpcStreamFrames.WriteAsync(stream, RpcStreamFrames.TagRequest, request, cancellationToken).ConfigureAwait(false);
+            // Half-close: the request is complete, so the peer's read returns 0 once it consumed this frame.
+            await stream.CompleteAsync().ConfigureAwait(false);
+            return stream;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Opens one stream on this end's session, or explains why this endpoint has no stream channel.</summary>
+    async Task<IStreamHandle> OpenStreamChannelAsync(string route, string direction, CancellationToken cancellationToken)
+    {
+        if (_session is not Session session)
+        {
+            throw new NotSupportedException("The session does not expose a stream channel.");
+        }
+
+        try
+        {
+            return await session.OpenStreamAsync(route, null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (NotSupportedException ex)
+        {
+            // DS_Communication raises this when MessageQueueOptions.Streams is unset on this end.
+            throw new NotSupportedException(
+                "The stream channel is not enabled on this endpoint: assign RpcEndpointOptions.Streams (and pass it through " +
+                $"HubSessionFactory.CreateQueueOptions) to use a {direction} stream.", ex);
+        }
+    }
+
+    static async ValueTask<RpcStreamFrame?> ReadDownloadStreamFrameAsync(IStreamHandle stream, CancellationToken cancellationToken)
+    {
+        // Decided before the read: after a cancel the outcome of a read no longer matters, and a stream the cancel itself
+        // reset would otherwise be reported as a reset (the reset and the cancel race inside the channel).
+        cancellationToken.ThrowIfCancellationRequested();
+
+        try
+        {
+            return await RpcStreamFrames.ReadAsync(stream, cancellationToken).ConfigureAwait(false);
+        }
+        catch (StreamAbortedException ex)
+        {
+            // A local cancel already aborted the stream: report the cancellation, not the reset it caused.
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+
+            throw new RpcFaultException(0, RpcErrorCode.SessionLost, "The RPC download stream was reset: " + ex.Message);
+        }
+        catch (System.IO.InvalidDataException ex)
+        {
+            stream.Abort();
+            throw new RpcFaultException(0, RpcErrorCode.Unhandled, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Inbound stream admission. <see cref="Session.StreamOpened"/> is raised on the connection's receive loop, so the work
+    /// is handed to its own task: blocking here would stall every message on the session.
+    /// </summary>
+    void OnStreamOpened(object? sender, StreamOpenedEventArgs e)
+    {
+        IStreamHandle stream = e.Stream;
+        if (string.Equals(stream.Route, RpcDownloadStream.Route, StringComparison.Ordinal))
+        {
+            _ = ServeDownloadStreamAsync(stream);
+            return;
+        }
+
+        if (string.Equals(stream.Route, RpcUploadStream.Route, StringComparison.Ordinal))
+        {
+            _ = ServeUploadStreamAsync(stream);
+            return;
+        }
+
+        // The event is multicast: another subscriber owns this route, and aborting it would break their stream.
+    }
+
+    /// <summary>Serves one inbound download stream: request frame → handler → one frame per element → half-close.</summary>
+    async Task ServeDownloadStreamAsync(IStreamHandle stream)
+    {
+        // Owned by this stream only: the handler's token fires when the consumer resets the stream, and every write below
+        // observes that reset as a StreamAbortedException.
+        using CancellationTokenSource callLifetime = new();
+        try
+        {
+            if (!await AwaitPeerFeatureAsync(RpcPeerFeatures.DownloadStreams, callLifetime.Token).ConfigureAwait(false))
+            {
+                // The peer opened a stream this connection never negotiated — not an answerable call, so reset it
+                // unanswered. Nothing was read or produced, and the session survives: a stream reset is not a transport
+                // failure. The wait above is what keeps a peer whose hello is still queued from being treated the same.
+                stream.Abort();
+                return;
+            }
+
+            RpcStreamFrame? request = await RpcStreamFrames.ReadAsync(stream, callLifetime.Token).ConfigureAwait(false);
+            if (request is not { Tag: RpcStreamFrames.TagRequest } frame)
+            {
+                await SendDownloadStreamFaultAsync(stream, RpcErrorCode.ValidationFailed,
+                    "The RPC download stream did not start with a request frame.").ConfigureAwait(false);
+                return;
+            }
+
+            (int methodId, long callId, byte[] parameters) = RpcStreamFrames.DecodeRequest(frame.Payload);
+
+            // Same admission order as a message request (drain → registration → identity → authorization), minus the
+            // MaxConcurrentIncoming slot: a stream outlives the slot model, and DS_Communication's MaxConcurrentStreams is
+            // the bound that actually applies here.
+            if (Volatile.Read(ref _draining) != 0)
+            {
+                await SendDownloadStreamFaultAsync(stream, RpcErrorCode.Overloaded,
+                    "The hub is draining — no new requests are accepted.").ConfigureAwait(false);
+                return;
+            }
+
+            if (!IsInboundTableReady(InboundMethodTable))
+            {
+                await SendDownloadStreamFaultAsync(stream, RpcErrorCode.Overloaded,
+                    "The hub is still registering its RPC handlers — retry the call.").ConfigureAwait(false);
+                return;
+            }
+
+            if (Volatile.Read(ref _identityRequired) != 0 && Volatile.Read(ref _peerIdentityVerified) == 0)
+            {
+                await SendDownloadStreamFaultAsync(stream, RpcErrorCode.PermissionDenied,
+                    "The peer identity has not been verified for this session.").ConfigureAwait(false);
+                return;
+            }
+
+            if (!await AuthorizeRequestAsync(methodId).ConfigureAwait(false))
+            {
+                await SendDownloadStreamFaultAsync(stream, RpcErrorCode.PermissionDenied,
+                    "The peer is not authorized to call this procedure.").ConfigureAwait(false);
+                return;
+            }
+
+            Dictionary<int, Func<byte[], CancellationToken, IAsyncEnumerable<byte[]>>> handlers = Volatile.Read(ref _streamHandlers);
+            if (!handlers.TryGetValue(methodId, out var handler))
+            {
+                // Announce the method's existence only after authorization, exactly like the message path.
+                await SendDownloadStreamFaultAsync(stream, RpcErrorCode.UnknownMethod,
+                    $"No stream procedure is registered for method id {methodId}.").ConfigureAwait(false);
+                return;
+            }
+
+            // Ambient context for a CallContext handler — the same slot the message dispatcher fills, scoped to this
+            // stream's iteration so a concurrent message dispatch keeps its own value on its own execution context.
+            _callContext.Value = new RpcCallContext(callId, callLifetime.Token, null);
+            IAsyncEnumerator<byte[]>? elements = null;
+            try
+            {
+                // Driven by hand instead of `await foreach` so the enumerator's disposal runs AFTER the token is
+                // cancelled: on a consumer reset the handler's catch/finally has to see a token that already fired,
+                // otherwise "the consumer went away" is invisible to it.
+                elements = handler(parameters, callLifetime.Token).GetAsyncEnumerator(callLifetime.Token);
+                while (await elements.MoveNextAsync().ConfigureAwait(false))
+                {
+                    await RpcStreamFrames.WriteAsync(stream, RpcStreamFrames.TagElement, elements.Current, callLifetime.Token).ConfigureAwait(false);
+                }
+
+                await elements.DisposeAsync().ConfigureAwait(false);
+                elements = null;
+                await stream.CompleteAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                if (elements is not null)
+                {
+                    try
+                    {
+                        callLifetime.Cancel();
+                    }
+                    catch (AggregateException)
+                    {
+                        // A throwing handler callback must not skip the cleanup below.
+                    }
+
+                    await elements.DisposeAsync().ConfigureAwait(false);
+                }
+
+                _callContext.Value = default;
+            }
+        }
+        catch (StreamAbortedException)
+        {
+            // The consumer cancelled or went away: stop the handler. The reset already answered the peer. The token is
+            // cancelled by the element loop's own finally, which runs before the enumerator is disposed — one cancel
+            // point, so "did the handler see the cancellation" has exactly one thing to verify.
+        }
+        catch (OperationCanceledException)
+        {
+            // Same reason as above, observed through the token instead of a failed write.
+        }
+        catch (RpcValidationFailedException ex)
+        {
+            // A rejection is an expected outcome, so it keeps its own code instead of reading as an implementation bug.
+            await SendDownloadStreamFaultAsync(stream, RpcErrorCode.ValidationFailed, ex.Message).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError($"RPC download stream failed: {ex}");
+            string detail = SendErrorDetails ? ex.Message : "An unhandled error occurred on the remote hub.";
+            await SendDownloadStreamFaultAsync(stream, RpcErrorCode.Unhandled, detail).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (stream.IsOpen)
+            {
+                stream.Dispose();
+            }
+        }
+    }
+
+    /// <summary>Writes one fault frame and half-closes, so the consumer reads the fault before the stream ends.</summary>
+    static async Task SendDownloadStreamFaultAsync(IStreamHandle stream, int errorCode, string message)
+    {
+        try
+        {
+            await RpcStreamFrames.WriteAsync(stream, RpcStreamFrames.TagFault, RpcStreamFrames.EncodeFault(errorCode, message), CancellationToken.None).ConfigureAwait(false);
+            await stream.CompleteAsync().ConfigureAwait(false);
+        }
+        catch (StreamAbortedException)
+        {
+            // The consumer already reset the stream — the reset is the answer, nothing left to report.
+        }
+    }
+
+    // ---- client→server upload streams (F07b) ----
+
+    /// <summary>Nothing published: a hand-built hub answers UnknownMethod for every upload stream.</summary>
+    static readonly Dictionary<int, Func<byte[], IAsyncEnumerable<byte[]>, CancellationToken, Task<byte[]>>> NoUploadHandlers = new();
+
+    Dictionary<int, Func<byte[], IAsyncEnumerable<byte[]>, CancellationToken, Task<byte[]>>> _uploadHandlers = NoUploadHandlers;
+
+    /// <summary>Publishes the generated upload-stream handlers, keyed by method id.</summary>
+    protected void PublishUploadHandlers(Dictionary<int, Func<byte[], IAsyncEnumerable<byte[]>, CancellationToken, Task<byte[]>>> uploadHandlers)
+    {
+        if (uploadHandlers is null)
+        {
+            throw new ArgumentNullException(nameof(uploadHandlers));
+        }
+
+        Volatile.Write(ref _uploadHandlers, uploadHandlers);
+    }
+
+    /// <summary>
+    /// Calls a method whose <c>IAsyncEnumerable&lt;T&gt;</c> parameter travels to the peer as a stream, and answers with the
+    /// method's serialized return payload. The write side is bounded by the transport's window, so a fast producer waits
+    /// instead of buffering, and a peer that stops reading eventually fails the write.
+    /// </summary>
+    protected async Task<byte[]> SendUploadStreamAsync<T>(
+        int methodId,
+        byte[] parameterData,
+        IAsyncEnumerable<T> elements,
+        Func<T, byte[]> writeElement,
+        CancellationToken cancellationToken)
+    {
+        if (parameterData is null)
+        {
+            throw new ArgumentNullException(nameof(parameterData));
+        }
+
+        if (elements is null)
+        {
+            throw new ArgumentNullException(nameof(elements));
+        }
+
+        if (writeElement is null)
+        {
+            throw new ArgumentNullException(nameof(writeElement));
+        }
+
+        // Same gate as the download side: a peer without the bit must be refused locally, before the open frame, or an
+        // endpoint with no stream channel drops the session over it (F07c).
+        await RequirePeerStreamFeatureAsync(RpcPeerFeatures.UploadStreams, "client→server upload", cancellationToken).ConfigureAwait(false);
+        IStreamHandle stream = await OpenStreamChannelAsync(RpcUploadStream.Route, "upload", cancellationToken).ConfigureAwait(false);
+        try
+        {
+            long callId = Interlocked.Increment(ref _nextCallId);
+            byte[] request = RpcStreamFrames.EncodeRequest(methodId, callId, parameterData);
+            await RpcStreamFrames.WriteAsync(stream, RpcStreamFrames.TagRequest, request, cancellationToken).ConfigureAwait(false);
+
+            await foreach (T element in elements.WithCancellation(cancellationToken).ConfigureAwait(false))
+            {
+                await RpcStreamFrames.WriteAsync(stream, RpcStreamFrames.TagElement, writeElement(element), cancellationToken).ConfigureAwait(false);
+            }
+
+            // Half-close: the handler's enumeration ends here, and the response frame is what remains on the wire.
+            await stream.CompleteAsync().ConfigureAwait(false);
+            return await ReadUploadStreamResponseAsync(stream, cancellationToken).ConfigureAwait(false);
+        }
+        catch (StreamAbortedException ex)
+        {
+            // A local cancel already reset the stream: report the cancellation, not the reset it caused.
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+
+            throw new RpcFaultException(0, RpcErrorCode.SessionLost, "The RPC upload stream was reset: " + ex.Message);
+        }
+        catch (System.IO.InvalidDataException ex)
+        {
+            // A malformed response frame is a protocol error: reset the stream rather than leave the peer mid-call.
+            stream.Abort();
+            throw new RpcFaultException(0, RpcErrorCode.Unhandled, ex.Message);
+        }
+        finally
+        {
+            // After CompleteAsync this closes locally; anything else (the element source threw, a reset) resets the
+            // stream, which is what ends the peer's enumeration.
+            stream.Dispose();
+        }
+    }
+
+    /// <summary>Reads the one frame an upload stream's method answers with: a response payload or a fault.</summary>
+    static async ValueTask<byte[]> ReadUploadStreamResponseAsync(IStreamHandle stream, CancellationToken cancellationToken)
+    {
+        RpcStreamFrame? frame = await RpcStreamFrames.ReadAsync(stream, cancellationToken).ConfigureAwait(false);
+        if (frame is null)
+        {
+            throw new RpcFaultException(0, RpcErrorCode.Unhandled, "The peer closed the RPC upload stream without a response.");
+        }
+
+        RpcStreamFrame response = frame.Value;
+        if (response.Tag == RpcStreamFrames.TagFault)
+        {
+            (int errorCode, string message) = RpcStreamFrames.DecodeFault(response.Payload);
+            throw new RpcFaultException(0, errorCode, message);
+        }
+
+        if (response.Tag != RpcStreamFrames.TagResponse)
+        {
+            throw new RpcFaultException(0, RpcErrorCode.Unhandled, $"The peer sent an unknown RPC upload-stream frame (tag {response.Tag}).");
+        }
+
+        return response.Payload;
+    }
+
+    /// <summary>
+    /// Adapts the raw element frames of an upload stream to the handler's element type. The generated hub hop calls this
+    /// so both directions decode elements through the one codec pair a stream method generates.
+    /// </summary>
+    protected static async IAsyncEnumerable<T> ReadUploadElementsAsync<T>(
+        IAsyncEnumerable<byte[]> elements,
+        Func<byte[], T> readElement,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        if (elements is null)
+        {
+            throw new ArgumentNullException(nameof(elements));
+        }
+
+        if (readElement is null)
+        {
+            throw new ArgumentNullException(nameof(readElement));
+        }
+
+        await foreach (byte[] payload in elements.WithCancellation(cancellationToken).ConfigureAwait(false))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return readElement(payload);
+        }
+    }
+
+    /// <summary>
+    /// The element source an upload handler enumerates, plus the fact the runtime needs back from it: whether the
+    /// enumeration reached the sender's half-close. Elements arrive in wire order and are not replayable, so one
+    /// enumerator only — the transport enforces the same limit one layer down.
+    /// </summary>
+    sealed class UploadElementSource : IAsyncEnumerable<byte[]>
+    {
+        readonly IStreamHandle _stream;
+        readonly CancellationToken _cancellationToken;
+        int _enumerated;
+        int _completed;
+
+        internal UploadElementSource(IStreamHandle stream, CancellationToken cancellationToken)
+        {
+            _stream = stream;
+            _cancellationToken = cancellationToken;
+        }
+
+        /// <summary>True once the sender half-closed — the handler consumed the whole upload.</summary>
+        internal bool Completed => Volatile.Read(ref _completed) != 0;
+
+        public IAsyncEnumerator<byte[]> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref _enumerated, 1) != 0)
+            {
+                throw new InvalidOperationException(
+                    "An upload stream can be enumerated only once: the elements arrive in wire order and are not replayable.");
+            }
+
+            return EnumerateAsync();
+        }
+
+        async IAsyncEnumerator<byte[]> EnumerateAsync()
+        {
+            while (true)
+            {
+                // A sender reset surfaces here as StreamAbortedException — that is "the caller went away", not a
+                // malformed stream, so it is passed through rather than dressed up as a fault.
+                RpcStreamFrame? frame = await RpcStreamFrames.ReadAsync(_stream, _cancellationToken).ConfigureAwait(false);
+                if (frame is null)
+                {
+                    Volatile.Write(ref _completed, 1);
+                    yield break;
+                }
+
+                RpcStreamFrame current = frame.Value;
+                if (current.Tag != RpcStreamFrames.TagElement)
+                {
+                    throw new RpcFaultException(0, RpcErrorCode.Unhandled,
+                        $"The peer sent an unknown RPC upload-stream frame (tag {current.Tag}).");
+                }
+
+                yield return current.Payload;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Serves one inbound upload stream: request frame → handler (which pulls elements) → one response frame → half-close.
+    /// </summary>
+    async Task ServeUploadStreamAsync(IStreamHandle stream)
+    {
+        // Owned by this stream only: the handler's token fires when the sender resets the stream, and every read below
+        // observes that reset as a StreamAbortedException.
+        using CancellationTokenSource callLifetime = new();
+        try
+        {
+            if (!await AwaitPeerFeatureAsync(RpcPeerFeatures.UploadStreams, callLifetime.Token).ConfigureAwait(false))
+            {
+                // Same rule as the download gate: unknown is not the same as refused, so the wait above decides first.
+                stream.Abort();
+                return;
+            }
+
+            RpcStreamFrame? request = await RpcStreamFrames.ReadAsync(stream, callLifetime.Token).ConfigureAwait(false);
+            if (request is not { Tag: RpcStreamFrames.TagRequest } frame)
+            {
+                await SendUploadStreamFaultAsync(stream, RpcErrorCode.ValidationFailed,
+                    "The RPC upload stream did not start with a request frame.").ConfigureAwait(false);
+                return;
+            }
+
+            (int methodId, long callId, byte[] parameters) = RpcStreamFrames.DecodeRequest(frame.Payload);
+
+            // Same admission order as a message request (drain → registration → identity → authorization); the
+            // MaxConcurrentIncoming slot does not apply, DS_Communication's MaxConcurrentStreams is the real bound.
+            if (Volatile.Read(ref _draining) != 0)
+            {
+                await SendUploadStreamFaultAsync(stream, RpcErrorCode.Overloaded,
+                    "The hub is draining — no new requests are accepted.").ConfigureAwait(false);
+                return;
+            }
+
+            if (!IsInboundTableReady(InboundMethodTable))
+            {
+                await SendUploadStreamFaultAsync(stream, RpcErrorCode.Overloaded,
+                    "The hub is still registering its RPC handlers — retry the call.").ConfigureAwait(false);
+                return;
+            }
+
+            if (Volatile.Read(ref _identityRequired) != 0 && Volatile.Read(ref _peerIdentityVerified) == 0)
+            {
+                await SendUploadStreamFaultAsync(stream, RpcErrorCode.PermissionDenied,
+                    "The peer identity has not been verified for this session.").ConfigureAwait(false);
+                return;
+            }
+
+            if (!await AuthorizeRequestAsync(methodId).ConfigureAwait(false))
+            {
+                await SendUploadStreamFaultAsync(stream, RpcErrorCode.PermissionDenied,
+                    "The peer is not authorized to call this procedure.").ConfigureAwait(false);
+                return;
+            }
+
+            Dictionary<int, Func<byte[], IAsyncEnumerable<byte[]>, CancellationToken, Task<byte[]>>> handlers = Volatile.Read(ref _uploadHandlers);
+            if (!handlers.TryGetValue(methodId, out var handler))
+            {
+                // Announce the method's existence only after authorization, exactly like the message path.
+                await SendUploadStreamFaultAsync(stream, RpcErrorCode.UnknownMethod,
+                    $"No upload stream procedure is registered for method id {methodId}.").ConfigureAwait(false);
+                return;
+            }
+
+            // Ambient context for a CallContext handler — the same slot the message dispatcher fills, scoped to this
+            // call so a concurrent message dispatch keeps its own value on its own execution context.
+            _callContext.Value = new RpcCallContext(callId, callLifetime.Token, null);
+            try
+            {
+                UploadElementSource source = new(stream, callLifetime.Token);
+                byte[] response = await handler(parameters, source, callLifetime.Token).ConfigureAwait(false);
+                if (!source.Completed)
+                {
+                    // The handler returned without consuming the upload. The sender is still writing, and answering now
+                    // would leave it blocked on a window nobody drains, so reset: its next write fails and the caller
+                    // learns the handler stopped early instead of seeing a success it did not get.
+                    stream.Abort();
+                    return;
+                }
+
+                await RpcStreamFrames.WriteAsync(stream, RpcStreamFrames.TagResponse, response, callLifetime.Token).ConfigureAwait(false);
+                await stream.CompleteAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _callContext.Value = default;
+            }
+        }
+        catch (StreamAbortedException)
+        {
+            callLifetime.Cancel();
+        }
+        catch (OperationCanceledException)
+        {
+            callLifetime.Cancel();
+        }
+        catch (RpcValidationFailedException ex)
+        {
+            await SendUploadStreamFaultAsync(stream, RpcErrorCode.ValidationFailed, ex.Message).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError($"RPC upload stream failed: {ex}");
+            string detail = SendErrorDetails ? ex.Message : "An unhandled error occurred on the remote hub.";
+            await SendUploadStreamFaultAsync(stream, RpcErrorCode.Unhandled, detail).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (stream.IsOpen)
+            {
+                stream.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Writes one fault frame and half-closes, then drains what the sender is still writing: the sender reads the answer
+    /// only after its upload finished, so closing the read side early would turn an answerable error into a blocked
+    /// write. The drain is bounded by the transport's MaxStreamBytes and ends when a sender gives up and resets.
+    /// </summary>
+    static async Task SendUploadStreamFaultAsync(IStreamHandle stream, int errorCode, string message)
+    {
+        try
+        {
+            await RpcStreamFrames.WriteAsync(stream, RpcStreamFrames.TagFault, RpcStreamFrames.EncodeFault(errorCode, message), CancellationToken.None).ConfigureAwait(false);
+            await stream.CompleteAsync().ConfigureAwait(false);
+
+            byte[] discard = System.Buffers.ArrayPool<byte>.Shared.Rent(16 * 1024);
+            try
+            {
+                while (await stream.ReadAsync(discard, CancellationToken.None).ConfigureAwait(false) > 0)
+                {
+                    // The caller's remaining elements exist only to be thrown away.
+                }
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(discard);
+            }
+        }
+        catch (StreamAbortedException)
+        {
+            // The sender already reset the stream — the reset is the answer, nothing left to report.
+        }
+        catch (OperationCanceledException)
+        {
+            // The connection went away while draining; the caller sees the session close instead of a fault.
         }
     }
 }

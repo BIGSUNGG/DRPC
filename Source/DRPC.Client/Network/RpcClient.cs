@@ -1,4 +1,5 @@
 using Communication.Network.RUDP;
+using Communication.Network.TCP;
 using Communication.Shared.Channels;
 using Communication.Shared.Reconnect;
 using DRPC.Shared.Network;
@@ -6,8 +7,9 @@ using DRPC.Shared.Network;
 namespace DRPC.Client.Network;
 
 /// <summary>
-/// Assembles hubs after an RUDP connection is established. The generated
-/// <c>{Hub}.ConnectAsync</c> calls these methods.
+/// Assembles hubs after a transport connection is established. The generated
+/// <c>{Hub}.ConnectAsync</c> calls these methods — RUDP by default, TCP when
+/// <see cref="RpcEndpointOptions.Transport"/> selects it.
 /// </summary>
 public static class RpcClient
 {
@@ -47,7 +49,7 @@ public static class RpcClient
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="connectTimeoutMs"/> is negative.</exception>
     /// <exception cref="InvalidOperationException">Connection refused, host resolution failed, or retries exhausted.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
-    public static async Task<THub> ConnectAsync<THub>(
+    public static Task<THub> ConnectAsync<THub>(
         string host,
         int port,
         string? connectionKey,
@@ -61,9 +63,11 @@ public static class RpcClient
             throw new ArgumentOutOfRangeException(nameof(connectTimeoutMs));
         }
 
-        return await ConnectCoreAsync<THub>(host, port,
-            HubSessionFactory.CreateTransportOptions(connectionKey, connectTimeoutMs),
-            hubFactory, cancellationToken).ConfigureAwait(false);
+        RudpTransportOptions transportOptions = HubSessionFactory.CreateTransportOptions(connectionKey, connectTimeoutMs);
+
+        return ConnectCoreAsync<THub, IMessageChannel>(host, port,
+            (candidate, token) => OpenRudpChannelAsync(candidate, transportOptions, token),
+            hubFactory, null, cancellationToken);
     }
 
     /// <summary>
@@ -91,8 +95,55 @@ public static class RpcClient
             throw new ArgumentNullException(nameof(endpointOptions));
         }
 
-        return ConnectCoreAsync<THub>(host, port, endpointOptions.ToTransportOptions(),
-            hubFactory, cancellationToken, endpointOptions);
+        RudpTransportOptions transportOptions = endpointOptions.ToTransportOptions();
+
+        // F08 resume is RUDP-only: the driver reconnects over RUDP, so a TCP endpoint never gets it
+        // (ToTcpTransportOptions rejects SessionResume instead of ignoring it).
+        RpcSessionResumeOptions? resumeOptions = endpointOptions.SessionResume;
+        Action<THub, RpcEndpoint, Action<bool>>? onConnected = resumeOptions is null
+            ? null
+            : (hub, candidate, setConnectionActive) =>
+                AttachResumeDriver(hub, candidate, transportOptions, resumeOptions, setConnectionActive);
+
+        return ConnectCoreAsync<THub, IMessageChannel>(host, port,
+            (candidate, token) => OpenRudpChannelAsync(candidate, transportOptions, token),
+            hubFactory, onConnected, cancellationToken, endpointOptions);
+    }
+
+    /// <summary>
+    /// Connects over TCP (<see cref="RpcTransport.Tcp"/>) and assembles a hub of <typeparamref name="THub"/> on the
+    /// resulting stream. Same candidate/failover, reconnect-policy and metrics behavior as the RUDP path; the transport
+    /// differences are TLS (<see cref="RpcEndpointOptions.TcpTls"/>) instead of DTLS, and no session resume.
+    /// The generated <c>{Hub}.ConnectAsync(host, port, options)</c> stub calls this when
+    /// <see cref="RpcEndpointOptions.Transport"/> is <see cref="RpcTransport.Tcp"/>, so app code does not call it directly.
+    /// </summary>
+    /// <param name="host">Server host name or address.</param>
+    /// <param name="port">Server port.</param>
+    /// <param name="endpointOptions">Endpoint options — <see cref="RpcEndpointOptions.Transport"/> must be Tcp.</param>
+    /// <param name="hubFactory">Creates the hub from the connected TCP channel.</param>
+    /// <param name="cancellationToken">Cancels the connect attempt.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="endpointOptions"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">Not a TCP endpoint, connection refused, host resolution failed, or retries exhausted.</exception>
+    /// <exception cref="NotSupportedException">A RUDP-only setting is present (see <see cref="RpcEndpointOptions.ToTcpTransportOptions"/>).</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
+    public static Task<THub> ConnectTcpAsync<THub>(
+        string host,
+        int port,
+        RpcEndpointOptions endpointOptions,
+        Func<IByteChannel, THub> hubFactory,
+        CancellationToken cancellationToken = default)
+        where THub : Shared.Network.HubBase
+    {
+        if (endpointOptions is null)
+        {
+            throw new ArgumentNullException(nameof(endpointOptions));
+        }
+
+        TcpTransportOptions transportOptions = endpointOptions.ToTcpTransportOptions();
+
+        return ConnectCoreAsync<THub, IByteChannel>(host, port,
+            (candidate, token) => OpenTcpChannelAsync(candidate, transportOptions, token),
+            hubFactory, null, cancellationToken, endpointOptions);
     }
 
     /// <summary>Single path from transport-option assembly through connect and hub assembly (deduplication — structure review finding).</summary>
@@ -124,14 +175,16 @@ public static class RpcClient
         }
     }
 
-    static async Task<THub> ConnectCoreAsync<THub>(
+    static async Task<THub> ConnectCoreAsync<THub, TChannel>(
         string host,
         int port,
-        RudpTransportOptions transportOptions,
-        Func<IMessageChannel, THub> hubFactory,
+        Func<RpcEndpoint, CancellationToken, Task<TChannel?>> openChannelAsync,
+        Func<TChannel, THub> hubFactory,
+        Action<THub, RpcEndpoint, Action<bool>>? onConnected,
         CancellationToken cancellationToken,
         RpcEndpointOptions? endpointOptions = null)
         where THub : Shared.Network.HubBase
+        where TChannel : class, IDisposable
     {
         RpcEndpoint[] candidates = CandidatesOf(host, port, endpointOptions);
         ReconnectPolicy? policy = endpointOptions?.ReconnectPolicy;
@@ -139,7 +192,8 @@ public static class RpcClient
         // No policy = the original one-shot behavior, including which exception escapes.
         if (policy is null)
         {
-            THub? direct = await TryConnectAsync(candidates[0], transportOptions, hubFactory, cancellationToken, endpointOptions)
+            THub? direct = await TryConnectAsync<THub, TChannel>(candidates[0], openChannelAsync, hubFactory, onConnected,
+                    cancellationToken, endpointOptions)
                 .ConfigureAwait(false);
 
             return direct ?? throw new InvalidOperationException("Failed to connect to server.");
@@ -163,8 +217,9 @@ public static class RpcClient
 
                 for (int i = 0; i < candidates.Length; i++)
                 {
-                    if (await TryConnectAsync(candidates[i], transportOptions, hubFactory, cancellationToken, endpointOptions)
-                            .ConfigureAwait(false) is { } hub)
+                    if (await TryConnectAsync<THub, TChannel>(candidates[i], openChannelAsync, hubFactory, onConnected,
+                            cancellationToken, endpointOptions)
+                        .ConfigureAwait(false) is { } hub)
                     {
                         return hub;
                     }
@@ -192,42 +247,25 @@ public static class RpcClient
     }
 
     /// <summary>One attempt against one candidate. Returns null for a transport refusal; throws what must not be retried.</summary>
-    static async Task<THub?> TryConnectAsync<THub>(
+    static async Task<THub?> TryConnectAsync<THub, TChannel>(
         RpcEndpoint candidate,
-        RudpTransportOptions transportOptions,
-        Func<IMessageChannel, THub> hubFactory,
+        Func<RpcEndpoint, CancellationToken, Task<TChannel?>> openChannelAsync,
+        Func<TChannel, THub> hubFactory,
+        Action<THub, RpcEndpoint, Action<bool>>? onConnected,
         CancellationToken cancellationToken,
         RpcEndpointOptions? endpointOptions)
         where THub : Shared.Network.HubBase
+        where TChannel : class, IDisposable
     {
-        var connector = new RudpConnector();
-
-        bool connected;
-        try
-        {
-            // The transport signals a refused, unreachable or timed-out host in both ways: a false result and a
-            // thrown socket/timeout exception. Both are failover events, so both end this candidate.
-            connected = await connector.ConnectAsync(candidate.Host, candidate.Port, transportOptions, cancellationToken)
-                    .ConfigureAwait(false)
-                && connector.Channel is not null;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Trace.TraceWarning(
-                $"RPC connect to {candidate.Host}:{candidate.Port} failed: {ex.Message}");
-            return null;
-        }
-
-        if (!connected || connector.Channel is null)
+        // The transport signals a refused, unreachable or timed-out host in both ways: a false result and a
+        // thrown socket/timeout exception. Both are failover events, so both end this candidate (the opener
+        // has already normalized them to null).
+        TChannel? channel = await openChannelAsync(candidate, cancellationToken).ConfigureAwait(false);
+        if (channel is null)
         {
             return null;
         }
 
-        IMessageChannel channel = connector.Channel;
         THub hub;
         try
         {
@@ -242,9 +280,9 @@ public static class RpcClient
         }
         catch
         {
-            // The client channel owns the RUDP host (polling thread + NetManager), so a factory that throws
-            // during hub assembly would leak the socket and thread on every failed reconnect. The server path
-            // is safe as-is: Communication disposes the accepted channel there.
+            // The client channel owns the transport host (polling thread + NetManager on RUDP, socket + TLS stream on
+            // TCP), so a factory that throws during hub assembly would leak it on every failed reconnect. The server
+            // path is safe as-is: Communication disposes the accepted channel there.
             try
             {
                 channel.Dispose();
@@ -286,17 +324,85 @@ public static class RpcClient
         }
 
         // F08: started after the options are attached (it reads the hub's resume state) and before the hub is returned,
-        // so a drop between connect and the caller's first call still resumes.
-        if (hub.IsSessionResumeEnabled && endpointOptions?.SessionResume is { } resumeOptions)
-        {
-            var driver = new RpcSessionResumeDriver(hub, candidate, transportOptions, resumeOptions);
-            hub.SessionLost += _ => SetConnectionActive(false);
-            driver.Resumed += () => SetConnectionActive(true);
-            hub.AttachSessionResumeDriver(driver);
-            driver.Start();
-        }
+        // so a drop between connect and the caller's first call still resumes. RUDP only — a TCP endpoint passes null.
+        onConnected?.Invoke(hub, candidate, SetConnectionActive);
 
         return hub;
+    }
+
+    /// <summary>Connects one RUDP candidate, normalizing every refusal (false result or thrown socket/timeout) to null.</summary>
+    static async Task<IMessageChannel?> OpenRudpChannelAsync(
+        RpcEndpoint candidate,
+        RudpTransportOptions transportOptions,
+        CancellationToken cancellationToken)
+    {
+        var connector = new RudpConnector();
+        try
+        {
+            bool connected = await connector.ConnectAsync(candidate.Host, candidate.Port, transportOptions, cancellationToken)
+                    .ConfigureAwait(false)
+                && connector.Channel is not null;
+
+            return connected ? connector.Channel : null;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning(
+                $"RPC connect to {candidate.Host}:{candidate.Port} failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>Connects one TCP candidate, normalizing every refusal (false result or thrown socket/timeout) to null.</summary>
+    static async Task<IByteChannel?> OpenTcpChannelAsync(
+        RpcEndpoint candidate,
+        TcpTransportOptions transportOptions,
+        CancellationToken cancellationToken)
+    {
+        var connector = new TcpConnector();
+        try
+        {
+            bool connected = await connector.ConnectAsync(candidate.Host, candidate.Port, transportOptions, cancellationToken)
+                    .ConfigureAwait(false)
+                && connector.Channel is not null;
+
+            return connected ? connector.Channel : null;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning(
+                $"RPC TCP connect to {candidate.Host}:{candidate.Port} failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>F08 session-resume wiring — RUDP only (the driver reconnects over RUDP).</summary>
+    static void AttachResumeDriver<THub>(
+        THub hub,
+        RpcEndpoint candidate,
+        RudpTransportOptions transportOptions,
+        RpcSessionResumeOptions resumeOptions,
+        Action<bool> setConnectionActive)
+        where THub : Shared.Network.HubBase
+    {
+        if (!hub.IsSessionResumeEnabled)
+        {
+            return;
+        }
+
+        var driver = new RpcSessionResumeDriver(hub, candidate, transportOptions, resumeOptions);
+        hub.SessionLost += _ => setConnectionActive(false);
+        driver.Resumed += () => setConnectionActive(true);
+        hub.AttachSessionResumeDriver(driver);
+        driver.Start();
     }
 
     /// <summary>The configured candidates, or the single host/port the caller passed (validated once, before connecting).</summary>

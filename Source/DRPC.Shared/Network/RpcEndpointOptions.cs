@@ -1,5 +1,6 @@
 using System.Security.Cryptography.X509Certificates;
 using Communication.Network.RUDP;
+using Communication.Network.TCP;
 using Communication.Shared.Reconnect;
 
 namespace DRPC.Shared.Network;
@@ -18,7 +19,17 @@ public sealed class RpcEndpointOptions
     public const int DefaultMaxConnections = 1024;
 
     /// <summary>Connection key. null/empty uses the transport stack's default key.</summary>
+    /// <remarks>RUDP only — TCP has no connection key, so a value set here is ignored (and documented as such) when
+    /// <see cref="Transport"/> is <see cref="RpcTransport.Tcp"/>. A key is not authentication on either transport.</remarks>
     public string? ConnectionKey { get; set; }
+
+    /// <summary>
+    /// Transport to run this endpoint over. Default <see cref="RpcTransport.Rudp"/> — the wire, the behavior and every
+    /// existing test are unchanged unless this is set to <see cref="RpcTransport.Tcp"/>. The generated
+    /// <c>{Hub}.ConnectAsync</c>/<c>{Hub}.ListenAsync</c> stubs read it and pick the matching connector/listener, so a
+    /// deployment switches transports by changing this one value.
+    /// </summary>
+    public RpcTransport Transport { get; set; }
 
     /// <summary>
     /// Failover candidates in preference order. When set (and non-empty) the client tries each endpoint in turn and the
@@ -165,6 +176,15 @@ public sealed class RpcEndpointOptions
     public bool RejectContractMismatch { get; set; }
 
     /// <summary>
+    /// TCP TLS options (Communication 3.2.2 <c>TcpTlsOptions</c>, reused as-is). null (default) keeps the TCP stream
+    /// plaintext. Server role: set <see cref="TcpTlsOptions.ServerCertificate"/>; client role: set
+    /// <see cref="TcpTlsOptions.TargetHost"/> and/or <see cref="TcpTlsOptions.RemoteCertificateValidation"/>.
+    /// Ignored when <see cref="Transport"/> is <see cref="RpcTransport.Rudp"/> — use <see cref="ServerCertificate"/> and
+    /// <see cref="TlsCertificateValidation"/> for DTLS.
+    /// </summary>
+    public TcpTlsOptions? TcpTls { get; set; }
+
+    /// <summary>
     /// Opt-in peer identity (F06 — wire messages 7/8, feature bit <see cref="RpcPeerFeatures.PeerIdentity"/>): what this
     /// end presents and which identities it accepts. null (default) puts no identity on the wire and enforces nothing, so
     /// an existing deployment is byte-for-byte unchanged. Requires <see cref="EnableFeatureNegotiation"/> on the side that
@@ -174,15 +194,131 @@ public sealed class RpcEndpointOptions
     public RpcPeerIdentityOptions? PeerIdentity { get; set; }
 
     /// <summary>
+    /// Enables the DS_Communication stream channel on this endpoint and sets its limits (receive window, concurrent
+    /// stream count, byte ceilings, inbound route whitelist). Required on BOTH ends of a server→client download stream
+    /// (F07a): the caller opens the stream with these limits, the listener accepts it with them.
+    /// </summary>
+    /// <remarks>
+    /// <c>null</c> (default) keeps the pre-F07 wire: no stream frame ever leaves or is accepted, the hello advertises no
+    /// download-stream bit, and a stream method throws <see cref="NotSupportedException"/>. Requires
+    /// <see cref="EnableFeatureNegotiation"/> — the download-stream bit travels in the hello — and the TCP transport;
+    /// a RUDP endpoint refuses this setting because a message-oriented channel has no length-prefixed frame to carry a
+    /// stream header. A listener that fills <see cref="Communication.Shared.Streaming.StreamOptions.AllowedRoutes"/> must
+    /// include <see cref="RpcDownloadStream.Route"/> (a <c>null</c> whitelist accepts every route).
+    /// </remarks>
+    public Communication.Shared.Streaming.StreamOptions? Streams { get; set; }
+
+    /// <summary>
     /// Converts to transport-stack options — per-field contracts (negative rejected, 0 = unset) match the
     /// parameterized version of <see cref="HubSessionFactory.CreateTransportOptions"/> except
     /// <see cref="MaxConnections"/>, whose default is the finite <see cref="DefaultMaxConnections"/> and whose
     /// 0 restores unlimited accepts.
     /// </summary>
+    /// <exception cref="InvalidOperationException"><see cref="Transport"/> is <see cref="RpcTransport.Tcp"/> — use
+    /// <see cref="ToTcpTransportOptions"/> (the generated stubs dispatch automatically).</exception>
     public RudpTransportOptions ToTransportOptions()
-        => HubSessionFactory.CreateTransportOptions(
+    {
+        if (Transport == RpcTransport.Tcp)
+        {
+            throw new InvalidOperationException(
+                "Transport is Tcp — the RUDP options bundle cannot describe it. Call RpcClient.ConnectTcpAsync / " +
+                "RpcHost.ListenTcpAsync, or use the generated ConnectAsync/ListenAsync stubs, which dispatch on Transport.");
+        }
+
+        if (Streams is not null)
+        {
+            throw new NotSupportedException(
+                "Streams is TCP-only — a download stream needs a byte-stream transport, because its request header and its " +
+                "elements share one ordered stream. Set Transport = RpcTransport.Tcp or drop Streams.");
+        }
+
+        return HubSessionFactory.CreateTransportOptions(
             ConnectionKey, ConnectTimeoutMs, MaxConnections, EnableCrc32c, TlsOptions, DisconnectTimeoutMs,
             AllowInsecurePlaintextDefaults);
+    }
+    /// <summary>
+    /// Converts to TCP transport options (Communication 3.2.2 <c>TcpTransportOptions</c>): <see cref="ConnectTimeoutMs"/>
+    /// (0 = OS default) and <see cref="MaxConnections"/> (0 = unlimited, mapped to the transport's only unlimited value
+    /// <c>null</c>) are carried over and <see cref="TcpTls"/> is passed through. Everything else keeps the transport
+    /// default — socket keep-alive (enabled, 60s idle, 15s interval, 4 retries) and <c>NoDelay</c> are DS_Communication's
+    /// settings, not DRPC's.
+    /// </summary>
+    /// <remarks>
+    /// RUDP-only settings fail loudly instead of being silently dropped: <see cref="EnableCrc32c"/>
+    /// (the stream already has TCP checksums), <see cref="DisconnectTimeoutMs"/> (a dead peer shows up as EOF/reset or
+    /// through socket keep-alive), <see cref="SessionResume"/> (no TCP resume), the DTLS cluster
+    /// (<see cref="ServerCertificate"/>/<see cref="TlsTargetHost"/>/<see cref="TlsAllowNameOnlyCertificateMatch"/>
+    /// <see cref="TlsCertificateValidation"/> — use <see cref="TcpTls"/> instead) and
+    /// <see cref="AllowInsecurePlaintextDefaults"/> (the TCP listener has no such guard).
+    /// <see cref="ConnectionKey"/> is the one exception: it is ignored, so a copy-pasted RUDP configuration keeps
+    /// working when only the transport changes.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException"><see cref="Transport"/> is not <see cref="RpcTransport.Tcp"/>.</exception>
+    /// <exception cref="NotSupportedException">A RUDP-only setting is set (see remarks).</exception>
+    public TcpTransportOptions ToTcpTransportOptions()
+    {
+        if (Transport != RpcTransport.Tcp)
+        {
+            throw new InvalidOperationException(
+                "Transport is Rudp — the TCP options bundle cannot describe it. Set Transport = RpcTransport.Tcp first.");
+        }
+
+        RejectRudpOnlySettings();
+
+        // F07a: the download-stream bit is negotiated on the hello, so an endpoint that opted out of negotiation cannot
+        // enable the stream channel at all. Checked here — the one place both ConnectAsync and ListenAsync must pass
+        // through — instead of at hub attach, which runs per accepted peer and would fail mid-connection.
+        if (Streams is not null && !EnableFeatureNegotiation)
+        {
+            throw new InvalidOperationException(
+                "Streams requires EnableFeatureNegotiation = true — a download stream is gated on a feature bit negotiated " +
+                "on the hello, so an endpoint that cannot negotiate cannot use the stream channel.");
+        }
+
+        return HubSessionFactory.CreateTcpTransportOptions(ConnectTimeoutMs, MaxConnections, TcpTls);
+    }
+
+    /// <summary>
+    /// Rejects the settings a TCP endpoint cannot honor. ConnectionKey is deliberately not rejected — it is ignored
+    /// (documented), because copying a RUDP configuration and swapping only the transport is the expected path.
+    /// </summary>
+    void RejectRudpOnlySettings()
+    {
+        if (EnableCrc32c)
+        {
+            throw new NotSupportedException(
+                "EnableCrc32c is RUDP-only — a TCP stream already carries a per-segment checksum.");
+        }
+
+        if (DisconnectTimeoutMs != 0)
+        {
+            throw new NotSupportedException(
+                "DisconnectTimeoutMs is RUDP-only — TCP reports a dead peer as EOF/reset, or through the socket keep-alive " +
+                "the transport layer configures (enabled, 60s idle by default).");
+        }
+
+        if (SessionResume is not null)
+        {
+            throw new NotSupportedException(
+                "SessionResume is RUDP-only — a TCP connection has no session resume. Drop SessionResume or keep " +
+                "Transport = RpcTransport.Rudp.");
+        }
+
+        if (ServerCertificate is not null || TlsTargetHost is not null || TlsCertificateValidation is not null ||
+            TlsAllowNameOnlyCertificateMatch)
+        {
+            throw new NotSupportedException(
+                "ServerCertificate/TlsTargetHost/TlsCertificateValidation/TlsAllowNameOnlyCertificateMatch are DTLS " +
+                "(RUDP) settings — configure TCP TLS through TcpTls instead.");
+        }
+
+        if (!AllowInsecurePlaintextDefaults)
+        {
+            throw new NotSupportedException(
+                "AllowInsecurePlaintextDefaults is RUDP-only — the TCP listener has no plaintext-default guard. Protect the " +
+                "stream with TcpTls instead.");
+        }
+    }
 
     /// <summary>Assembles an <see cref="RudpTlsOptions"/> from the set TLS fields. <c>null</c> (plaintext) when nothing is set.</summary>
     private RudpTlsOptions? TlsOptions

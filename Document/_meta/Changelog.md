@@ -8,6 +8,108 @@ updated: 2026-11-30
 
 # Changelog
 
+## 2026-12-01 — v3.11.0 스트림 서빙 게이트 경합 해소 (L 라운드 5 · F07c)
+
+리뷰 `lwave5-RPC.md` 의 **BLOCK 사유 F1(High)** 만 해소했다 — 와이어·기능 비트·공개 시그니처·버전(`3.11.0`)은 그대로다.
+
+**원인** — 서빙 게이트가 `if ((PeerFeatures & RpcPeerFeatures.DownloadStreams) == 0) { stream.Abort(); return; }` 처럼 **hello 처리 전에** 평가됐다(`HubBase.cs:2495`, 업로드 `:2838`). `ConnectAsync` 는 hello/ack 교환을 기다리지 않으므로, 연결 직후의 첫 스트림 호출은 **정상 연결에서도** `The RPC download stream was reset: The peer reset the stream (Aborted).` 로 실패했다(스트림 필터 19건 × 11회 중 6회에서 4개 테스트가 무작위 실패).
+
+**고친 것** — 선택지 (a)를 택했다: "아직 모름"과 "없음"을 구분해 **유한 대기** 후 평가한다. (b)(문서/API 로 기다리라고 알려주기)는 자연스러운 사용법이 여전히 경합하기 때문이다.
+
+- `HubBase.AwaitPeerFeatureAsync(feature, token)` + 연결 단위 신호(`_negotiationSettled`): `Negotiate`·`Disconnect`·`NotifyDisconnectedCore`·`ResetNegotiationForNewSession` 이 완료시킨다. 신호 완료는 "비트가 있다"가 아니라 "더 이상 모름이 아니다"이므로 깨어난 쪽이 `PeerFeatures` 를 다시 읽는다.
+- 유한 대기: `RpcTimeout`(기본 30초, 무제한이면 10초) 또는 연결 종료 중 먼저 오는 쪽. 무한 대기 경로 없음.
+- 서빙 게이트는 대기 후 판정하고 "없음"이면 **요청 프레임 읽기 전에** abort(세션 생존). 여는 쪽은 스트림 프레임을 **한 개도 쓰기 전에** `NotSupportedException` 으로 로컬 거부 — 받는 쪽에 스트림 채널이 없으면 DS_Communication 이 첫 스트림 프레임을 프로토콜 오류로 보고 **세션을 끊기** 때문에, 조기 프레임은 스트림이 아니라 연결을 잃는다.
+- 다운로드 서빙 `catch` 의 중복 `callLifetime.Cancel()` 제거(요소 루프 `finally` 가 dispose 전에 이미 수행) — 취소 지점이 하나가 되어 "핸들러 토큰이 취소되었는가"가 검증 가능해졌다.
+
+**검증** — 4조합 × 양방향 8케이스 매트릭스, 서빙 게이트 직접 고정 3건(`StreamServingGateTests`), 핸들러 토큰 취소 1건, `PeerFeatures` 즉시 단정 2건을 유한 대기로 교체. 변이 표 재현: M1(다운로드 게이트 삭제) 2건 실패, M2(업로드 게이트) 1건, M6(dispose 전 취소) 1건 — 이전 라운드에서 **미검출**이던 세 변이가 이제 검출된다. M4·M5 는 공개 API 로 결정적 구분이 불가함을 근거와 함께 `.crew/audit/lfeat/RPC_f07c_report.md` 에 기록.
+
+## 2026-11-30 — v3.11.0 클라이언트→서버 업로드 스트림 (L 라운드 3b · F07b)
+
+`3.11.0`(F07a) 위에 얹힌 **순수 추가** 릴리스다. 감사 `RPC-F07` 의 남은 절반, 즉 **업로드 방향**을 채웠고 다운로드 경로·와이어는 한 바이트도 바뀌지 않았다(업로드는 다른 라우트 `"drpc/upload/1"`, 다른 기능 비트 `0x10`). `RpcEndpointOptions.Streams` 를 주지 않은 배포는 3.10.0 과 **같은 와이어·같은 동작**이며, 스트림 채널·신용 윈도·리셋은 전부 DS_Communication **3.2.2** 것을 그대로 소비한다 — DRPC 는 새 전송도, 새 흐름제어도 만들지 않았다. 양방향 결정·제약·실패 모드는 [[../05-Decisions/0016-streaming-rpc|ADR-0016]].
+
+### 표면 (전부 가산 — 기존 시그니처 불변)
+
+- **계약** — 핸들러 **인자**가 `IAsyncEnumerable<T>` 면 그 메서드가 업로드 스트림이 된다. 새 애트리뷰트는 없다. 인자는 핸들러에서 한 번만 열거 가능하고(와이어 순서, 재생 불가), 요소는 기존 `RpcPayload`(MessageProtocol) 경로로 직렬화된다. 다운로드(반환형)와 업로드(인자)는 시그니처만으로 구분된다.
+- **생성 스텁** — 클라이언트 `public async Task {Name}Async({params incl. IAsyncEnumerable<T>}, CancellationToken = default)`(반환형이 있으면 `Task<T>`; 그 반환값이 업로드가 끝난 뒤의 응답이다). 서버는 `{Name}_Uploaded(byte[] __parameterData, IAsyncEnumerable<byte[]> __elements, CancellationToken)` 핸들러를 `PublishUploadHandlers` 로 등록하고 `__actions`/`__streams` 에는 넣지 않는다.
+- **protected 내부 표면** — `HubBase.PublishUploadHandlers(...)`, `HubBase.SendUploadStreamAsync<T>(...)`, `HubBase.ReadUploadElementsAsync<T>(...)`. 생성 스텁 전용이고 직접 쓸 일은 없다.
+- **`RpcUploadStream.Route`**(`"drpc/upload/1"`), **`RpcPeerFeatures.UploadStreams`**(`0x10`) — `Streams` 가 설정된 엔드포인트만 광고하고 협상 결과는 교집합이다. `RpcContract.LocalFeatures`(정적 계약)는 그대로 두고 `HubBase.LocalFeatures` 가 두 비트를 계산한다.
+- **`DRPCGEN016`** — 업로드로 서비스할 수 없는 형태를 생성 시점에 거부한다: `IAsyncEnumerable<T>` 인자 둘 이상, 제네릭 메서드, `OneWay`, `Validation`, 다운로드 반환 + 업로드 인자. `DRPCGEN015` 는 다운로드 전용으로 남는다.
+
+### 흐름과 의미
+
+클라이언트가 업로드 라우트로 스트림을 열고 요청 프레임(`methodId`·`callId`·**비스트림 파라미터만**)을 쓴 뒤, 요소마다 `TagElement` 프레임을 하나씩 쓰고 half-close 한 다음 **응답 프레임 하나**를 읽는다 — 그 응답이 메서드의 반환값이다. 서버는 다운로드와 **같은 게이트 순서**(드레이닝 → 수신 테이블 → 신원 → 권한 → 메서드)를 통과시킨 뒤 핸들러에게 요소 열거를 넘기고, 핸들러가 끝나면 `TagResponse` 를 쓴다. 신규 메시지 0개 — 요청·요소·응답·fault 는 모두 그 스트림의 프레임 안에만 있다.
+
+**문서화한 제약** — ① TCP 전용·재개 없음(다운로드와 동일). ② 백프레셔는 Communication 신용 윈도이고 DRPC 는 요소를 미리 당겨오지 않는다. ③ 클라이언트 취소 → 리셋 → 서버 열거 종료(`OperationCanceledException` / 열거 끝). ④ **서버가 일찍 멈추면 클라이언트 쓰기가 실패한다** — 핸들러가 다 읽지 않고 반환하면 런타임이 abort 하므로 클라이언트는 `RpcFaultException(SessionLost, "…was reset…")` 를 본다. ⑤ 오류 fault 를 쓴 서버는 **남은 수신을 배수**한 뒤 닫는다(클라이언트는 업로드를 끝낸 뒤에야 응답을 읽으므로, 먼저 닫으면 답할 수 있는 오류가 쓰기 블록이 된다). ⑥ 상한은 `StreamOptions`(`MaxStreamBytes`·`MaxTotalBytes`·`MaxConcurrentStreams`·`MaxChunkBytes`)이고 `MaxConcurrentIncoming` 은 스트림에 적용되지 않는다. ⑦ 한 메서드에 스트림은 하나다.
+
+### 검증 (실측)
+
+- **빌드** — `dotnet build DRPC.slnx -c Release` **경고 0·오류 0**.
+- **테스트** — `dotnet test DRPC.slnx -c Release` **366 통과 · 실패 0 · 건너뜀 0**(생성기 112 · Shared 151 · E2E 103). 신규 `Test/DRPC.E2E.Tests/StreamUploadTests.cs` **8건**(실제 TCP 루프백): 요소 순서·개수(2,000개 업로드 → 서버 합계·소비 수), 백프레셔(서버가 150ms 멈추는 동안 32KB 요소가 8개 이하로만 앞서감), 클라이언트 취소 → 소비자 예외 + 서버 열거 종료, 핸들러 예외 → `RpcFaultException(Unhandled)` + 메시지, 핸들러 조기 반환 → 클라이언트 쓰기 실패(`SessionLost`), 미설정 → `NotSupportedException` + 일반 호출 성공, 기능 비트 광고, 되돌림 프로브(서버만 `Streams` → 일반 호출 성공·업로드 실패). `StreamHubs.cs` 에 업로드 계약 4개(`Sum`/`CountChunks`/`FirstOnly`/`FailIngestAfter`)와 소비·종료 카운터 추가 — 다운로드 계약·테스트는 그대로다. 생성기 `RpcHubGeneratorTests` **+3건**: 업로드 스텁·요소 페이로드 쌍 + 반환 코덱, `__uploads` 등록 + `__actions`/`__streams` 미등록, `DRPCGEN016` 4형태.
+- **되돌림 프로브(실측)** — `MethodMetadata.IsUploadStream` 을 `false` 로 무력화하면 생성기 테스트 **3건 실패**(109/112 통과) + E2E 프로젝트 **컴파일 오류 29개(고유 error CS 라인 29, 오류 33건)**. 원복 후 0 마커·전체 통과 재확인.
+- **기본값 불변** — 옵션 미지정 빌드가 3.10.0 테스트 341건을 그대로 통과하고, 다운로드 경로·와이어 문자열은 F07a 그대로다(기존 스트림 E2E 11건 무변경 통과).
+
+### 문서
+
+신규 [[../05-Decisions/0016-streaming-rpc|ADR-0016]](양방향 결정·제약 표·실패 모드 표·되돌림). [[../01-Overview/Feature-Spec|Feature-Spec]] §3.12(표면·흐름·제약·수용 기준) + §3.11 ADR 링크, [[../03-Reference/Public-API|Public-API]](스트림 절을 양방향으로 확장·동작 표), `README.md`(§Streams — 업로드 예제·제약·테스트 수), `skills/drpc/SKILL.md`(§3.11 양방향 계약·옵트인·소비·업로드 의미 + Known Limitations). [[../00-AI/CONTEXT|CONTEXT]] 한 줄 갱신.
+
+## 2026-11-30 — v3.11.0 서버→클라이언트 다운로드 스트림 (L 라운드 3b · F07a)
+
+`3.10.0` 위에 얹힌 **순수 추가** 릴리스다. 감사 `RPC-F07` 중 **다운로드 방향만** 구현했다(업로드는 다음 라운드 — ADR 도 그때 완성한다). `RpcEndpointOptions.Streams` 를 주지 않은 배포는 3.10.0 과 **같은 와이어·같은 동작**이다(기존 341 테스트 그대로 통과, 신규 와이어 메시지 0개). 스트림 채널·신용 윈도·취소 시 크레딧 반환·리셋은 전부 DS_Communication **3.2.2** 것을 그대로 소비한다 — DRPC 는 새 전송도, 새 흐름제어도 만들지 않았다.
+
+### 표면 (전부 가산 — 기존 시그니처 불변)
+
+- **계약** — 핸들러 반환형이 `IAsyncEnumerable<T>` 면 그 메서드가 다운로드 스트림이 된다. 클라이언트 스텁은 `public async IAsyncEnumerable<T> {Name}Async({params}, [EnumeratorCancellation] CancellationToken = default)`, 서버 스텁은 `{Name}_Streamed` 핸들러를 `PublishStreamHandlers` 로 등록하고 `__actions`/`__modes` 에는 넣지 않는다. 요소 페이로드는 기존 `RpcPayload` 경로(MessageProtocol)를 그대로 쓴다.
+- **`RpcEndpointOptions.Streams`** (`Communication.Shared.Streaming.StreamOptions?`, 기본 `null`) — Communication 스트림 옵션 그대로 노출. **양 끝**에 필요하고 `EnableFeatureNegotiation = true` 가 필요하며(아니면 `ToTcpTransportOptions()` 가 `InvalidOperationException`), **TCP 전용**이다(RUDP 면 `NotSupportedException` — 스트림 채널이 없다). `AllowedRoutes` 에 `RpcDownloadStream.Route`(`"drpc/stream/1"`)를 넣어야 수신된다.
+- **`HubSessionFactory.CreateQueueOptions(StreamOptions?)`** — 옵션을 `MessageQueueOptions` 로 감싼다(`null` 이면 `null`). 생성 스텁의 옵션 오버로드가 `options.Streams` 를 이걸로 세션 팩토리에 넘긴다(수동 조립 경로는 그대로 `null`).
+- **`RpcPeerFeatures.DownloadStreams`(0x8)** — `Streams` 가 설정된 엔드포인트만 광고한다. `RpcContract.LocalFeatures` 상수는 정적 계약이라 그대로이고, 허브는 인스턴스 속성 **`HubBase.LocalFeatures`** 로 광고값을 계산한다(hello·ack·협상 교집합이 모두 이 값을 쓴다).
+- **protected 내부 표면** — `HubBase.OpenDownloadStreamAsync<T>`, `HubBase.PublishStreamHandlers(...)`, `HubBase.LocalFeatures`. 생성 스텁 전용이고 직접 쓸 일은 없다.
+- **`DRPCGEN015`** — 스트림 메서드는 제네릭일 수 없다(닫힌 요소 타입 선언 필요). `OneWay` 는 기존 `DRPCGEN006`(void 반환 요구)이 먼저 막는다.
+
+### 흐름과 의미
+
+클라이언트 스텁이 기존 세션에 스트림을 **하나** 열고 요청 프레임(`methodId`·`callId`·파라미터 바이트)을 한 번 쓴 뒤 half-close 한다. 서버는 `Session.StreamOpened` 에서 그 프레임을 읽어 **메시지 경로와 같은 순서**로 게이트(드레이닝 → 수신 테이블 준비 → 피어 신원 → `AuthorizeRequestAsync` → 메서드 조회)를 통과시키고, 요소마다 프레임 하나를 쓴 뒤 `CompleteAsync` 한다. 오류는 fault 프레임(`Unhandled`/`ValidationFailed`, `SendErrorDetails` 면 메시지 포함) → 클라이언트에서 `RpcFaultException`. 첫 요소 전 실패도 같은 프레임이라 "빈 스트림 성공"과 구분된다. `StreamOpened` 핸들러는 수신 루프에서 불리므로 절대 블록하지 않는다(핸드오프 후 즉시 반환).
+
+**문서화한 제약** — ① TCP 전용(옵션 단계에서 거부). ② 백프레셔는 Communication 신용 윈도(`InitialWindowBytes`)이고 DRPC 는 요소 하나 이상을 미리 버퍼링하지 않는다. ③ 취소(열거 중단·토큰)는 스트림 abort 로 전파되고, 서버 핸들러 토큰은 **리셋을 관측한 다음 쓰기**에서 발화한다 — 핸들러가 다른 `await` 에 매달려 있으면 그때까지 계속 실행된다(명시적 한계, 정리 보장 아님). ④ 동시 스트림 상한은 `MaxConcurrentIncoming` 이 아니라 `StreamOptions.MaxConcurrentStreams` 다. ⑤ 클라이언트는 개방 시점에 `PeerFeatures` 로 사전 판정하지 않는다 — hello-ack 이 아직 이동 중일 수 있어 경합이 생기고, 실제 판정은 순서가 보장되는 서버(hello 를 먼저 읽는다)가 한다. 서버 쪽 비트 게이트는 유지했다.
+
+### 검증 (실측)
+
+- **빌드** — `dotnet build DRPC.slnx -c Release` **경고 0·오류 0**.
+- **테스트** — `dotnet test DRPC.slnx -c Release` **355 통과 · 실패 0 · 건너뜀 0**(생성기 109 · Shared 151 · E2E 95). 신규 `Test/DRPC.E2E.Tests/StreamDownloadTests.cs` **11건**(실제 TCP 루프백): 요소 순서·개수(2,000), 2 MB 단일 요소, 한 윈도를 넘는 다수 요소(200×32 KB), 백프레셔(64 KB 윈도·80×64 KB — 소비를 멈추면 생산도 멈춘다), 중간 실패 → 전달분 뒤 `RpcFaultException(Unhandled)`, 취소 → 소비자 예외 + 생산 중단, 미설정 → `NotSupportedException`, 되돌림 프로브(서버만 `Streams` → 일반 호출 성공), 기능 비트 광고, RUDP+`Streams` → `NotSupportedException`, `Streams`+협상 off → `InvalidOperationException`. 생성기 `RpcHubGeneratorTests` **+3건**: 스텁·요소 페이로드 쌍 배출, `__streams` 등록 + `__actions` 미등록, 제네릭 스트림 `DRPCGEN015`.
+- **되돌림 프로브(실측)** — `EmitStreamOutgoing` 분기(`method.IsStream`)를 무력화하면 생성기 테스트 1건이 실패하고 E2E 프로젝트가 **컴파일 오류 26건**으로 깨진다. 원복 후 0 마커·전체 통과 재확인.
+- **기본값 불변** — 옵션 미지정 빌드가 3.10.0 테스트 341건을 그대로 통과하고, 스트림이 없는 허브의 등록 코드 문자열도 종전 그대로다.
+
+### 문서
+
+[[../01-Overview/Feature-Spec|Feature-Spec]] §3.11(표면·흐름·제약·수용 기준), [[../03-Reference/Public-API|Public-API]](버전 3.11.0·다운로드 스트림 표면·동작 표), `README.md`(§Download Streams·버전·테스트 수), `skills/drpc/SKILL.md`(계약 선언·옵트인·소비·금지사항 + Known Limitations). [[../00-AI/CONTEXT|CONTEXT]] 한 줄 갱신. ADR 은 업로드 방향과 함께 쓰기로 미뤘다(이번 방향만으로는 결정 기록이 필요할 만한 갈림길이 DS_Communication 에 이미 있다 — 그대로 소비한다).
+
+## 2026-11-30 — v3.10.0 전송 선택: TCP (L 라운드 3a · F09)
+
+`3.9.0` 위에 얹힌 **순수 추가** 릴리스다. `RpcEndpointOptions.Transport` 를 지정하지 않은 배포는 3.9.0 과 **같은 와이어·같은 동작**이고(기존 330 테스트 그대로 통과), `RpcTransport.Tcp` 를 고르면 같은 허브·같은 생성 스텁이 DS_Communication **3.2.2** 의 `TcpConnector`/`TcpListener`/`TcpSession` 위에서 돈다. F07(스트리밍)은 이번 범위가 아니다.
+
+### 표면 (전부 가산 — 기존 시그니처 불변)
+
+- **`RpcTransport`**(`DRPC.Shared.Network`) — `Rudp = 0`(기본)·`Tcp = 1`.
+- **`RpcEndpointOptions`** — `Transport`(기본 `Rudp`)와 `TcpTls`(`TcpTlsOptions`, `null` = 평문) 추가. 전송별 번들은 하나씩이다: `ToTransportOptions()`(RUDP)는 `Transport = Tcp` 에서, `ToTcpTransportOptions()`(TCP)는 `Rudp` 에서 `InvalidOperationException` — 반쯤 설정된 엔드포인트를 다른 의미로 재해석하지 않는다.
+- **`HubSessionFactory`** — `CreateTcpSession(IByteChannel, IHubBase[, MessageQueueOptions?])`(`new TcpSession(...)` 로 같은 `DRPCMessageHandler`·같은 `Converter`)와 `CreateTcpTransportOptions(int connectTimeoutMs = 0, int maxConnections = 0, TcpTlsOptions? tls = null)`.
+- **수동 조립 경로** — `RpcClient.ConnectTcpAsync<THub>(host, port, RpcEndpointOptions, Func<IByteChannel, THub>, ct)`·`RpcHost.ListenTcpAsync<THub>(port, RpcEndpointOptions, Func<IByteChannel, THub>, onConnected, ct)`. 기존 `Func<IMessageChannel, THub>` 오버로드는 그대로 RUDP 다.
+- **생성 스텁** — 옵션 오버로드가 `options.Transport == RpcTransport.Tcp ? ConnectTcpAsync(...)/ListenTcpAsync(...) : ConnectWithOptionsAsync(...)/ListenWithOptionsAsync(...)` 3줄로 분기한다. 비-옵션 오버로드는 손대지 않았고, RUDP 분기 문자열을 그대로 두어 `RpcHubGeneratorTests` 의 기존 단정이 유지된다.
+- **허브는 전송을 모른다** — `HubBase` 는 `ISession` 만 받으므로 라우팅·오류 모델·관측·협상 코드가 두 전송에서 같은 경로다.
+
+### 계약 차이 (문서화한 특성·제약)
+
+순서 보장(전달 모드 값은 받아들이되 관측 차이 없음) · **재개 없음**(`SessionResume` 은 `NotSupportedException`) · **연결당 스트림 1개** · keep-alive 는 Communication `TcpTransportOptions` 기본값(활성·60 s·15 s·4회) 재사용 · `EnableCrc32c`·`DisconnectTimeoutMs`·`AllowInsecurePlaintextDefaults = false` 도 TCP 에서 예외 · TLS 는 `TcpTls`(1.2/1.3)이고 DTLS 클러스터(`ServerCertificate`/`TlsTargetHost`/`TlsCertificateValidation`/`TlsAllowNameOnlyCertificateMatch`)는 예외 — **보안·타임아웃 설정을 조용히 버리지 않는다**. 유일한 무시 항목은 `ConnectionKey`(스트림에는 데이터그램 키 개념이 없고, RUDP 와 같은 설정 객체를 공유한 채 전송만 바꿀 수 있어야 한다). 혼용은 fail-closed: TCP 클라이언트 → RUDP 리스너는 시도 소진 후 `InvalidOperationException`(자동 협상·폴백 없음). `MaxConnections = 0`(무제한)은 RUDP 에서 `int.MaxValue`, TCP 에서 `null` 이다.
+
+### 검증
+
+- **빌드** — `dotnet build DRPC.slnx -c Release --no-incremental` **경고 0·오류 0**(12개 프로젝트 전부).
+- **테스트** — `dotnet test DRPC.slnx -c Release` **341 통과 · 실패 0 · 건너뜀 0**(생성기 106 · Shared 151 · E2E 84). 신규 `Test/DRPC.E2E.Tests/TcpTransportTests.cs` **11건**: TCP 왕복(정수·문자열·DTO), 1 MB 대용량, 한 연결 위 24건 동시 호출, OneWay + 서버→클라이언트 역호출, 핸들러 예외 → `RpcFaultException(Unhandled)` 후 연결 재사용, TLS 인증서 핀닝 왕복, 클라이언트가 거부한 인증서(TLS 실패) → 시도 소진 예외 + 연결 0 수렴, 리스너 없음(타임아웃), 진행 중 호출 취소(협상 피어), 기본값 `Rudp` + 전송별 번들·RUDP 전용 설정 예외, TCP 클라이언트 → RUDP 리스너 실패.
+- **되돌림 프로브 2건(실측)** — ① 생성 스텁의 전송 분기를 `return false` 로 되돌리면 11건 중 **8건 실패**, ② `ToTcpTransportOptions()` 의 `RejectRudpOnlySettings()` 호출을 지우면 옵션 표면 테스트가 `NotSupportedException` 기대에서 **실패**. 둘 다 원복 후 0 마커·전체 통과 재확인.
+- **혼용** — `bash Sandbox/mixed-version-check.sh` **3회 연속 PASS**.
+
+### 문서
+
+[[../05-Decisions/0008-tcp-transport-selection|ADR-0008]] 신규, [[../01-Overview/Feature-Spec|Feature-Spec]] §3.10(F15 행·표면·특성 표·수용 기준), [[../03-Reference/Public-API|Public-API]](핀 3.6.0/3.2.2·새 표면·전송 비교 표), [[../03-Reference/Configuration|Configuration]] §전송 선택·`CreateTcpTransportOptions`, [[../03-Reference/Packages|Packages]](TCP 패키지 의존), `README.md`(§TCP Transport·버전·테스트 수), `skills/drpc/SKILL.md`(전송 선택·함정), [[../00-AI/CONTEXT|CONTEXT]]·[[../00-AI/PENDING|PENDING]](보류 질문 → 채택 종결).
+
 ## 2026-11-30 — v3.9.0 재검토 BLOCK 해소: 재전송 순서·와이어 데드라인 + 혼용 배포 증거 보존
 
 리뷰 `.crew/reviews/lwave1-RPC.md` 의 BLOCK 2건을 고쳤다(브랜치 `feature/l1`, 커밋 접두 `fix(RPC)-review:`). 공개 표면·와이어 레이아웃·기본값은 그대로다.

@@ -10,11 +10,13 @@ updated: 2026-09-08
 
 사용자 판단이 필요한 사안이나 해결되지 않은 블로커를 기록한다. 해결되면 해당 줄을 지운다.
 
-## [보류 질문] TCP 전송 지원 여부 — 형제 제안 P1 (2026-09-09)
+## [해결] TCP 전송 지원 여부 — 형제 제안 P1 (2026-09-09 → 2026-11-30)
 
 - **무엇**: 형제 DS_Communication `Document/01-Overview/Proposals-Upstream.md` P1 — DS_RPC가 TCP 전송(\+TLS, `TcpTlsOptions`)을 노출할 것인지.
-- **왜 보류**: DRPC 재구축 스펙은 전송=RUDP 단일(Feature-Spec·ADR). TCP 추가는 전송 계층 이중화라는 구조 결정 — 루프가 임의로 정할 성격이 아님.
-- **임시 조치**: 미채택. 필요 시 형제 ADR-0008(TLS·Schannel 주의사항 포함) 참고해 별도 반복에서 설계.
+- **결정**: **채택 — 3.10.0**(L 라운드 3a, 감사 `RPC-F09`). `RpcEndpointOptions.Transport`(`RpcTransport.Rudp` 기본·`Tcp`)로 선택하고, TCP 는 DS_Communication 3.2.2 의 `TcpConnector`/`TcpListener`/`TcpSession` 위에서 **같은 허브·스텁**을 돌린다. TLS 는 `TcpTls`(`TcpTlsOptions` 그대로 재사용). 기본값 배포는 무변경(와이어·동작·기존 330 테스트).
+- **계약 차이**: TCP 는 순서 보장·연결당 스트림 1개·세션 재개 없음. RUDP 전용 설정(`EnableCrc32c`·`DisconnectTimeoutMs`·`SessionResume`·DTLS 클러스터·`AllowInsecurePlaintextDefaults=false`)은 TCP 에서 `NotSupportedException`, `ConnectionKey` 만 문서화된 무시 항목.
+- **근거·표면**: [[../05-Decisions/0008-tcp-transport-selection|ADR-0008]], [[../03-Reference/Public-API|Public-API]] §전송 선택, [[../03-Reference/Configuration|Configuration]] §전송 선택, [[../01-Overview/Feature-Spec|Feature-Spec]] §3.10.
+- **남은 것**: 형제 ADR-0008(TLS·Schannel 주의사항)의 mTLS·인증서 회전은 여전히 DS_Communication 소관 — DRPC 는 그 표면을 다시 노출하지 않는다.
 
 ## [후보] 운영 신호 소비 — 형제 제안 P4 (2026-09-09)
 

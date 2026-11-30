@@ -1,14 +1,15 @@
 using System.Collections.Concurrent;
 using Communication.Network.RUDP;
+using Communication.Network.TCP;
 using Communication.Shared.Channels;
 using DRPC.Shared.Network;
 
 namespace DRPC.Server.Network;
 
 /// <summary>
-/// Owns the RUDP listener lifetime. The generated <c>{Hub}.ListenAsync</c> calls these
-/// methods. Creates one hub per peer and, on stop, disposes the listener together with all
-/// peer hubs.
+/// Owns the listener lifetime. The generated <c>{Hub}.ListenAsync</c> calls these methods — RUDP by default, TCP when
+/// <see cref="RpcEndpointOptions.Transport"/> selects it. Creates one hub per peer and, on stop, disposes the listener
+/// together with all peer hubs.
 /// </summary>
 public static class RpcHost
 {
@@ -66,7 +67,13 @@ public static class RpcHost
             throw new ArgumentOutOfRangeException(nameof(maxConnections));
         }
 
-        return ListenCoreAsync(port, HubSessionFactory.CreateTransportOptions(connectionKey, 0, maxConnections),
+        RudpTransportOptions transportOptions = HubSessionFactory.CreateTransportOptions(connectionKey, 0, maxConnections);
+        var listener = new RudpListener(System.Net.IPAddress.Any, port);
+
+        return ListenCoreAsync<THub, IMessageChannel>(port,
+            handler => listener.Accepted += handler,
+            () => listener.Start(transportOptions),
+            listener.Stop,
             hubFactory, onConnected, cancellationToken);
     }
 
@@ -76,6 +83,8 @@ public static class RpcHost
     /// (wire incompatibility otherwise). The connection cap defaults to the finite
     /// <see cref="RpcEndpointOptions.DefaultMaxConnections"/>; set <see cref="RpcEndpointOptions.MaxConnections"/> = 0
     /// to accept without limit (sent as the transport's <c>int.MaxValue</c> — 2.8.0 reads a null cap as 1000).
+    /// A <see cref="RpcEndpointOptions.Transport"/> of <see cref="RpcTransport.Tcp"/> is rejected here — the generated
+    /// stubs call <see cref="ListenTcpAsync{THub}"/> for that.
     /// </summary>
     /// <param name="port">Port to bind.</param>
     /// <param name="endpointOptions">Transport options to apply.</param>
@@ -97,20 +106,73 @@ public static class RpcHost
             throw new ArgumentNullException(nameof(endpointOptions));
         }
 
-        return ListenCoreAsync(port, endpointOptions.ToTransportOptions(),
+        RudpTransportOptions transportOptions = endpointOptions.ToTransportOptions();
+        var listener = new RudpListener(System.Net.IPAddress.Any, port);
+
+        return ListenCoreAsync<THub, IMessageChannel>(port,
+            handler => listener.Accepted += handler,
+            () => listener.Start(transportOptions),
+            listener.Stop,
             hubFactory, onConnected, cancellationToken, endpointOptions);
     }
 
-    static Task<RpcListenHandle> ListenCoreAsync<THub>(
+    /// <summary>
+    /// Listens over TCP (<see cref="RpcTransport.Tcp"/>) and creates one hub per accepted peer. Same accept loop,
+    /// connection cap, metrics and graceful-shutdown (drain) behavior as the RUDP path; the transport differences are
+    /// TLS (<see cref="RpcEndpointOptions.TcpTls"/>) instead of DTLS, an always reliable-ordered stream, and no session
+    /// resume. A peer counts as accepted only after the TCP (and, when configured, TLS) handshake completed, so a failed
+    /// handshake never becomes a hub.
+    /// The generated <c>{Hub}.ListenAsync(port, options, onConnected)</c> stub calls this when
+    /// <see cref="RpcEndpointOptions.Transport"/> is <see cref="RpcTransport.Tcp"/>, so app code does not call it directly.
+    /// </summary>
+    /// <param name="port">Port to bind.</param>
+    /// <param name="endpointOptions">Endpoint options — <see cref="RpcEndpointOptions.Transport"/> must be Tcp.</param>
+    /// <param name="hubFactory">Creates a hub for each accepted TCP channel.</param>
+    /// <param name="onConnected">Optional callback invoked per hub after acceptance.</param>
+    /// <param name="cancellationToken">Cancels starting the listener.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="endpointOptions"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">Not a TCP endpoint, bind failed, or a listener is already running.</exception>
+    /// <exception cref="NotSupportedException">A RUDP-only setting is present (see <see cref="RpcEndpointOptions.ToTcpTransportOptions"/>).</exception>
+    public static Task<RpcListenHandle> ListenTcpAsync<THub>(
         int port,
-        RudpTransportOptions transportOptions,
-        Func<IMessageChannel, THub> hubFactory,
+        RpcEndpointOptions endpointOptions,
+        Func<IByteChannel, THub> hubFactory,
+        Func<THub, Task>? onConnected = null,
+        CancellationToken cancellationToken = default)
+        where THub : Shared.Network.HubBase
+    {
+        if (endpointOptions is null)
+        {
+            throw new ArgumentNullException(nameof(endpointOptions));
+        }
+
+        TcpTransportOptions transportOptions = endpointOptions.ToTcpTransportOptions();
+        var listener = new TcpListener(System.Net.IPAddress.Any, port);
+
+        return ListenCoreAsync<THub, IByteChannel>(port,
+            handler => listener.Accepted += handler,
+            () => listener.Start(transportOptions),
+            listener.Stop,
+            hubFactory, onConnected, cancellationToken, endpointOptions);
+    }
+
+    /// <summary>
+    /// The one accept loop. The transport only supplies three things — how to subscribe to accepted channels, how to
+    /// start, and how to stop — so the connection cap, metrics, drain and shutdown behavior cannot drift between
+    /// transports.
+    /// </summary>
+    static Task<RpcListenHandle> ListenCoreAsync<THub, TChannel>(
+        int port,
+        Action<Action<TChannel>> subscribeAccepted,
+        Action startListening,
+        Action stopListening,
+        Func<TChannel, THub> hubFactory,
         Func<THub, Task>? onConnected,
         CancellationToken cancellationToken,
         RpcEndpointOptions? endpointOptions = null)
         where THub : Shared.Network.HubBase
+        where TChannel : class, IDisposable
     {
-        var listener = new RudpListener(System.Net.IPAddress.Any, port);
         var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var peers = new ConcurrentDictionary<THub, byte>();
@@ -120,11 +182,11 @@ public static class RpcHost
         string serverEndpoint = "*:" + port;
 
         // Graceful-shutdown gate (DrainAsync). The transport exposes no "stop accepting but keep the peers" call —
-        // RudpListener.Stop() disposes the net host and disconnects every peer — so the accept loop keeps running and
+        // Stop() disposes the listener and disconnects every peer — so the accept loop keeps running and
         // new channels are refused here instead (disposed unused, never turned into a hub).
         int accepting = 1;
 
-        listener.Accepted += channel =>
+        subscribeAccepted(channel =>
         {
             if (Volatile.Read(ref accepting) == 0)
             {
@@ -182,12 +244,12 @@ public static class RpcHost
                     System.Diagnostics.Trace.TraceError($"onConnected callback threw: {e}");
                 }
             }
-        };
+        });
 
         void Stop()
         {
             Volatile.Write(ref accepting, 0); // a stop is final: no channel accepted while the listener is being torn down
-            listener.Stop();
+            stopListening();
             foreach (THub hub in peers.Keys.ToArray())
             {
                 hub.Dispose();
@@ -207,7 +269,7 @@ public static class RpcHost
 
         try
         {
-            listener.Start(transportOptions);
+            startListening();
         }
         catch
         {

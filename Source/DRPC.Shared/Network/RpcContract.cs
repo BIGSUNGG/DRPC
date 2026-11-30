@@ -70,4 +70,18 @@ public enum RpcPeerFeatures : uint
     /// configured identity exchanges nothing and an old peer never sees an id it does not understand.
     /// </summary>
     PeerIdentity = 0x4,
+
+    /// <summary>
+    /// Server→client download streams (F07a) are allowed: the caller may open a stream to enumerate an
+    /// <c>IAsyncEnumerable&lt;T&gt;</c> contract method. Advertised only when <c>RpcEndpointOptions.Streams</c> is configured,
+    /// so an endpoint that never enabled the stream channel keeps the pre-F07 hello bits.
+    /// </summary>
+    DownloadStreams = 0x8,
+
+    /// <summary>
+    /// Client→server upload streams (F07b) are allowed: an <c>IAsyncEnumerable&lt;T&gt;</c> parameter of a contract method
+    /// becomes a stream the caller writes and the handler consumes. Advertised under the same rule as
+    /// <see cref="DownloadStreams"/>, and the intersection decides, so a peer without the bit never receives an upload stream.
+    /// </summary>
+    UploadStreams = 0x10,
 }
