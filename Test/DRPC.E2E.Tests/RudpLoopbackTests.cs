@@ -359,7 +359,11 @@ public class RudpLoopbackTests
     public async Task Listener_drain_refuses_new_requests_with_overloaded()
     {
         int port = NextPort();
-        int slowDelayMs = 700 + port % 200; // keeps the drain open while the follow-up request arrives
+        // The drain latch is only observable through its effect, so the in-flight call must hold it open long
+        // enough for the follow-up request to arrive even on a loaded two-core CI runner. With a 700-900 ms call
+        // the request occasionally landed after the drain had already completed and the session closed, and the
+        // client observed "session disconnected (Remote)" instead of an Overloaded reply.
+        int slowDelayMs = 3000 + port % 500;
 
         await using var handle = await E2EServerHub.ListenAsync(port, Key, _ => Task.CompletedTask);
         using var client = await E2EClientHub.ConnectAsync("127.0.0.1", port, Key);
