@@ -8,6 +8,36 @@ updated: 2026-11-30
 
 # Changelog
 
+## 2026-11-30 — v3.11.0 서버→클라이언트 다운로드 스트림 (L 라운드 3b · F07a)
+
+`3.10.0` 위에 얹힌 **순수 추가** 릴리스다. 감사 `RPC-F07` 중 **다운로드 방향만** 구현했다(업로드는 다음 라운드 — ADR 도 그때 완성한다). `RpcEndpointOptions.Streams` 를 주지 않은 배포는 3.10.0 과 **같은 와이어·같은 동작**이다(기존 341 테스트 그대로 통과, 신규 와이어 메시지 0개). 스트림 채널·신용 윈도·취소 시 크레딧 반환·리셋은 전부 DS_Communication **3.2.2** 것을 그대로 소비한다 — DRPC 는 새 전송도, 새 흐름제어도 만들지 않았다.
+
+### 표면 (전부 가산 — 기존 시그니처 불변)
+
+- **계약** — 핸들러 반환형이 `IAsyncEnumerable<T>` 면 그 메서드가 다운로드 스트림이 된다. 클라이언트 스텁은 `public async IAsyncEnumerable<T> {Name}Async({params}, [EnumeratorCancellation] CancellationToken = default)`, 서버 스텁은 `{Name}_Streamed` 핸들러를 `PublishStreamHandlers` 로 등록하고 `__actions`/`__modes` 에는 넣지 않는다. 요소 페이로드는 기존 `RpcPayload` 경로(MessageProtocol)를 그대로 쓴다.
+- **`RpcEndpointOptions.Streams`** (`Communication.Shared.Streaming.StreamOptions?`, 기본 `null`) — Communication 스트림 옵션 그대로 노출. **양 끝**에 필요하고 `EnableFeatureNegotiation = true` 가 필요하며(아니면 `ToTcpTransportOptions()` 가 `InvalidOperationException`), **TCP 전용**이다(RUDP 면 `NotSupportedException` — 스트림 채널이 없다). `AllowedRoutes` 에 `RpcDownloadStream.Route`(`"drpc/stream/1"`)를 넣어야 수신된다.
+- **`HubSessionFactory.CreateQueueOptions(StreamOptions?)`** — 옵션을 `MessageQueueOptions` 로 감싼다(`null` 이면 `null`). 생성 스텁의 옵션 오버로드가 `options.Streams` 를 이걸로 세션 팩토리에 넘긴다(수동 조립 경로는 그대로 `null`).
+- **`RpcPeerFeatures.DownloadStreams`(0x8)** — `Streams` 가 설정된 엔드포인트만 광고한다. `RpcContract.LocalFeatures` 상수는 정적 계약이라 그대로이고, 허브는 인스턴스 속성 **`HubBase.LocalFeatures`** 로 광고값을 계산한다(hello·ack·협상 교집합이 모두 이 값을 쓴다).
+- **protected 내부 표면** — `HubBase.OpenDownloadStreamAsync<T>`, `HubBase.PublishStreamHandlers(...)`, `HubBase.LocalFeatures`. 생성 스텁 전용이고 직접 쓸 일은 없다.
+- **`DRPCGEN015`** — 스트림 메서드는 제네릭일 수 없다(닫힌 요소 타입 선언 필요). `OneWay` 는 기존 `DRPCGEN006`(void 반환 요구)이 먼저 막는다.
+
+### 흐름과 의미
+
+클라이언트 스텁이 기존 세션에 스트림을 **하나** 열고 요청 프레임(`methodId`·`callId`·파라미터 바이트)을 한 번 쓴 뒤 half-close 한다. 서버는 `Session.StreamOpened` 에서 그 프레임을 읽어 **메시지 경로와 같은 순서**로 게이트(드레이닝 → 수신 테이블 준비 → 피어 신원 → `AuthorizeRequestAsync` → 메서드 조회)를 통과시키고, 요소마다 프레임 하나를 쓴 뒤 `CompleteAsync` 한다. 오류는 fault 프레임(`Unhandled`/`ValidationFailed`, `SendErrorDetails` 면 메시지 포함) → 클라이언트에서 `RpcFaultException`. 첫 요소 전 실패도 같은 프레임이라 "빈 스트림 성공"과 구분된다. `StreamOpened` 핸들러는 수신 루프에서 불리므로 절대 블록하지 않는다(핸드오프 후 즉시 반환).
+
+**문서화한 제약** — ① TCP 전용(옵션 단계에서 거부). ② 백프레셔는 Communication 신용 윈도(`InitialWindowBytes`)이고 DRPC 는 요소 하나 이상을 미리 버퍼링하지 않는다. ③ 취소(열거 중단·토큰)는 스트림 abort 로 전파되고, 서버 핸들러 토큰은 **리셋을 관측한 다음 쓰기**에서 발화한다 — 핸들러가 다른 `await` 에 매달려 있으면 그때까지 계속 실행된다(명시적 한계, 정리 보장 아님). ④ 동시 스트림 상한은 `MaxConcurrentIncoming` 이 아니라 `StreamOptions.MaxConcurrentStreams` 다. ⑤ 클라이언트는 개방 시점에 `PeerFeatures` 로 사전 판정하지 않는다 — hello-ack 이 아직 이동 중일 수 있어 경합이 생기고, 실제 판정은 순서가 보장되는 서버(hello 를 먼저 읽는다)가 한다. 서버 쪽 비트 게이트는 유지했다.
+
+### 검증 (실측)
+
+- **빌드** — `dotnet build DRPC.slnx -c Release` **경고 0·오류 0**.
+- **테스트** — `dotnet test DRPC.slnx -c Release` **355 통과 · 실패 0 · 건너뜀 0**(생성기 109 · Shared 151 · E2E 95). 신규 `Test/DRPC.E2E.Tests/StreamDownloadTests.cs` **11건**(실제 TCP 루프백): 요소 순서·개수(2,000), 2 MB 단일 요소, 한 윈도를 넘는 다수 요소(200×32 KB), 백프레셔(64 KB 윈도·80×64 KB — 소비를 멈추면 생산도 멈춘다), 중간 실패 → 전달분 뒤 `RpcFaultException(Unhandled)`, 취소 → 소비자 예외 + 생산 중단, 미설정 → `NotSupportedException`, 되돌림 프로브(서버만 `Streams` → 일반 호출 성공), 기능 비트 광고, RUDP+`Streams` → `NotSupportedException`, `Streams`+협상 off → `InvalidOperationException`. 생성기 `RpcHubGeneratorTests` **+3건**: 스텁·요소 페이로드 쌍 배출, `__streams` 등록 + `__actions` 미등록, 제네릭 스트림 `DRPCGEN015`.
+- **되돌림 프로브(실측)** — `EmitStreamOutgoing` 분기(`method.IsStream`)를 무력화하면 생성기 테스트 1건이 실패하고 E2E 프로젝트가 **컴파일 오류 26건**으로 깨진다. 원복 후 0 마커·전체 통과 재확인.
+- **기본값 불변** — 옵션 미지정 빌드가 3.10.0 테스트 341건을 그대로 통과하고, 스트림이 없는 허브의 등록 코드 문자열도 종전 그대로다.
+
+### 문서
+
+[[../01-Overview/Feature-Spec|Feature-Spec]] §3.11(표면·흐름·제약·수용 기준), [[../03-Reference/Public-API|Public-API]](버전 3.11.0·다운로드 스트림 표면·동작 표), `README.md`(§Download Streams·버전·테스트 수), `skills/drpc/SKILL.md`(계약 선언·옵트인·소비·금지사항 + Known Limitations). [[../00-AI/CONTEXT|CONTEXT]] 한 줄 갱신. ADR 은 업로드 방향과 함께 쓰기로 미뤘다(이번 방향만으로는 결정 기록이 필요할 만한 갈림길이 DS_Communication 에 이미 있다 — 그대로 소비한다).
+
 ## 2026-11-30 — v3.10.0 전송 선택: TCP (L 라운드 3a · F09)
 
 `3.9.0` 위에 얹힌 **순수 추가** 릴리스다. `RpcEndpointOptions.Transport` 를 지정하지 않은 배포는 3.9.0 과 **같은 와이어·같은 동작**이고(기존 330 테스트 그대로 통과), `RpcTransport.Tcp` 를 고르면 같은 허브·같은 생성 스텁이 DS_Communication **3.2.2** 의 `TcpConnector`/`TcpListener`/`TcpSession` 위에서 돈다. F07(스트리밍)은 이번 범위가 아니다.

@@ -442,6 +442,39 @@ Roslyn incremental generator. `partial` Hub + Hub 베이스 상속을 탐지해 
 - 기본값 불변: 옵션 미지정 빌드가 기존 330 테스트를 그대로 통과하고, 생성 스텁의 RUDP 분기가 종전 문자열 그대로다(`RpcHubGeneratorTests` 2건이 고정).
 - 되돌림 프로브 2건: ① 생성 스텁의 전송 분기를 없애면 TCP 테스트 8건이 실패, ② `RejectRudpOnlySettings()` 호출을 빼면 거부 표면 테스트가 실패.
 
+## 3.11 확장 — 서버→클라이언트 다운로드 스트림 (감사 `RPC-F07` 중 다운로드 방향)
+
+`3.10.0` 위에 얹힌 **순수 추가**다. `RpcEndpointOptions.Streams` 를 주지 않은 배포는 3.10.0 과 **같은 와이어·같은 동작**이며(기존 341 테스트 그대로 통과), 스트림은 DS_Communication **3.2.2** 의 스트림 채널을 **그대로 소비**한다 — 새 전송도, 새 흐름제어도 DRPC 에 없다. ADR 은 같은 기능의 업로드 방향(다음 라운드)과 함께 쓴다.
+
+### 표면
+
+- `RpcEndpointOptions.Streams` (`Communication.Shared.Streaming.StreamOptions?`, 기본 `null`) — Communication 의 스트림 옵션을 그대로 노출한다(`AllowedRoutes`, `MaxConcurrentStreams`, `InitialWindowBytes`, `MaxStreamBytes`, `MaxTotalBytes`, `MaxChunkBytes`). **양 끝**에 필요하고, `EnableFeatureNegotiation = true` 가 필요하며(아니면 `ToTcpTransportOptions()` 가 `InvalidOperationException`), **TCP 전용**이다(RUDP 면 `NotSupportedException`). `AllowedRoutes` 화이트리스트에는 `RpcDownloadStream.Route`(`"drpc/stream/1"`)가 들어가야 한다.
+- `HubSessionFactory.CreateQueueOptions(StreamOptions?)` — 옵션을 `MessageQueueOptions` 로 감싼다(`null` 이면 `null`). 생성 스텁의 옵션 오버로드가 `options.Streams` 를 이걸로 세션 팩토리에 넘긴다.
+- `RpcPeerFeatures.DownloadStreams`(`0x8`) — `Streams` 가 설정된 엔드포인트만 광고한다. `RpcContract.LocalFeatures` 상수는 그대로(정적 계약)이고, 허브는 인스턴스 속성 `HubBase.LocalFeatures` 로 광고값을 계산한다.
+- **생성 스텁** — 핸들러 반환형이 `IAsyncEnumerable<T>` 면 계약이 다운로드 스트림이 된다: 클라이언트 스텁은 `public async IAsyncEnumerable<T> {Name}Async({params}, [EnumeratorCancellation] CancellationToken = default)`, 서버 스텁은 `byte[]` 를 내보내는 `{Name}_Streamed` 핸들러를 `PublishStreamHandlers` 로 등록한다(`__actions` 에는 들어가지 않는다).
+- `HubBase.OpenDownloadStreamAsync<T>`(protected — 생성 스텁 전용), `HubBase.PublishStreamHandlers(...)`(protected), `HubBase.LocalFeatures`.
+- `DRPCGEN015` — 스트림 메서드는 **제네릭일 수 없다**(닫힌 요소 타입을 선언하라). `OneWay` 는 기존 `DRPCGEN006`(void 반환 요구)이 먼저 막는다.
+
+### 흐름
+
+클라이언트 스텁이 세션에 스트림을 **하나** 열고 요청 프레임 `[methodId][callId][params]` 를 한 번 쓴 뒤 half-close(`CompleteAsync`)한다. 서버는 `Session.StreamOpened` 에서 그 프레임을 읽어 게이트(드레이닝 → 수신 테이블 준비 → 신원 검증 → 권한 → 메서드 조회)를 메시지 경로와 **같은 순서**로 통과시키고, 핸들러가 낸 요소마다 프레임 하나를 쓴 뒤 `CompleteAsync` 한다. 클라이언트는 프레임을 읽어 `T` 로 역직렬화하며 `IAsyncEnumerable<T>` 로 낸다. **신규 메시지 0개** — 요청 헤더와 요소는 스트림 프레임 안에만 있다. 오류는 fault 프레임(`Unhandled`/`ValidationFailed` + 선택적 메시지)으로 와 `RpcFaultException` 이 되고, 취소는 소비자의 열거 중단 → 스트림 abort 로 전파된다.
+
+### 특성·제약 (문서화한 것)
+
+- **TCP 전용.** RUDP 에는 스트림 채널이 없어 `NotSupportedException` 이다(옵션 단계에서 막는다).
+- **백프레셔는 Communication 신용 윈도**다(`InitialWindowBytes`). DRPC 는 요소 하나 이상을 미리 버퍼링하지 않는다 — 소비 속도가 생산 속도를 제한한다.
+- **취소** — 열거 중단·`CancellationToken` → 스트림 abort(양방향 리셋). 서버 핸들러의 토큰은 **리셋을 관측한 다음 쓰기**에서 발화한다. 핸들러가 다른 `await` 에 매달려 있으면 그 시점까지 실행이 계속된다 — 명시적 한계다(핸들러가 스트림 쓰기에서 대기하는 통상 경로는 즉시 멈춘다).
+- **오류** — 핸들러 예외는 `RpcErrorCode.Unhandled`(`SendErrorDetails` 면 예외 메시지), 검증 실패는 `ValidationFailed`. 첫 요소 전에 실패해도 같은 fault 프레임이므로 클라이언트는 "빈 스트림 성공"과 실패를 구분한다.
+- **동시성 상한은 `MaxConcurrentIncoming` 이 아니다** — 스트림은 세션 위 별도 채널이라 그 카운터를 잡지 않는다. 상한은 Communication `StreamOptions.MaxConcurrentStreams` 다.
+- 요소 직렬화는 기존 MessageProtocol 경로(`RpcPayload`)를 그대로 쓴다 — `[Message]` DTO·제네릭 요소 모두 메시지 경로와 같은 규칙이다.
+
+### 수용 기준
+
+- `Test/DRPC.E2E.Tests/StreamDownloadTests.cs` **11건**(실제 TCP 루프백): 요소 순서·개수(2,000개), 2 MB 단일 요소, 한 윈도를 넘는 다수 요소(200×32 KB), 백프레셔(64 KB 윈도·80×64 KB, 소비를 멈추면 생산도 멈춘다), 중간 실패 → 전달분 뒤 `RpcFaultException(Unhandled)`, 취소 → 소비자 예외 + 생산 중단, 미설정 → `NotSupportedException`, 되돌림 프로브(서버만 `Streams` → 일반 호출 성공), 기능 비트 광고, RUDP+`Streams` → `NotSupportedException`, `Streams`+협상 off → `InvalidOperationException`.
+- `RpcHubGeneratorTests` **+3건**: 스텁·요소 페이로드 쌍 배출, `__streams` 등록 + `__actions` 미등록, 제네릭 스트림 `DRPCGEN015`.
+- 기본값 불변: 옵션 미지정 빌드가 3.10.0 테스트(341)를 그대로 통과하고, 스트림을 쓰지 않는 허브의 등록 코드는 종전 문자열 그대로다.
+- 되돌림 프로브 1건: 생성 스텁의 스트림 분기(`method.IsStream`)를 없애면 스트림 테스트가 컴파일 실패한다.
+
 ## 오픈 이슈
 
 없음 — 레거시로부터 넘겨받은 오픈 이슈 1(sync Outgoing 스텁 존폐)은 **Async 전용**으로 확정 해소했다(ADR-0002 결정 1).

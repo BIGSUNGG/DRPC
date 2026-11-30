@@ -1521,5 +1521,59 @@ public class RpcHubGeneratorTests
         Assert.Empty(result.CompileErrors());
     }
 
+    [Fact]
+    public void Stream_method_emits_a_download_enumerable_and_an_element_payload_pair()
+    {
+        // F07a: an IAsyncEnumerable<T> return means "server→client download stream". The stub is not a Task, and the
+        // payload helpers describe the element, not the enumerable (which is not a wire type).
+        var result = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 31)] IAsyncEnumerable<int> Count(int count);"));
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Contains(" CountAsync(global::System.Int32 count", result.GeneratedSource);
+        Assert.Contains("OpenDownloadStreamAsync<", result.GeneratedSource);
+        Assert.Contains("(31, __payload, __ReadElement_", result.GeneratedSource);
+        Assert.Contains("__WriteElement_", result.GeneratedSource);
+        Assert.Contains("__ReadElement_", result.GeneratedSource);
+        Assert.DoesNotContain("__WriteReturn_ITestServerProcedures_Count(", result.GeneratedSource);
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void Stream_method_is_served_by_a_stream_handler_instead_of_a_call_action()
+    {
+        // A stream method must not land in __actions: that table answers one call with one byte[], and its handler
+        // signature cannot carry an element sequence.
+        var result = GeneratorHarness.Run(GeneratorHarness.ServerHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 32)] IAsyncEnumerable<int> Count(int count);",
+            hubBody: """
+                private partial async IAsyncEnumerable<int> Count_Implementation(int count)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        yield return i;
+                    }
+
+                    await Task.CompletedTask;
+                }
+                """));
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Contains("__streams.Add(32, Count_Streamed)", result.GeneratedSource);
+        Assert.Contains("PublishStreamHandlers(__streams)", result.GeneratedSource);
+        Assert.DoesNotContain("__actions.Add(32", result.GeneratedSource);
+        Assert.Empty(result.CompileErrors());
+    }
+
+    [Fact]
+    public void DRPCGEN015_when_a_stream_method_is_generic()
+    {
+        var result = GeneratorHarness.Run(GeneratorHarness.ClientHub(
+            "[RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 34)] IAsyncEnumerable<T> Count<T>(int count) where T : struct;"));
+
+        Diagnostic_AssertIds(result, "DRPCGEN015");
+        Assert.Contains("be generic", result.WithId("DRPCGEN015").Single().GetMessage());
+    }
+
     static int CountTokens(string source, string token) => source.Split(token).Length - 1;
 }

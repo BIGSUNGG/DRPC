@@ -160,7 +160,11 @@ internal static partial class RpcHubEmitter
 
         foreach (MethodMetadata method in model.Outgoing)
         {
-            if (method.IsGeneric)
+            if (method.IsStream)
+            {
+                EmitStreamOutgoing(sb, method, inner);
+            }
+            else if (method.IsGeneric)
             {
                 EmitGenericOutgoing(sb, method, inner);
             }
@@ -172,7 +176,11 @@ internal static partial class RpcHubEmitter
 
         foreach (MethodMetadata method in model.Incoming)
         {
-            if (method.IsGeneric)
+            if (method.IsStream)
+            {
+                EmitStreamIncoming(sb, method, inner);
+            }
+            else if (method.IsGeneric)
             {
                 EmitGenericIncoming(sb, method, inner);
             }
@@ -225,11 +233,31 @@ internal static partial class RpcHubEmitter
         sb.AppendLine($"{indent}    var __modes = new global::System.Collections.Generic.Dictionary<int, global::DRPC.RpcDeliveryMode>({incoming.Length});");
         sb.AppendLine($"{indent}    var __names = new global::System.Collections.Generic.Dictionary<int, string>({incoming.Length});");
 
+        // F07a: a download-stream method is dispatched through its own table — it produces a sequence instead of one
+        // response payload, so it cannot live in __actions. Registration stays separate from PublishMethodTable, so a
+        // hub with no stream method publishes exactly what it published before.
+        MethodMetadata[] streams = incoming.Where(static m => m.IsStream).ToArray();
+        if (streams.Length > 0)
+        {
+            sb.AppendLine($"{indent}    var __streams = new global::System.Collections.Generic.Dictionary<int, global::System.Func<byte[], global::System.Threading.CancellationToken, global::System.Collections.Generic.IAsyncEnumerable<byte[]>>>({streams.Length});");
+        }
+
         foreach (MethodMetadata method in incoming)
         {
+            if (method.IsStream)
+            {
+                sb.AppendLine($"{indent}    __streams.Add({method.MethodId}, {method.MethodName}_Streamed);");
+                continue;
+            }
+
             sb.AppendLine($"{indent}    __actions.Add({method.MethodId}, {method.MethodName}_Requested);");
             sb.AppendLine($"{indent}    __modes[{method.MethodId}] = {method.ModeExpression};");
             sb.AppendLine($"{indent}    __names[{method.MethodId}] = \"{method.MethodName}\";");
+        }
+
+        if (streams.Length > 0)
+        {
+            sb.AppendLine($"{indent}    PublishStreamHandlers(__streams);");
         }
 
         // One publication step: the receive path never sees a table that is still being filled.
@@ -295,6 +323,11 @@ internal static partial class RpcHubEmitter
         string tcpConnectBody =
             $"tcpChannel => new {hub}(h => global::DRPC.Shared.Network.HubSessionFactory.CreateTcpSession(tcpChannel, h))";
 
+        // F07a: only the options overload can see Streams, so only it can hand the session a stream-enabled message
+        // queue. The connectionKey overloads keep passing null — their wire and their object graph are unchanged.
+        string tcpConnectBodyWithStreams =
+            $"tcpChannel => new {hub}(h => global::DRPC.Shared.Network.HubSessionFactory.CreateTcpSession(tcpChannel, h, global::DRPC.Shared.Network.HubSessionFactory.CreateQueueOptions(options.Streams)))";
+
         sb.AppendLine($"{indent}/// <summary>Connects to the server and creates a hub. Defined only on generated hubs (not inherited from the base class).</summary>");
         sb.AppendLine($"{indent}public static global::System.Threading.Tasks.Task<{hub}> ConnectAsync(string host, int port, global::System.Threading.CancellationToken cancellationToken = default)");
         sb.AppendLine($"{indent}    => ConnectAsync(host, port, (string?)null, cancellationToken);");
@@ -311,7 +344,7 @@ internal static partial class RpcHubEmitter
         sb.AppendLine($"{indent}    }}");
         sb.AppendLine();
         sb.AppendLine($"{indent}    return options.Transport == global::DRPC.Shared.Network.RpcTransport.Tcp");
-        sb.AppendLine($"{indent}        ? global::DRPC.Client.Network.RpcClient.ConnectTcpAsync<{hub}>(host, port, options, {tcpConnectBody}, cancellationToken)");
+        sb.AppendLine($"{indent}        ? global::DRPC.Client.Network.RpcClient.ConnectTcpAsync<{hub}>(host, port, options, {tcpConnectBodyWithStreams}, cancellationToken)");
         sb.AppendLine($"{indent}        : global::DRPC.Client.Network.RpcClient.ConnectWithOptionsAsync(host, port, options, {connectBody}, cancellationToken);");
         sb.AppendLine($"{indent}}}");
         sb.AppendLine();
@@ -325,6 +358,10 @@ internal static partial class RpcHubEmitter
         // F09: same single dispatch point as EmitConnectAsync — the options overload reads RpcEndpointOptions.Transport.
         string tcpListenFactory =
             $"tcpChannel => new {hub}(h => global::DRPC.Shared.Network.HubSessionFactory.CreateTcpSession(tcpChannel, h))";
+
+        // F07a: the listening side is the side that serves download streams, so it needs the stream-enabled queue too.
+        string tcpListenFactoryWithStreams =
+            $"tcpChannel => new {hub}(h => global::DRPC.Shared.Network.HubSessionFactory.CreateTcpSession(tcpChannel, h, global::DRPC.Shared.Network.HubSessionFactory.CreateQueueOptions(options.Streams)))";
 
         sb.AppendLine($"{indent}/// <summary>Listens on the port and creates a hub per peer. Disposing the returned handle stops the listener and disposes all peers.</summary>");
         sb.AppendLine($"{indent}public static global::System.Threading.Tasks.Task<global::DRPC.Shared.Network.RpcListenHandle> ListenAsync(int port, global::System.Func<{hub}, global::System.Threading.Tasks.Task> onConnected, global::System.Threading.CancellationToken cancellationToken = default)");
@@ -342,7 +379,7 @@ internal static partial class RpcHubEmitter
         sb.AppendLine($"{indent}    }}");
         sb.AppendLine();
         sb.AppendLine($"{indent}    return options.Transport == global::DRPC.Shared.Network.RpcTransport.Tcp");
-        sb.AppendLine($"{indent}        ? global::DRPC.Server.Network.RpcHost.ListenTcpAsync<{hub}>(port, options, {tcpListenFactory}, onConnected, cancellationToken)");
+        sb.AppendLine($"{indent}        ? global::DRPC.Server.Network.RpcHost.ListenTcpAsync<{hub}>(port, options, {tcpListenFactoryWithStreams}, onConnected, cancellationToken)");
         sb.AppendLine($"{indent}        : global::DRPC.Server.Network.RpcHost.ListenWithOptionsAsync(port, options, {listenFactory}, onConnected, cancellationToken);");
         sb.AppendLine($"{indent}}}");
         sb.AppendLine();
@@ -459,6 +496,67 @@ internal static partial class RpcHubEmitter
         EmitValidateDeclaration(sb, method, indent);
     }
 
+    /// <summary>
+    /// Emits the caller-side stub of a download stream. The stub opens the transport stream, sends the request frame,
+    /// and yields each element the handler produced — the element codec is the MessageProtocol helper pair, so the
+    /// stream carries the same wire shape a normal return value would.
+    /// </summary>
+    static void EmitStreamOutgoing(StringBuilder sb, MethodMetadata method, string indent)
+    {
+        string cancellation = (method.Parameters.Length == 0 ? "" : ", ")
+            + "[global::System.Runtime.CompilerServices.EnumeratorCancellation] global::System.Threading.CancellationToken __cancellationToken = default";
+        string args = string.Join(", ", method.Parameters.Select(static p => p.Name));
+
+        sb.AppendLine($"{indent}public async global::System.Collections.Generic.IAsyncEnumerable<{method.StreamElementDisplay}> {method.MethodName}Async({method.ParameterDeclarationList()}{cancellation})");
+        sb.AppendLine($"{indent}{{");
+        EmitPayloadWrite(sb, indent + "    ", method, args, "__payload");
+        sb.AppendLine($"{indent}    await foreach ({method.StreamElementDisplay} __element in OpenDownloadStreamAsync<{method.StreamElementDisplay}>({method.MethodId}, __payload, {ReadElement(method)}, __cancellationToken))");
+        sb.AppendLine($"{indent}    {{");
+        sb.AppendLine($"{indent}        yield return __element;");
+        sb.AppendLine($"{indent}    }}");
+        sb.AppendLine($"{indent}}}");
+        sb.AppendLine();
+    }
+
+    /// <summary>
+    /// Emits the server-side hop of a download stream: parse the request frame's parameters once, run the same gates an
+    /// ordinary request runs, then hand the implementation's elements to the runtime one frame at a time. The
+    /// implementation is an <c>IAsyncEnumerable&lt;T&gt;</c>, so it is enumerated lazily — the transport credit window is
+    /// what keeps a fast producer from outrunning a slow consumer.
+    /// </summary>
+    static void EmitStreamIncoming(StringBuilder sb, MethodMetadata method, string indent)
+    {
+        sb.AppendLine($"{indent}private async global::System.Collections.Generic.IAsyncEnumerable<byte[]> {method.MethodName}_Streamed(byte[] __parameterData, [global::System.Runtime.CompilerServices.EnumeratorCancellation] global::System.Threading.CancellationToken __cancellationToken)");
+        sb.AppendLine($"{indent}{{");
+        string args = "";
+        if (method.Parameters.Length > 0)
+        {
+            for (int i = 0; i < method.Parameters.Length; i++)
+            {
+                sb.AppendLine($"{indent}    {method.Parameters[i].Type.ToDisplayString(RpcPayload.Qualified)} {method.Parameters[i].Name} = default!;");
+            }
+
+            string outs = string.Join(", ", method.Parameters.Select(p => $"out {p.Name}"));
+            sb.AppendLine($"{indent}    {ReadParams(method)}(__parameterData, {outs});");
+            args = string.Join(", ", method.Parameters.Select(static p => p.Name));
+        }
+
+        args += method.CallContextArgument;
+
+        EmitValidationGate(sb, method, args, indent + "    ");
+
+        sb.AppendLine($"{indent}    global::System.Collections.Generic.IAsyncEnumerable<{method.StreamElementDisplay}> __stream = {method.MethodName}_Implementation({args});");
+        sb.AppendLine($"{indent}    await foreach ({method.StreamElementDisplay} __element in __stream)");
+        sb.AppendLine($"{indent}    {{");
+        sb.AppendLine($"{indent}        __cancellationToken.ThrowIfCancellationRequested();");
+        sb.AppendLine($"{indent}        yield return {WriteElement(method)}(__element);");
+        sb.AppendLine($"{indent}    }}");
+        sb.AppendLine($"{indent}}}");
+        sb.AppendLine();
+        sb.AppendLine($"{indent}private partial {method.ImplementationSignature};");
+        EmitValidateDeclaration(sb, method, indent);
+    }
+
     /// <summary>The _Validate gate for Validation=true methods — a false return throws ValidationFailed and the implementation is never called. Generics pass closed type arguments via typeArgs.</summary>
     internal static void EmitValidationGate(StringBuilder sb, MethodMetadata method, string args, string indent, string typeArgs = "")
     {
@@ -490,6 +588,10 @@ internal static partial class RpcHubEmitter
     static string WriteParams(MethodMetadata m) => $"__WriteParams_{HelperScope(m)}_{m.MethodName}";
 
     static string ReadParams(MethodMetadata m) => $"__ReadParams_{HelperScope(m)}_{m.MethodName}";
+
+    static string WriteElement(MethodMetadata m) => $"__WriteElement_{HelperScope(m)}_{m.MethodName}";
+
+    static string ReadElement(MethodMetadata m) => $"__ReadElement_{HelperScope(m)}_{m.MethodName}";
 
     static string WriteReturn(MethodMetadata m) => $"__WriteReturn_{HelperScope(m)}_{m.MethodName}";
 

@@ -11,7 +11,7 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);1591</NoWarn>
     <!-- ADR-0001: 재구축 버전 출발점 — ADR-0007: F06/F08 는 순수 추가(3.9.0) — F09: TCP 전송 선택(3.10.0) -->
-    <Version>3.10.0</Version>
+    <Version>3.11.0</Version>
     <Authors>BIGSUNGG</Authors>
     <RepositoryUrl>https://github.com/BIGSUNGG/DS_RPC</RepositoryUrl>
     <RepositoryType>git</RepositoryType>

@@ -122,4 +122,13 @@ internal static class DiagnosticDescriptors
         category: Category,
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
+
+    /// <summary>DRPCGEN015: a download-stream method (IAsyncEnumerable&lt;T&gt;) declares something the stream cannot honor.</summary>
+    public static readonly DiagnosticDescriptor InvalidStreamProcedure = new(
+        id: "DRPCGEN015",
+        title: "DRPC download-stream procedure is invalid",
+        messageFormat: "Method '{0}' returns IAsyncEnumerable<T>, so it is served as a server→client download stream and cannot {1}.",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
 }

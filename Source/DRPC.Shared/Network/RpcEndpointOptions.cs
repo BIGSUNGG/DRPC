@@ -194,6 +194,21 @@ public sealed class RpcEndpointOptions
     public RpcPeerIdentityOptions? PeerIdentity { get; set; }
 
     /// <summary>
+    /// Enables the DS_Communication stream channel on this endpoint and sets its limits (receive window, concurrent
+    /// stream count, byte ceilings, inbound route whitelist). Required on BOTH ends of a server→client download stream
+    /// (F07a): the caller opens the stream with these limits, the listener accepts it with them.
+    /// </summary>
+    /// <remarks>
+    /// <c>null</c> (default) keeps the pre-F07 wire: no stream frame ever leaves or is accepted, the hello advertises no
+    /// download-stream bit, and a stream method throws <see cref="NotSupportedException"/>. Requires
+    /// <see cref="EnableFeatureNegotiation"/> — the download-stream bit travels in the hello — and the TCP transport;
+    /// a RUDP endpoint refuses this setting because a message-oriented channel has no length-prefixed frame to carry a
+    /// stream header. A listener that fills <see cref="Communication.Shared.Streaming.StreamOptions.AllowedRoutes"/> must
+    /// include <see cref="RpcDownloadStream.Route"/> (a <c>null</c> whitelist accepts every route).
+    /// </remarks>
+    public Communication.Shared.Streaming.StreamOptions? Streams { get; set; }
+
+    /// <summary>
     /// Converts to transport-stack options — per-field contracts (negative rejected, 0 = unset) match the
     /// parameterized version of <see cref="HubSessionFactory.CreateTransportOptions"/> except
     /// <see cref="MaxConnections"/>, whose default is the finite <see cref="DefaultMaxConnections"/> and whose
@@ -210,11 +225,17 @@ public sealed class RpcEndpointOptions
                 "RpcHost.ListenTcpAsync, or use the generated ConnectAsync/ListenAsync stubs, which dispatch on Transport.");
         }
 
+        if (Streams is not null)
+        {
+            throw new NotSupportedException(
+                "Streams is TCP-only — a download stream needs a byte-stream transport, because its request header and its " +
+                "elements share one ordered stream. Set Transport = RpcTransport.Tcp or drop Streams.");
+        }
+
         return HubSessionFactory.CreateTransportOptions(
             ConnectionKey, ConnectTimeoutMs, MaxConnections, EnableCrc32c, TlsOptions, DisconnectTimeoutMs,
             AllowInsecurePlaintextDefaults);
     }
-
     /// <summary>
     /// Converts to TCP transport options (Communication 3.2.2 <c>TcpTransportOptions</c>): <see cref="ConnectTimeoutMs"/>
     /// (0 = OS default) and <see cref="MaxConnections"/> (0 = unlimited, mapped to the transport's only unlimited value
@@ -243,6 +264,16 @@ public sealed class RpcEndpointOptions
         }
 
         RejectRudpOnlySettings();
+
+        // F07a: the download-stream bit is negotiated on the hello, so an endpoint that opted out of negotiation cannot
+        // enable the stream channel at all. Checked here — the one place both ConnectAsync and ListenAsync must pass
+        // through — instead of at hub attach, which runs per accepted peer and would fail mid-connection.
+        if (Streams is not null && !EnableFeatureNegotiation)
+        {
+            throw new InvalidOperationException(
+                "Streams requires EnableFeatureNegotiation = true — a download stream is gated on a feature bit negotiated " +
+                "on the hello, so an endpoint that cannot negotiate cannot use the stream channel.");
+        }
 
         return HubSessionFactory.CreateTcpTransportOptions(ConnectTimeoutMs, MaxConnections, TcpTls);
     }

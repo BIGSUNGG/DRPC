@@ -6,7 +6,7 @@ tags: [reference, api, packages, nuget]
 updated: 2026-11-30
 ---
 
-# Public-API — 재구축 3.10.0
+# Public-API — 재구축 3.11.0
 
 사용자가 실제로 만지는 표면만 싣는다. 생성 산출물(`{Hub}.g.cs`)의 멤버는 §생성기가 만드는 것 참고.
 
@@ -20,7 +20,7 @@ updated: 2026-11-30
 | `CommunicationPackageVersion` | `3.2.2` | `Communication.Shared`, `Communication.Network.RUDP.{Shared,Client,Server}`, `Communication.Network.TCP.{Shared,Client,Server}` (라운드 3a 에서 2.9.0 → 3.2.2 — TCP 전송(`TcpConnector`/`TcpListener`/`TcpSession`)·`TlsHandshake`·keep-alive 표면 채택) |
 
 저장소 자체는 어떤 형제 프로젝트 경로도 참조하지 않는다(`Source/Sandbox/Test`의 csproj에서 `ProjectReference` 가
-`../../DS_…` 로 가는 경우 없음 — 계약 확인 항목). DRPC 패키지 자체 버전은 릴리스 태그(`v*`)가 권위 — 현재 **3.10.0**(Round 3a — TCP 전송 선택(감사 F09), MP 3.6.0·Communication 3.2.2 핀, add-only; 직전 **3.9.0**(Round 1 감사 — F06 피어 신원·F08 세션 재개, add-only); 3.8.0 은 협상·취소·관측성·다중 엔드포인트, 3.7.0 은 Round 1 감사 — MP 3.2.2·Communication 2.8.0 핀, 3.6.0 은 MP 3.2.1·Communication 2.7.1 채택).
+`../../DS_…` 로 가는 경우 없음 — 계약 확인 항목). DRPC 패키지 자체 버전은 릴리스 태그(`v*`)가 권위 — 현재 **3.11.0**(Round L 3b — F07a 서버→클라이언트 다운로드 스트림, MP 3.6.0·Communication 3.2.2 핀, add-only; 직전 **3.10.0**(F09 TCP 전송 선택, add-only); 3.9.0 은 Round 1 감사 — F06 피어 신원·F08 세션 재개, add-only; 3.8.0 은 협상·취소·관측성·다중 엔드포인트, 3.7.0 은 Round 1 감사 — MP 3.2.2·Communication 2.8.0 핀, 3.6.0 은 MP 3.2.1·Communication 2.7.1 채택).
 
 ### MessageCategory 니블 배분표 (MessageProtocol 3.0.0 마이그레이션, 2026-09-11)
 
@@ -263,6 +263,31 @@ RUDP 가 기본값이다. `Transport` 를 지정하지 않은 배포는 3.9.0 �
 | 연결 상한 | `MaxConnections`(0=무제한 → `int.MaxValue`) | 같은 값(0=무제한 → `null`) |
 
 혼용은 fail-closed 다 — TCP 클라이언트가 RUDP 리스너에 붙으면 시도 소진 후 `InvalidOperationException` 이고, 전송 자동 협상·폴백은 없다.
+
+### 다운로드 스트림 — 서버→클라이언트 (F07a, 3.11.0)
+
+핸들러가 `IAsyncEnumerable<T>` 를 반환하면 계약이 스트림이 된다. 전송·흐름제어는 DS_Communication 3.2.2 의 스트림 채널 그대로이고, DRPC 는 신규 메시지를 만들지 않는다(`RpcEndpointOptions.Streams` 를 주지 않은 배포는 3.10.0 과 같은 바이트·같은 동작).
+
+| 표면 | 의미 |
+| --- | --- |
+| `RpcEndpointOptions.Streams` (`StreamOptions?`, 기본 `null`) | Communication 스트림 옵션 그대로. **양 끝**에 필요하고 `EnableFeatureNegotiation = true` 가 필요하다(아니면 `ToTcpTransportOptions()` 가 `InvalidOperationException`). RUDP 에서는 `NotSupportedException`(스트림 채널 없음) |
+| `StreamOptions.AllowedRoutes` | 수신 허용 라우트. `RpcDownloadStream.Route`(`"drpc/stream/1"`)를 포함해야 스트림을 받는다 |
+| `HubSessionFactory.CreateQueueOptions(StreamOptions?)` | `MessageQueueOptions` 로 감싸는 헬퍼. 생성 스텁의 옵션 오버로드가 `options.Streams` 로 세션을 만든다 |
+| `RpcPeerFeatures.DownloadStreams`(`0x8`) | `Streams` 가 설정된 엔드포인트만 광고하는 비트 |
+| `HubBase.LocalFeatures` | 이 허브가 광고하는 기능 집합(`RpcContract.LocalFeatures` + `Streams` 면 위 비트) |
+| `HubBase.OpenDownloadStreamAsync<T>` / `PublishStreamHandlers` (protected) | 생성 스텁이 쓰는 하부 API — 직접 쓸 일은 없다 |
+| 생성 스텁 | `IAsyncEnumerable<T> {Name}Async({params}, CancellationToken = default)`. 서버는 `{Name}_Streamed` 핸들러를 `PublishStreamHandlers` 로 등록하고 `__actions` 에는 넣지 않는다 |
+| `DRPCGEN015` | 스트림 메서드는 제네릭일 수 없다(닫힌 요소 타입 필요). `OneWay` 는 기존 `DRPCGEN006` 이 먼저 막는다 |
+
+흐름: 클라이언트가 세션에 스트림을 하나 열고 요청 프레임(`methodId`·`callId`·파라미터 바이트)을 한 번 쓴 뒤 half-close 하면, 서버가 같은 게이트(드레이닝 → 수신 테이블 → 신원 → 권한 → 메서드)를 통과시킨 뒤 요소마다 프레임 하나를 쓰고 완료한다. 오류는 fault 프레임 → `RpcFaultException`(`Unhandled`/`ValidationFailed`), 취소·중단은 스트림 abort 로 전파된다.
+
+| 항목 | 동작 |
+| --- | --- |
+| 백프레셔 | Communication 신용 윈도(`StreamOptions.InitialWindowBytes`). DRPC 는 요소 하나 이상을 미리 버퍼링하지 않는다 |
+| 취소 | 열거 중단·`CancellationToken` → 스트림 abort. 서버 핸들러 토큰은 **리셋을 관측한 다음 쓰기**에서 발화한다(핸들러가 다른 `await` 에 매달려 있으면 그때까지 계속 실행 — 문서화한 한계) |
+| 첫 요소 전 실패 | "빈 스트림 성공"과 구분된다 — 같은 fault 프레임이 온다 |
+| 동시 스트림 상한 | `MaxConcurrentIncoming` 이 아니라 Communication `StreamOptions.MaxConcurrentStreams` |
+| 전송 | **TCP 전용.** RUDP 는 옵션 단계에서 거부(`NotSupportedException`) |
 
 ### 관측성 (F01)
 

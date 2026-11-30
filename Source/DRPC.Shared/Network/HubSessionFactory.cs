@@ -54,6 +54,19 @@ public static class HubSessionFactory
         => new TcpSession(channel, Converter, session => new DRPCMessageHandler(session, hub), queueOptions);
 
     /// <summary>
+    /// Session queue options for one endpoint, or <c>null</c> when the endpoint configured nothing — the default path stays
+    /// exactly as it was (<c>null</c> queue options, no stream channel). F07a carries
+    /// <see cref="RpcEndpointOptions.Streams"/> into <see cref="Communication.Shared.Messages.MessageQueueOptions.Streams"/>,
+    /// which is the only switch that enables DS_Communication's stream channel; generated stubs pass the result into
+    /// <see cref="CreateTcpSession(IByteChannel, IHubBase, Communication.Shared.Messages.MessageQueueOptions?)"/>.
+    /// </summary>
+    public static Communication.Shared.Messages.MessageQueueOptions? CreateQueueOptions(
+        Communication.Shared.Streaming.StreamOptions? streams)
+        => streams is null
+            ? null
+            : new Communication.Shared.Messages.MessageQueueOptions { Streams = streams };
+
+    /// <summary>
     /// Connection options. When <paramref name="connectionKey"/> is null/empty, the transport stack's
     /// default key is used.
     /// A positive <paramref name="connectTimeoutMs"/> bounds silent-host (blackhole) connection failures

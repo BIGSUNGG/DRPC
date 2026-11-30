@@ -59,6 +59,15 @@ internal static class ContractValidation
                 return false;
             }
 
+            // F07a: an IAsyncEnumerable<T> return is served as a download stream, and a stream handler cannot be closed
+            // over type arguments. (OneWay is already rejected above: it requires a void return.)
+            if (method.IsStream && symbol.IsGenericMethod)
+            {
+                report(Diagnostic.Create(DiagnosticDescriptors.InvalidStreamProcedure, location, symbol.Name,
+                    "be generic — declare a closed IAsyncEnumerable<T> element type instead"));
+                return false;
+            }
+
             // Per-call timeout validation: must be -1 (inherit) or positive. 0/-N is rejected
             // at compile time instead of being silently ignored.
             if (method.TimeoutMs != -1 && method.TimeoutMs <= 0)
@@ -148,7 +157,17 @@ internal static class ContractValidation
                 }
             }
 
-            if (!RpcPayload.IsSupported(signature.ReturnType, references, allowVoid: true, out _))
+            if (method.IsStream)
+            {
+                // F07a: the enumerable is the transport, so the ELEMENT is the wire type that must be serializable.
+                if (!RpcPayload.IsSupported(method.StreamElementType!, references, out _))
+                {
+                    report(Diagnostic.Create(DiagnosticDescriptors.UnsupportedType, location, method.MethodName,
+                        method.StreamElementType!.ToDisplayString(), UnsupportedReason(method.StreamElementType!)));
+                    return false;
+                }
+            }
+            else if (!RpcPayload.IsSupported(signature.ReturnType, references, allowVoid: true, out _))
             {
                 report(Diagnostic.Create(DiagnosticDescriptors.UnsupportedType, location, method.MethodName,
                     signature.ReturnType.ToDisplayString(), UnsupportedReason(signature.ReturnType)));

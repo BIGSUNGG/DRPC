@@ -49,12 +49,30 @@ internal sealed class MethodMetadata
 
     public bool IsVoidReturn => ReturnType.SpecialType == SpecialType.System_Void;
 
+    /// <summary>
+    /// The element type of an <c>IAsyncEnumerable&lt;T&gt;</c> return, or null for an ordinary method. F07a turns such a
+    /// method into a server→client download stream: the caller enumerates it, the handler produces it.
+    /// </summary>
+    public ITypeSymbol? StreamElementType { get; }
+
+    /// <summary>True when the method is served as a download stream (its return type is <c>IAsyncEnumerable&lt;T&gt;</c>).</summary>
+    public bool IsStream => StreamElementType is not null;
+
+    /// <summary>The stream element type as emitted code (fully qualified).</summary>
+    public string StreamElementDisplay => StreamElementType!.ToDisplayString(RpcPayload.Qualified);
+
     /// <summary>Signature of the generated user implementation (partial) method.</summary>
     public string ImplementationSignature
     {
         get
         {
             string typeParams = IsGeneric ? $"<{string.Join(", ", Generic!.TypeParameterNames)}>" : string.Empty;
+            if (IsStream)
+            {
+                // F07a: the handler produces the elements; the runtime does the framing and the flow control.
+                return $"global::System.Collections.Generic.IAsyncEnumerable<{StreamElementDisplay}> {MethodName}_Implementation{typeParams}({ImplementationParameterList()})";
+            }
+
             return IsVoidReturn
                 ? $"global::System.Threading.Tasks.Task {MethodName}_Implementation{typeParams}({ImplementationParameterList()})"
                 : $"global::System.Threading.Tasks.Task<{ReturnTypeDisplay}> {MethodName}_Implementation{typeParams}({ImplementationParameterList()})";
@@ -100,7 +118,17 @@ internal sealed class MethodMetadata
         Validation = ResolveNamedFlag(attribute, nameof(Validation));
         CallContext = ResolveNamedFlag(attribute, nameof(CallContext));
         Generic = methodSymbol.IsGenericMethod ? GenericMethodMetadata.Build(methodSymbol, references) : null;
+        StreamElementType = ResolveStreamElement(ReturnType);
     }
+
+    /// <summary>Recognizes <c>System.Collections.Generic.IAsyncEnumerable&lt;T&gt;</c> without requiring the method to name it.
+    /// A user type with the same name in another namespace is not a stream, so the namespace is checked as well.</summary>
+    static ITypeSymbol? ResolveStreamElement(ITypeSymbol returnType)
+        => returnType is INamedTypeSymbol { IsGenericType: true, TypeArguments.Length: 1 } named
+           && named.Name == "IAsyncEnumerable"
+           && named.ContainingNamespace?.ToDisplayString() == "System.Collections.Generic"
+            ? named.TypeArguments[0]
+            : null;
 
     /// <summary>
     /// Parameter list of the emitted <c>_Implementation</c> declaration. The call-context parameter is appended here

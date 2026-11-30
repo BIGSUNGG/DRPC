@@ -68,6 +68,36 @@ internal static partial class RpcHubEmitter
             sb.AppendLine();
         }
 
+        if (method.IsStream)
+        {
+            // F07a: a download stream has no single return value — the element is the wire type, encoded exactly as a
+            // return value would be, so a stream element and a task-returning method share one codec.
+            string elementType = method.StreamElementDisplay;
+            sb.AppendLine($"{indent}static byte[] {WriteElement(method)}({elementType} __value)");
+            sb.AppendLine($"{indent}{{");
+            sb.AppendLine($"{indent}    var __buf = {BufferCreate};");
+            sb.AppendLine($"{indent}    try");
+            sb.AppendLine($"{indent}    {{");
+            RpcPayload.EmitWrite(sb, indent + "        ", method.StreamElementType!, "__value", method.References, depth: 1);
+            sb.AppendLine($"{indent}        return __buf.ToArray();");
+            sb.AppendLine($"{indent}    }}");
+            sb.AppendLine($"{indent}    finally");
+            sb.AppendLine($"{indent}    {{");
+            sb.AppendLine($"{indent}        __buf.Dispose();");
+            sb.AppendLine($"{indent}    }}");
+            sb.AppendLine($"{indent}}}");
+            sb.AppendLine();
+
+            sb.AppendLine($"{indent}static {elementType} {ReadElement(method)}(byte[] __data)");
+            sb.AppendLine($"{indent}{{");
+            sb.AppendLine($"{indent}    var __rd = {ReaderCtor};");
+            RpcPayload.EmitRead(sb, indent + "    ", method.StreamElementType!, "__result", declare: true, method.References, depth: 1, peerSupplied: true);
+            sb.AppendLine($"{indent}    return __result;");
+            sb.AppendLine($"{indent}}}");
+            sb.AppendLine();
+            return;
+        }
+
         if (!method.IsVoidReturn)
         {
             string returnType = method.ReturnTypeDisplay;
