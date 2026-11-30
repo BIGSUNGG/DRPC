@@ -508,6 +508,31 @@ Roslyn incremental generator. `partial` Hub + Hub 베이스 상속을 탐지해 
 - 기본값 불변: 옵션 미지정 빌드가 3.10.0 테스트를 그대로 통과하고, 다운로드 경로·와이어 문자열은 F07a 그대로다.
 - 되돌림 프로브 1건(생성기): 업로드 분기(`method.IsUploadStream`)를 없애면 업로드 테스트가 컴파일 실패한다.
 
+## F07c — 협상 대기 게이트 (L 라운드 5 · 3.11.0 유지)
+
+F07a/F07b 의 스트림은 **기능 비트가 협상된 뒤에만** 정상 동작하는데, 서빙 게이트가 `PeerFeatures` 를 **hello 처리 전에** 평가했다 — `ConnectAsync` 는 hello/ack 교환을 기다리지 않으므로 연결 직후의 첫 스트림 호출은 정상 연결에서도 `The RPC download stream was reset: The peer reset the stream (Aborted).` 로 실패했다(리뷰 `lwave5-RPC.md` F1, High). 와이어·기능 비트·공개 시그니처는 **한 바이트도 바뀌지 않았고** 버전도 `3.11.0` 그대로다.
+
+### 고친 것
+
+- **"아직 모름"과 "없음"을 구분한다.** `HubBase` 에 연결 단위 협상 신호(`_negotiationSettled`, `TaskCompletionSource`)를 추가했다. `Negotiate`(hello/ack 처리) · `Disconnect` · `NotifyDisconnectedCore` · `ResetNegotiationForNewSession` 이 이 신호를 완료시킨다 ⇒ **대기 종료가 곧 "비트가 있다"는 뜻은 아니다** — 깨어난 쪽은 `PeerFeatures` 를 다시 읽는다.
+- **유한 대기, 무한 대기 금지.** `HubBase.AwaitPeerFeatureAsync(feature, token)` 는 ① 비트가 이미 있으면 즉시 true, ② 협상 자체가 꺼져 있으면(`NegotiationExpected == false`) 즉시 false(기다릴 비트가 없다), ③ 그 외에는 최대 `RpcTimeout`(기본 30초, 무제한이면 10초 백오프)까지 신호를 기다린다. 연결 종료도 신호를 완료시키므로 상대가 사라지면 대기가 끝난다.
+- **서빙 게이트**(`ServeDownloadStreamAsync` / `ServeUploadStreamAsync`): 게이트가 위 대기를 거친 뒤 판정하고, "없음"이면 **요청 프레임을 읽기 전에** `stream.Abort()` 후 반환한다(세션은 살아남는다 — 스트림 리셋은 전송 실패가 아니다). hello 가 큐에 남아 있는 정상 피어는 이제 abort 되지 않는다.
+- **여는 쪽 게이트**(`OpenDownloadStreamHandleAsync` / `SendUploadStreamAsync`): 스트림 프레임을 **한 개도 쓰기 전에** 같은 대기를 거치고, 비트가 없으면 `NotSupportedException`(메시지에 `RpcEndpointOptions.Streams`, 그리고 "협상이 끝나지 않았다"와 "비트를 광고하지 않았다"를 구분해 표기)으로 **로컬 거부**한다. 로컬 거부여야 하는 이유: 받는 쪽에 스트림 채널이 없으면 DS_Communication 이 **첫 스트림 프레임을 프로토콜 오류로 보고 세션을 끊는다** ⇒ 조기 프레임은 스트림이 아니라 **연결**을 잃는다.
+- **취소 경로 단일화** — 다운로드 서빙의 바깥 `catch` 가 하던 `callLifetime.Cancel()` 을 제거했다. 요소 루프의 `finally` 가 **열거자 dispose 전에** 이미 같은 취소를 수행하므로 중복이었고, 남은 한 지점이 "핸들러 토큰이 취소되었는가"를 검증 가능한 계약으로 만든다.
+
+### 검증 (실측)
+
+- `Test/DRPC.E2E.Tests/StreamDownloadTests.cs` / `StreamUploadTests.cs` — **4조합 × 양방향 8케이스**(클라이언트만/서버만/양쪽/양쪽 미광고)를 `[Theory]` 로 고정: 성공 조합은 요소 수, 거부 조합은 `NotSupportedException` + `Produced`/`Consumed == 0`(프레임이 나가지 않았다) + **거부 후에도 일반 호출이 응답**(세션 생존).
+- 경합 제거: `PeerFeatures` 를 연결 직후 즉시 단정하던 두 테스트를 `StreamTestWait.UntilAsync` 로 교체(리뷰 F3/F4), `Download_stream_cancellation_tells_the_handler_before_disposing_it` 추가(`Endless_Implementation` 이 dispose 시점의 토큰 취소 여부를 기록).
+- `Test/DRPC.Shared.Tests/StreamServingGateTests.cs` **3건** — 서빙 게이트를 직접 고정: 협상 없는 피어의 다운로드/업로드 open 은 **읽기 0회** + `Aborted`, hello 미도착(대기 중)은 즉시 abort 하지 않고 `RpcTimeout` 안에 포기.
+- **변이 표 재현**(`fix(RPC)-F07` 커밋 기준, `dotnet test --filter`): M1(다운로드 게이트 삭제) → 2건 실패, M2(업로드 게이트 삭제) → 1건 실패, M6(dispose 전 토큰 취소 삭제) → 1건 실패. M4(업로드 조기 반환 abort 삭제)·M5(로컬 취소→`OperationCanceledException` 매핑 삭제)는 **공개 API 로 결정적으로 구분 불가**임을 근거와 함께 보고서에 기록(마스킹 경로: 성공 경로의 `finally { stream.Dispose(); }` 가 남은 수신 방향을 리셋해 클라이언트가 보는 실패가 같다 / 취소 매핑은 `StreamHandle.ReadAsync` 가 버퍼드 데이터를 abort 후에도 반환하고 취소된 read 는 OCE 로 먼저 끝나므로 경합 전용 폴백).
+- 게이트: `dotnet build -c Release --no-incremental` 0/0, 전체 테스트 0 실패, `--filter "Stream"` 10회 연속 0 실패, `bash Sandbox/mixed-version-check.sh` PASS, `--filter AllocationBudget` 통과.
+
+### 관련
+
+- 리뷰: `.crew/reviews/lwave5-RPC.md`(F1) · 보고서: `.crew/audit/lfeat/RPC_f07c_report.md`
+- 결정: [[../05-Decisions/0016-streaming-rpc|ADR-0016]] (스트림 게이트·비트 정의는 그대로, 평가 **시점**만 고쳤다)
+
 ## 오픈 이슈
 
 없음 — 레거시로부터 넘겨받은 오픈 이슈 1(sync Outgoing 스텁 존폐)은 **Async 전용**으로 확정 해소했다(ADR-0002 결정 1).

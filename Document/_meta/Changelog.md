@@ -8,6 +8,21 @@ updated: 2026-11-30
 
 # Changelog
 
+## 2026-12-01 — v3.11.0 스트림 서빙 게이트 경합 해소 (L 라운드 5 · F07c)
+
+리뷰 `lwave5-RPC.md` 의 **BLOCK 사유 F1(High)** 만 해소했다 — 와이어·기능 비트·공개 시그니처·버전(`3.11.0`)은 그대로다.
+
+**원인** — 서빙 게이트가 `if ((PeerFeatures & RpcPeerFeatures.DownloadStreams) == 0) { stream.Abort(); return; }` 처럼 **hello 처리 전에** 평가됐다(`HubBase.cs:2495`, 업로드 `:2838`). `ConnectAsync` 는 hello/ack 교환을 기다리지 않으므로, 연결 직후의 첫 스트림 호출은 **정상 연결에서도** `The RPC download stream was reset: The peer reset the stream (Aborted).` 로 실패했다(스트림 필터 19건 × 11회 중 6회에서 4개 테스트가 무작위 실패).
+
+**고친 것** — 선택지 (a)를 택했다: "아직 모름"과 "없음"을 구분해 **유한 대기** 후 평가한다. (b)(문서/API 로 기다리라고 알려주기)는 자연스러운 사용법이 여전히 경합하기 때문이다.
+
+- `HubBase.AwaitPeerFeatureAsync(feature, token)` + 연결 단위 신호(`_negotiationSettled`): `Negotiate`·`Disconnect`·`NotifyDisconnectedCore`·`ResetNegotiationForNewSession` 이 완료시킨다. 신호 완료는 "비트가 있다"가 아니라 "더 이상 모름이 아니다"이므로 깨어난 쪽이 `PeerFeatures` 를 다시 읽는다.
+- 유한 대기: `RpcTimeout`(기본 30초, 무제한이면 10초) 또는 연결 종료 중 먼저 오는 쪽. 무한 대기 경로 없음.
+- 서빙 게이트는 대기 후 판정하고 "없음"이면 **요청 프레임 읽기 전에** abort(세션 생존). 여는 쪽은 스트림 프레임을 **한 개도 쓰기 전에** `NotSupportedException` 으로 로컬 거부 — 받는 쪽에 스트림 채널이 없으면 DS_Communication 이 첫 스트림 프레임을 프로토콜 오류로 보고 **세션을 끊기** 때문에, 조기 프레임은 스트림이 아니라 연결을 잃는다.
+- 다운로드 서빙 `catch` 의 중복 `callLifetime.Cancel()` 제거(요소 루프 `finally` 가 dispose 전에 이미 수행) — 취소 지점이 하나가 되어 "핸들러 토큰이 취소되었는가"가 검증 가능해졌다.
+
+**검증** — 4조합 × 양방향 8케이스 매트릭스, 서빙 게이트 직접 고정 3건(`StreamServingGateTests`), 핸들러 토큰 취소 1건, `PeerFeatures` 즉시 단정 2건을 유한 대기로 교체. 변이 표 재현: M1(다운로드 게이트 삭제) 2건 실패, M2(업로드 게이트) 1건, M6(dispose 전 취소) 1건 — 이전 라운드에서 **미검출**이던 세 변이가 이제 검출된다. M4·M5 는 공개 API 로 결정적 구분이 불가함을 근거와 함께 `.crew/audit/lfeat/RPC_f07c_report.md` 에 기록.
+
 ## 2026-11-30 — v3.11.0 클라이언트→서버 업로드 스트림 (L 라운드 3b · F07b)
 
 `3.11.0`(F07a) 위에 얹힌 **순수 추가** 릴리스다. 감사 `RPC-F07` 의 남은 절반, 즉 **업로드 방향**을 채웠고 다운로드 경로·와이어는 한 바이트도 바뀌지 않았다(업로드는 다른 라우트 `"drpc/upload/1"`, 다른 기능 비트 `0x10`). `RpcEndpointOptions.Streams` 를 주지 않은 배포는 3.10.0 과 **같은 와이어·같은 동작**이며, 스트림 채널·신용 윈도·리셋은 전부 DS_Communication **3.2.2** 것을 그대로 소비한다 — DRPC 는 새 전송도, 새 흐름제어도 만들지 않았다. 양방향 결정·제약·실패 모드는 [[../05-Decisions/0016-streaming-rpc|ADR-0016]].
