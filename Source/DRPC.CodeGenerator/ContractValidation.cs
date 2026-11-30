@@ -68,6 +68,39 @@ internal static class ContractValidation
                 return false;
             }
 
+            // F07b: an IAsyncEnumerable<T> parameter is served as an upload stream. These rejections keep one stream per
+            // call, leave the method a response to answer in, and keep the elements out of the validation hook.
+            if (method.IsUploadStream)
+            {
+                int uploadParameters = 0;
+                foreach (MethodMetadata.ParameterMetadata parameter in method.Parameters)
+                {
+                    if (MethodMetadata.ResolveStreamElement(parameter.Type) is not null)
+                    {
+                        uploadParameters++;
+                    }
+                }
+
+                string? uploadError =
+                    uploadParameters > 1
+                        ? "carry more than one IAsyncEnumerable<T> parameter — declare the extra data as part of the element type"
+                    : symbol.IsGenericMethod
+                        ? "be generic — declare a closed IAsyncEnumerable<T> element type instead"
+                    : method.OneWay
+                        ? "be one-way — an upload stream answers with the response payload"
+                    : method.Validation
+                        ? "enable Validation — the _Validate hook receives the elements and would consume the stream before the handler"
+                    : method.IsStream
+                        ? "receive and return a stream — one method moves data one way"
+                        : null;
+
+                if (uploadError is not null)
+                {
+                    report(Diagnostic.Create(DiagnosticDescriptors.InvalidUploadStreamProcedure, location, symbol.Name, uploadError));
+                    return false;
+                }
+            }
+
             // Per-call timeout validation: must be -1 (inherit) or positive. 0/-N is rejected
             // at compile time instead of being silently ignored.
             if (method.TimeoutMs != -1 && method.TimeoutMs <= 0)
@@ -149,6 +182,13 @@ internal static class ContractValidation
                     return false;
                 }
 
+                // F07b: the upload enumerable is the transport, not payload data — its ELEMENT type is the wire type
+                // (checked below). Download's return type is skipped the same way.
+                if (method.IsUploadStream && parameter.Name == method.UploadStreamParameter!.Name)
+                {
+                    continue;
+                }
+
                 if (!RpcPayload.IsSupported(parameter.Type, references, out _))
                 {
                     report(Diagnostic.Create(DiagnosticDescriptors.UnsupportedType, location, method.MethodName,
@@ -171,6 +211,13 @@ internal static class ContractValidation
             {
                 report(Diagnostic.Create(DiagnosticDescriptors.UnsupportedType, location, method.MethodName,
                     signature.ReturnType.ToDisplayString(), UnsupportedReason(signature.ReturnType)));
+                return false;
+            }
+
+            if (method.IsUploadStream && !RpcPayload.IsSupported(method.UploadStreamElementType!, references, out _))
+            {
+                report(Diagnostic.Create(DiagnosticDescriptors.UnsupportedType, location, method.MethodName,
+                    method.UploadStreamElementType!.ToDisplayString(), UnsupportedReason(method.UploadStreamElementType!)));
                 return false;
             }
         }

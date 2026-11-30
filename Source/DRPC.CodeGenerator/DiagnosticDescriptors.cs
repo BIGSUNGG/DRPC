@@ -131,4 +131,13 @@ internal static class DiagnosticDescriptors
         category: Category,
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
+
+    /// <summary>DRPCGEN016: an upload-stream method (an IAsyncEnumerable&lt;T&gt; parameter) declares something the stream cannot honor.</summary>
+    public static readonly DiagnosticDescriptor InvalidUploadStreamProcedure = new(
+        id: "DRPCGEN016",
+        title: "DRPC upload-stream procedure is invalid",
+        messageFormat: "Method '{0}' takes an IAsyncEnumerable<T> parameter, so it is served as a client→server upload stream and cannot {1}.",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
 }

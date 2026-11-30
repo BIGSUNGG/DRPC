@@ -160,7 +160,11 @@ internal static partial class RpcHubEmitter
 
         foreach (MethodMetadata method in model.Outgoing)
         {
-            if (method.IsStream)
+            if (method.IsUploadStream)
+            {
+                EmitUploadOutgoing(sb, method, inner);
+            }
+            else if (method.IsStream)
             {
                 EmitStreamOutgoing(sb, method, inner);
             }
@@ -176,7 +180,11 @@ internal static partial class RpcHubEmitter
 
         foreach (MethodMetadata method in model.Incoming)
         {
-            if (method.IsStream)
+            if (method.IsUploadStream)
+            {
+                EmitUploadIncoming(sb, method, inner);
+            }
+            else if (method.IsStream)
             {
                 EmitStreamIncoming(sb, method, inner);
             }
@@ -234,12 +242,19 @@ internal static partial class RpcHubEmitter
         sb.AppendLine($"{indent}    var __names = new global::System.Collections.Generic.Dictionary<int, string>({incoming.Length});");
 
         // F07a: a download-stream method is dispatched through its own table — it produces a sequence instead of one
-        // response payload, so it cannot live in __actions. Registration stays separate from PublishMethodTable, so a
-        // hub with no stream method publishes exactly what it published before.
+        // response payload, so it cannot live in __actions. F07b adds the mirror image for upload streams: the handler
+        // CONSUMES a sequence, so it needs its own signature and table too. Registration stays separate from
+        // PublishMethodTable, so a hub with no stream method publishes exactly what it published before.
         MethodMetadata[] streams = incoming.Where(static m => m.IsStream).ToArray();
         if (streams.Length > 0)
         {
             sb.AppendLine($"{indent}    var __streams = new global::System.Collections.Generic.Dictionary<int, global::System.Func<byte[], global::System.Threading.CancellationToken, global::System.Collections.Generic.IAsyncEnumerable<byte[]>>>({streams.Length});");
+        }
+
+        MethodMetadata[] uploads = incoming.Where(static m => m.IsUploadStream).ToArray();
+        if (uploads.Length > 0)
+        {
+            sb.AppendLine($"{indent}    var __uploads = new global::System.Collections.Generic.Dictionary<int, global::System.Func<byte[], global::System.Collections.Generic.IAsyncEnumerable<byte[]>, global::System.Threading.CancellationToken, global::System.Threading.Tasks.Task<byte[]>>>({uploads.Length});");
         }
 
         foreach (MethodMetadata method in incoming)
@@ -247,6 +262,12 @@ internal static partial class RpcHubEmitter
             if (method.IsStream)
             {
                 sb.AppendLine($"{indent}    __streams.Add({method.MethodId}, {method.MethodName}_Streamed);");
+                continue;
+            }
+
+            if (method.IsUploadStream)
+            {
+                sb.AppendLine($"{indent}    __uploads.Add({method.MethodId}, {method.MethodName}_Uploaded);");
                 continue;
             }
 
@@ -258,6 +279,11 @@ internal static partial class RpcHubEmitter
         if (streams.Length > 0)
         {
             sb.AppendLine($"{indent}    PublishStreamHandlers(__streams);");
+        }
+
+        if (uploads.Length > 0)
+        {
+            sb.AppendLine($"{indent}    PublishUploadHandlers(__uploads);");
         }
 
         // One publication step: the receive path never sees a table that is still being filled.
@@ -555,6 +581,82 @@ internal static partial class RpcHubEmitter
         sb.AppendLine();
         sb.AppendLine($"{indent}private partial {method.ImplementationSignature};");
         EmitValidateDeclaration(sb, method, indent);
+    }
+
+    /// <summary>
+    /// Emits the caller-side stub of an upload stream (F07b). The non-stream parameters travel in the request frame, the
+    /// enumerable's elements follow one frame each, and the method's ordinary return value comes back as the response
+    /// frame — so an upload call still has a normal <c>Task&lt;T&gt;</c> shape. The cancellation token reaches both the
+    /// enumeration and the transport: cancelling mid-upload resets the stream, which ends the handler's enumeration.
+    /// </summary>
+    static void EmitUploadOutgoing(StringBuilder sb, MethodMetadata method, string indent)
+    {
+        string asyncReturn = method.IsVoidReturn
+            ? "global::System.Threading.Tasks.Task"
+            : $"global::System.Threading.Tasks.Task<{method.ReturnTypeDisplay}>";
+        string payloadArgs = string.Join(", ", method.PayloadParameters.Select(static p => p.Name));
+
+        sb.AppendLine($"{indent}public async {asyncReturn} {method.MethodName}Async({method.ParameterDeclarationList()}{CancellationTokenParam(method)})");
+        sb.AppendLine($"{indent}{{");
+        EmitPayloadWrite(sb, indent + "    ", method, payloadArgs, "__payload");
+
+        string send = $"await SendUploadStreamAsync<{method.UploadStreamElementDisplay}>({method.MethodId}, __payload, {method.UploadStreamParameter!.Name}, {WriteElement(method)}, cancellationToken).ConfigureAwait(false)";
+        if (method.IsVoidReturn)
+        {
+            sb.AppendLine($"{indent}    {send};");
+        }
+        else
+        {
+            sb.AppendLine($"{indent}    byte[] __response = {send};");
+            sb.AppendLine($"{indent}    return {ReadReturn(method)}(__response);");
+        }
+
+        sb.AppendLine($"{indent}}}");
+        sb.AppendLine();
+    }
+
+    /// <summary>
+    /// Emits the server-side hop of an upload stream: read the request frame's non-stream parameters, adapt the raw
+    /// element frames to the handler's element type, then call the implementation. The enumerable stays lazy, so the
+    /// handler pulls at its own pace and the transport's window is the only buffer between the two ends.
+    /// </summary>
+    static void EmitUploadIncoming(StringBuilder sb, MethodMetadata method, string indent)
+    {
+        sb.AppendLine($"{indent}private async global::System.Threading.Tasks.Task<byte[]> {method.MethodName}_Uploaded(byte[] __parameterData, global::System.Collections.Generic.IAsyncEnumerable<byte[]> __elements, global::System.Threading.CancellationToken __cancellationToken)");
+        sb.AppendLine($"{indent}{{");
+
+        foreach (MethodMetadata.ParameterMetadata parameter in method.PayloadParameters)
+        {
+            sb.AppendLine($"{indent}    {parameter.Type.ToDisplayString(RpcPayload.Qualified)} {parameter.Name} = default!;");
+        }
+
+        if (method.PayloadParameters.Length > 0)
+        {
+            string outs = string.Join(", ", method.PayloadParameters.Select(p => $"out {p.Name}"));
+            sb.AppendLine($"{indent}    {ReadParams(method)}(__parameterData, {outs});");
+        }
+
+        // One adapter for both directions: the element codec pair is generated once per method, so an upload element and
+        // a download element share the same wire shape and the same MessageProtocol handling.
+        sb.AppendLine($"{indent}    global::System.Collections.Generic.IAsyncEnumerable<{method.UploadStreamElementDisplay}> __items = ReadUploadElementsAsync<{method.UploadStreamElementDisplay}>(__elements, {ReadElement(method)}, __cancellationToken);");
+
+        string args = string.Join(", ", method.Parameters.Select(p =>
+            ReferenceEquals(p, method.UploadStreamParameter) ? "__items" : p.Name)) + method.CallContextArgument;
+
+        if (method.IsVoidReturn)
+        {
+            sb.AppendLine($"{indent}    await {method.MethodName}_Implementation({args}).ConfigureAwait(false);");
+            sb.AppendLine($"{indent}    return global::System.Array.Empty<byte>();");
+        }
+        else
+        {
+            sb.AppendLine($"{indent}    {method.ReturnTypeDisplay} __result = await {method.MethodName}_Implementation({args}).ConfigureAwait(false);");
+            sb.AppendLine($"{indent}    return {WriteReturn(method)}(__result);");
+        }
+
+        sb.AppendLine($"{indent}}}");
+        sb.AppendLine();
+        sb.AppendLine($"{indent}private partial {method.ImplementationSignature};");
     }
 
     /// <summary>The _Validate gate for Validation=true methods — a false return throws ValidationFailed and the implementation is never called. Generics pass closed type arguments via typeArgs.</summary>

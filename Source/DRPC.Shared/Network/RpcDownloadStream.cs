@@ -19,7 +19,7 @@ public static class RpcDownloadStream
     public const string Route = "drpc/stream/1";
 }
 
-/// <summary>One frame of an RPC download stream: its tag plus the bytes it carried.</summary>
+/// <summary>One frame of an RPC stream: its tag plus the bytes it carried.</summary>
 internal readonly struct RpcStreamFrame
 {
     public RpcStreamFrame(byte tag, byte[] payload)
@@ -44,11 +44,14 @@ internal static class RpcStreamFrames
     /// <summary>Opener → acceptor: <c>[int32 methodId][int64 callId][parameter bytes]</c>. Sent once, first.</summary>
     internal const byte TagRequest = 1;
 
-    /// <summary>Acceptor → opener: one MessageProtocol-serialized element.</summary>
+    /// <summary>One MessageProtocol-serialized element, in either direction.</summary>
     internal const byte TagElement = 2;
 
     /// <summary>Acceptor → opener: <c>[int32 errorCode][UTF8 message]</c> — the stream's own error response.</summary>
     internal const byte TagFault = 3;
+
+    /// <summary>Acceptor → opener: the ordinary response payload of an upload stream's method (F07b).</summary>
+    internal const byte TagResponse = 4;
 
     /// <summary>Frame prefix: one tag byte and a little-endian payload length.</summary>
     internal const int HeaderBytes = 5;

@@ -6,8 +6,9 @@ using DRPC.Shared.Interface;
 namespace DRPC.E2E.Tests;
 
 /// <summary>
-/// F07a download-stream contracts. A procedure whose return type is <c>IAsyncEnumerable&lt;T&gt;</c> is served as a
-/// server→client stream: the client enumerates it, the hub produces it element by element.
+/// Stream contracts for both directions. F07a: a procedure whose return type is <c>IAsyncEnumerable&lt;T&gt;</c> is
+/// served as a server→client stream. F07b: a procedure whose parameter is <c>IAsyncEnumerable&lt;T&gt;</c> is served as
+/// a client→server stream whose ordinary return payload is the answer.
 /// </summary>
 public interface IStreamProcedures : IServerProcedureDeclarations
 {
@@ -31,6 +32,22 @@ public interface IStreamProcedures : IServerProcedureDeclarations
     /// stream itself is unavailable.</summary>
     [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 4)]
     int Scalar(int value);
+
+    /// <summary>F07b: consumes an upload stream and answers once the caller is done writing.</summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 5)]
+    int Sum(IAsyncEnumerable<int> values);
+
+    /// <summary>F07b: slows down on the first element so the caller's window has to stall the producer.</summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 6)]
+    int CountChunks(IAsyncEnumerable<byte[]> chunks);
+
+    /// <summary>F07b: answers after one element without consuming the rest — the caller's writes must fail.</summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 7)]
+    int FirstOnly(IAsyncEnumerable<int> values);
+
+    /// <summary>F07b: throws while the caller is still writing — the fault has to reach it.</summary>
+    [RemoteProcedure(RpcDeliveryMode.ReliableOrdered, 8)]
+    int FailIngestAfter(IAsyncEnumerable<int> values, int after);
 }
 
 /// <summary>No callbacks are needed, so the client-side contract of the stream hubs is empty.</summary>
@@ -44,8 +61,17 @@ public partial class StreamServerHub : ServerHub<IStreamProcedures, IStreamClien
 {
     int _produced;
 
+    int _consumed;
+    int _uploadEnded;
+
     /// <summary>Elements handed to the runtime so far — the observable "did the server stop producing" signal.</summary>
     public int Produced => Volatile.Read(ref _produced);
+
+    /// <summary>F07b: elements the handler consumed — the observable "did the server accept the upload" signal.</summary>
+    public int Consumed => Volatile.Read(ref _consumed);
+
+    /// <summary>F07b: set once an upload enumeration returned, faulted, or was reset.</summary>
+    public bool UploadEnded => Volatile.Read(ref _uploadEnded) != 0;
 
     private partial async IAsyncEnumerable<int> Count_Implementation(int count)
     {
@@ -94,6 +120,89 @@ public partial class StreamServerHub : ServerHub<IStreamProcedures, IStreamClien
     }
 
     private partial Task<int> Scalar_Implementation(int value) => Task.FromResult(value + 1);
+
+    private partial async Task<int> Sum_Implementation(IAsyncEnumerable<int> values)
+    {
+        int total = 0;
+        try
+        {
+            await foreach (int value in values.ConfigureAwait(false))
+            {
+                Interlocked.Increment(ref _consumed);
+                total += value;
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _uploadEnded, 1);
+        }
+
+        return total;
+    }
+
+    private partial async Task<int> CountChunks_Implementation(IAsyncEnumerable<byte[]> chunks)
+    {
+        int bytes = 0;
+        try
+        {
+            await foreach (byte[] chunk in chunks.ConfigureAwait(false))
+            {
+                if (Interlocked.Increment(ref _consumed) == 1)
+                {
+                    // Hold the consumer: this stall is what the caller's window turns into backpressure.
+                    await Task.Delay(150).ConfigureAwait(false);
+                }
+
+                bytes += chunk.Length;
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _uploadEnded, 1);
+        }
+
+        return bytes;
+    }
+
+    private partial async Task<int> FirstOnly_Implementation(IAsyncEnumerable<int> values)
+    {
+        try
+        {
+            await foreach (int value in values.ConfigureAwait(false))
+            {
+                Interlocked.Increment(ref _consumed);
+                return value;
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _uploadEnded, 1);
+        }
+
+        return -1;
+    }
+
+    private partial async Task<int> FailIngestAfter_Implementation(IAsyncEnumerable<int> values, int after)
+    {
+        int count = 0;
+        try
+        {
+            await foreach (int value in values.ConfigureAwait(false))
+            {
+                Interlocked.Increment(ref _consumed);
+                if (++count > after)
+                {
+                    throw new InvalidOperationException("intentional upload failure");
+                }
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _uploadEnded, 1);
+        }
+
+        return count;
+    }
 }
 
 /// <summary>The consuming side. The generated stubs of <see cref="IStreamProcedures"/> live here.</summary>

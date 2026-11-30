@@ -58,6 +58,31 @@ internal sealed class MethodMetadata
     /// <summary>True when the method is served as a download stream (its return type is <c>IAsyncEnumerable&lt;T&gt;</c>).</summary>
     public bool IsStream => StreamElementType is not null;
 
+    /// <summary>
+    /// The <c>IAsyncEnumerable&lt;T&gt;</c> parameter whose elements travel client→server as an upload stream (F07b), or
+    /// null for an ordinary method. At most one parameter can be the stream, so the payload stays one contiguous block.
+    /// </summary>
+    public ParameterMetadata? UploadStreamParameter { get; }
+
+    /// <summary>The element type of <see cref="UploadStreamParameter"/>'s <c>IAsyncEnumerable&lt;T&gt;</c>.</summary>
+    public ITypeSymbol? UploadStreamElementType { get; }
+
+    /// <summary>True when the method receives a client→server upload stream.</summary>
+    public bool IsUploadStream => UploadStreamParameter is not null;
+
+    /// <summary>The upload element type as emitted code (fully qualified).</summary>
+    public string UploadStreamElementDisplay => UploadStreamElementType!.ToDisplayString(RpcPayload.Qualified);
+
+    /// <summary>
+    /// The parameters that travel as serialized payload data. Identical to <see cref="Parameters"/> except for an upload
+    /// stream parameter: its elements are framed on the stream, not inside the request payload.
+    /// </summary>
+    public ParameterMetadata[] PayloadParameters => _payloadParameters ??= Parameters
+        .Where(p => !ReferenceEquals(p, UploadStreamParameter))
+        .ToArray();
+
+    ParameterMetadata[]? _payloadParameters;
+
     /// <summary>The stream element type as emitted code (fully qualified).</summary>
     public string StreamElementDisplay => StreamElementType!.ToDisplayString(RpcPayload.Qualified);
 
@@ -119,12 +144,30 @@ internal sealed class MethodMetadata
         CallContext = ResolveNamedFlag(attribute, nameof(CallContext));
         Generic = methodSymbol.IsGenericMethod ? GenericMethodMetadata.Build(methodSymbol, references) : null;
         StreamElementType = ResolveStreamElement(ReturnType);
+
+        foreach (ParameterMetadata parameter in Parameters)
+        {
+            ITypeSymbol? element = ResolveStreamElement(parameter.Type);
+            if (element is null)
+            {
+                continue;
+            }
+
+            // A second enumerable parameter is rejected by contract validation (DRPCGEN016); keeping the first here
+            // lets the rest of the pipeline stay branch-free while the diagnostic explains the rule.
+            if (UploadStreamParameter is null)
+            {
+                UploadStreamParameter = parameter;
+                UploadStreamElementType = element;
+            }
+        }
     }
 
     /// <summary>Recognizes <c>System.Collections.Generic.IAsyncEnumerable&lt;T&gt;</c> without requiring the method to name it.
-    /// A user type with the same name in another namespace is not a stream, so the namespace is checked as well.</summary>
-    static ITypeSymbol? ResolveStreamElement(ITypeSymbol returnType)
-        => returnType is INamedTypeSymbol { IsGenericType: true, TypeArguments.Length: 1 } named
+    /// A user type with the same name in another namespace is not a stream, so the namespace is checked as well.
+    /// Works for a parameter type and a return type alike: the upload direction (F07b) reuses it on parameters.</summary>
+    internal static ITypeSymbol? ResolveStreamElement(ITypeSymbol type)
+        => type is INamedTypeSymbol { IsGenericType: true, TypeArguments.Length: 1 } named
            && named.Name == "IAsyncEnumerable"
            && named.ContainingNamespace?.ToDisplayString() == "System.Collections.Generic"
             ? named.TypeArguments[0]
@@ -157,6 +200,13 @@ internal sealed class MethodMetadata
     public bool CallContext { get; }
 
     public string ParameterDeclarationList() => string.Join(", ", Parameters.Select(p =>
+        $"{p.Type.ToDisplayString(RpcPayload.Qualified)} {p.Name}"));
+
+    /// <summary>
+    /// Declaration list of the parameters that travel as serialized payload data — everything except an upload stream
+    /// parameter, whose element codec is generated separately.
+    /// </summary>
+    public string PayloadParameterDeclarationList() => string.Join(", ", PayloadParameters.Select(p =>
         $"{p.Type.ToDisplayString(RpcPayload.Qualified)} {p.Name}"));
 
     /// <summary>Builds the stable identity used for automatic wire MethodId assignment: interface FQN + method name + parameter-type signature. The same name always yields the same value, regardless of declaration order.</summary>
