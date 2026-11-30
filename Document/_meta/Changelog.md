@@ -8,6 +8,35 @@ updated: 2026-11-30
 
 # Changelog
 
+## 2026-11-30 — v3.11.0 클라이언트→서버 업로드 스트림 (L 라운드 3b · F07b)
+
+`3.11.0`(F07a) 위에 얹힌 **순수 추가** 릴리스다. 감사 `RPC-F07` 의 남은 절반, 즉 **업로드 방향**을 채웠고 다운로드 경로·와이어는 한 바이트도 바뀌지 않았다(업로드는 다른 라우트 `"drpc/upload/1"`, 다른 기능 비트 `0x10`). `RpcEndpointOptions.Streams` 를 주지 않은 배포는 3.10.0 과 **같은 와이어·같은 동작**이며, 스트림 채널·신용 윈도·리셋은 전부 DS_Communication **3.2.2** 것을 그대로 소비한다 — DRPC 는 새 전송도, 새 흐름제어도 만들지 않았다. 양방향 결정·제약·실패 모드는 [[../05-Decisions/0016-streaming-rpc|ADR-0016]].
+
+### 표면 (전부 가산 — 기존 시그니처 불변)
+
+- **계약** — 핸들러 **인자**가 `IAsyncEnumerable<T>` 면 그 메서드가 업로드 스트림이 된다. 새 애트리뷰트는 없다. 인자는 핸들러에서 한 번만 열거 가능하고(와이어 순서, 재생 불가), 요소는 기존 `RpcPayload`(MessageProtocol) 경로로 직렬화된다. 다운로드(반환형)와 업로드(인자)는 시그니처만으로 구분된다.
+- **생성 스텁** — 클라이언트 `public async Task {Name}Async({params incl. IAsyncEnumerable<T>}, CancellationToken = default)`(반환형이 있으면 `Task<T>`; 그 반환값이 업로드가 끝난 뒤의 응답이다). 서버는 `{Name}_Uploaded(byte[] __parameterData, IAsyncEnumerable<byte[]> __elements, CancellationToken)` 핸들러를 `PublishUploadHandlers` 로 등록하고 `__actions`/`__streams` 에는 넣지 않는다.
+- **protected 내부 표면** — `HubBase.PublishUploadHandlers(...)`, `HubBase.SendUploadStreamAsync<T>(...)`, `HubBase.ReadUploadElementsAsync<T>(...)`. 생성 스텁 전용이고 직접 쓸 일은 없다.
+- **`RpcUploadStream.Route`**(`"drpc/upload/1"`), **`RpcPeerFeatures.UploadStreams`**(`0x10`) — `Streams` 가 설정된 엔드포인트만 광고하고 협상 결과는 교집합이다. `RpcContract.LocalFeatures`(정적 계약)는 그대로 두고 `HubBase.LocalFeatures` 가 두 비트를 계산한다.
+- **`DRPCGEN016`** — 업로드로 서비스할 수 없는 형태를 생성 시점에 거부한다: `IAsyncEnumerable<T>` 인자 둘 이상, 제네릭 메서드, `OneWay`, `Validation`, 다운로드 반환 + 업로드 인자. `DRPCGEN015` 는 다운로드 전용으로 남는다.
+
+### 흐름과 의미
+
+클라이언트가 업로드 라우트로 스트림을 열고 요청 프레임(`methodId`·`callId`·**비스트림 파라미터만**)을 쓴 뒤, 요소마다 `TagElement` 프레임을 하나씩 쓰고 half-close 한 다음 **응답 프레임 하나**를 읽는다 — 그 응답이 메서드의 반환값이다. 서버는 다운로드와 **같은 게이트 순서**(드레이닝 → 수신 테이블 → 신원 → 권한 → 메서드)를 통과시킨 뒤 핸들러에게 요소 열거를 넘기고, 핸들러가 끝나면 `TagResponse` 를 쓴다. 신규 메시지 0개 — 요청·요소·응답·fault 는 모두 그 스트림의 프레임 안에만 있다.
+
+**문서화한 제약** — ① TCP 전용·재개 없음(다운로드와 동일). ② 백프레셔는 Communication 신용 윈도이고 DRPC 는 요소를 미리 당겨오지 않는다. ③ 클라이언트 취소 → 리셋 → 서버 열거 종료(`OperationCanceledException` / 열거 끝). ④ **서버가 일찍 멈추면 클라이언트 쓰기가 실패한다** — 핸들러가 다 읽지 않고 반환하면 런타임이 abort 하므로 클라이언트는 `RpcFaultException(SessionLost, "…was reset…")` 를 본다. ⑤ 오류 fault 를 쓴 서버는 **남은 수신을 배수**한 뒤 닫는다(클라이언트는 업로드를 끝낸 뒤에야 응답을 읽으므로, 먼저 닫으면 답할 수 있는 오류가 쓰기 블록이 된다). ⑥ 상한은 `StreamOptions`(`MaxStreamBytes`·`MaxTotalBytes`·`MaxConcurrentStreams`·`MaxChunkBytes`)이고 `MaxConcurrentIncoming` 은 스트림에 적용되지 않는다. ⑦ 한 메서드에 스트림은 하나다.
+
+### 검증 (실측)
+
+- **빌드** — `dotnet build DRPC.slnx -c Release` **경고 0·오류 0**.
+- **테스트** — `dotnet test DRPC.slnx -c Release` **366 통과 · 실패 0 · 건너뜀 0**(생성기 112 · Shared 151 · E2E 103). 신규 `Test/DRPC.E2E.Tests/StreamUploadTests.cs` **8건**(실제 TCP 루프백): 요소 순서·개수(2,000개 업로드 → 서버 합계·소비 수), 백프레셔(서버가 150ms 멈추는 동안 32KB 요소가 8개 이하로만 앞서감), 클라이언트 취소 → 소비자 예외 + 서버 열거 종료, 핸들러 예외 → `RpcFaultException(Unhandled)` + 메시지, 핸들러 조기 반환 → 클라이언트 쓰기 실패(`SessionLost`), 미설정 → `NotSupportedException` + 일반 호출 성공, 기능 비트 광고, 되돌림 프로브(서버만 `Streams` → 일반 호출 성공·업로드 실패). `StreamHubs.cs` 에 업로드 계약 4개(`Sum`/`CountChunks`/`FirstOnly`/`FailIngestAfter`)와 소비·종료 카운터 추가 — 다운로드 계약·테스트는 그대로다. 생성기 `RpcHubGeneratorTests` **+3건**: 업로드 스텁·요소 페이로드 쌍 + 반환 코덱, `__uploads` 등록 + `__actions`/`__streams` 미등록, `DRPCGEN016` 4형태.
+- **되돌림 프로브(실측)** — `MethodMetadata.IsUploadStream` 을 `false` 로 무력화하면 생성기 테스트 **3건 실패**(109/112 통과) + E2E 프로젝트 **컴파일 오류 29개(고유 error CS 라인 29, 오류 33건)**. 원복 후 0 마커·전체 통과 재확인.
+- **기본값 불변** — 옵션 미지정 빌드가 3.10.0 테스트 341건을 그대로 통과하고, 다운로드 경로·와이어 문자열은 F07a 그대로다(기존 스트림 E2E 11건 무변경 통과).
+
+### 문서
+
+신규 [[../05-Decisions/0016-streaming-rpc|ADR-0016]](양방향 결정·제약 표·실패 모드 표·되돌림). [[../01-Overview/Feature-Spec|Feature-Spec]] §3.12(표면·흐름·제약·수용 기준) + §3.11 ADR 링크, [[../03-Reference/Public-API|Public-API]](스트림 절을 양방향으로 확장·동작 표), `README.md`(§Streams — 업로드 예제·제약·테스트 수), `skills/drpc/SKILL.md`(§3.11 양방향 계약·옵트인·소비·업로드 의미 + Known Limitations). [[../00-AI/CONTEXT|CONTEXT]] 한 줄 갱신.
+
 ## 2026-11-30 — v3.11.0 서버→클라이언트 다운로드 스트림 (L 라운드 3b · F07a)
 
 `3.10.0` 위에 얹힌 **순수 추가** 릴리스다. 감사 `RPC-F07` 중 **다운로드 방향만** 구현했다(업로드는 다음 라운드 — ADR 도 그때 완성한다). `RpcEndpointOptions.Streams` 를 주지 않은 배포는 3.10.0 과 **같은 와이어·같은 동작**이다(기존 341 테스트 그대로 통과, 신규 와이어 메시지 0개). 스트림 채널·신용 윈도·취소 시 크레딧 반환·리셋은 전부 DS_Communication **3.2.2** 것을 그대로 소비한다 — DRPC 는 새 전송도, 새 흐름제어도 만들지 않았다.
