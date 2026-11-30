@@ -3,10 +3,24 @@ project: DS_RPC
 type: meta
 status: stable
 tags: [meta, changelog]
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
 # Changelog
+
+## 2026-12-01 — v3.11.2 드레인이 진행 중 스트림 서빙까지 기다린다 (L 라운드 6 · RPC-ROB-003)
+
+감사 `RPC-ROB-003`(MEDIUM)만 해소한 **패치 릴리스**다. 공개 시그니처·와이어·기본값은 바뀌지 않았고, 동작 변화는 하나다 — `HubBase.DrainAsync` 가 이제 **이미 시작된 다운로드/업로드 스트림**도 in-flight 로 세고, 그것이 끝날 때까지 `true` 를 반환하지 않는다.
+
+**원인** — 스트림 수신은 드레인 래치로 새 스트림만 거절했고(`HubBase.cs:2615-2621`, `:2958-2964`), in-flight 카운터에는 들어가지 않았다(증가 지점은 메시지 디스패치 `HubBase.cs:1763` 뿐). 그래서 드레인 전에 시작된 다운로드는 `DrainAsync == true` 이후에도 계속됐고, 이어지는 `Dispose()` 가 연결을 끊어 **성공으로 보고된 그레이스풀 종료가 스트림을 중간에서 잘랐다**. 문서 4곳은 이미 "진행 중 핸들러 완료 대기"를 약속하고 있었다.
+
+**고친 것** — `Source/DRPC.Shared/Network/HubBase.cs`
+
+- `ServeDownloadStreamAsync`·`ServeUploadStreamAsync` 진입(기능 게이트 대기 전)에서 `Interlocked.Increment(ref _inFlightIncoming)`, 기존 최종 `finally`(스트림 Dispose 뒤)에서 `EndInFlightRequest()`. 모든 반환 경로가 그 `finally` 를 지나므로 증가·감소가 대칭이고, 카운트가 0 이 되는 순간 대기 중인 드레인이 풀린다.
+- 증가가 래치 판독보다 앞서므로 메시지 경로와 같은 보장이 성립한다: 드레인이 0 을 본 뒤 시작한 스트림은 래치를 보고 `Overloaded` 로 거절되고, 래치 전에 시작된 스트림은 드레인이 기다린다.
+- `InFlightRequestCount`·`DrainAsync` XML doc, `Public-API.md`·`Feature-Spec.md`·`README.md`·`skills/drpc/SKILL.md` 를 스트림 포함으로 정합.
+
+**검증** — 회귀 2건(다운로드: 백프레셔로 서빙을 붙잡은 채 드레인 → 완주 후 `true`; 업로드: 전송 중 드레인이 즉시 `true` 가 아니고, 취소로 스트림이 끝나면 같은 래치가 `true` → 누수 0). 되돌림 프로브: `HubBase.cs` 수정만 되돌리면 두 테스트가 정확히 실패하고 나머지 드레인 테스트 3건은 통과. 전체 380건 실패 0, `--filter Stream` 3회 연속 0 실패, 혼용 배포 PASS. 상세: `.crew/audit/lfeat/RPC_fix4_report.md`.
 
 ## 2026-12-01 — v3.11.0 스트림 서빙 게이트 경합 해소 (L 라운드 5 · F07c)
 

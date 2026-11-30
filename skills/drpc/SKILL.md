@@ -343,7 +343,7 @@ bool drained = await handle.DrainAsync(TimeSpan.FromSeconds(10));   // stop acce
 handle.Dispose();                                                   // release listener + peers
 ```
 
-While draining, new requests are refused — round-trips get `Overloaded`, one-way calls are dropped — and peers stay connected. `false` means the budget ran out: handlers are **not** cancelled, they still finish and answer. `HubBase.DrainAsync` does the same for a single hub (e.g. a client shutting down its callback channel).
+While draining, new requests and new streams are refused — round-trips get `Overloaded`, one-way calls are dropped — and peers stay connected. A download or upload that was already being served keeps running, and the drain waits for it to finish, so the following `Dispose()` cannot cut a transfer that the drain reported as complete. `false` means the budget ran out: handlers are **not** cancelled, they still finish and answer. `HubBase.DrainAsync` does the same for a single hub (e.g. a client shutting down its callback channel).
 
 **Connection budget.** `RpcEndpointOptions.ConnectTimeoutMs` (default 0 = transport default ≈ 5 s) bounds silent-host connect failures; or use the `RpcClient.ConnectAsync<THub>(host, port, key, connectTimeoutMs, factory)` overload.
 **Dead-peer detection.** `RpcEndpointOptions.DisconnectTimeoutMs` (default 0 = transport default 5000 ms) bounds how long a silent peer is kept before disconnect; raise for lossy/mobile links.

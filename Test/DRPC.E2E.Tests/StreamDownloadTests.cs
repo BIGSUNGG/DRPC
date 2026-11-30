@@ -157,6 +157,39 @@ public class StreamDownloadTests
     }
 
     [Fact]
+    public async Task Listener_drain_waits_for_an_inflight_download_stream_to_finish()
+    {
+        // A 64KB window against 64KB elements stalls the producer as soon as the consumer stops, so the drain below
+        // starts while the stream is still being served instead of racing a producer that already finished.
+        var (client, handle, server) = await PairAsync(new StreamOptions { InitialWindowBytes = 64 * 1024 });
+        using (client)
+        using (handle)
+        {
+            int read = 0;
+            Task<bool> drain = Task.FromResult(false);
+            bool completedWhileStreaming = true;
+            await foreach (byte[] chunk in client.ChunksAsync(80, 64 * 1024))
+            {
+                Assert.Equal(64 * 1024, chunk.Length);
+                if (++read != 4)
+                {
+                    continue;
+                }
+
+                // Stop reading: the serving loop is blocked on the credit window, so it is in flight right now.
+                drain = handle.DrainAsync(TimeSpan.FromSeconds(30));
+                await Task.Delay(300);
+                completedWhileStreaming = drain.IsCompleted;
+            }
+
+            Assert.False(completedWhileStreaming, "DrainAsync reported success while a download stream was still in flight.");
+            Assert.True(await drain.WaitAsync(TimeSpan.FromSeconds(15)), "the drain did not complete after the stream finished.");
+            Assert.Equal(80, read);
+            Assert.Equal(80, server.Produced);
+        }
+    }
+
+    [Fact]
     public async Task Download_stream_fault_reaches_the_consumer_after_the_delivered_elements()
     {
         var (client, handle, _) = await PairAsync(new StreamOptions());

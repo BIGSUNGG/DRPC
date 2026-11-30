@@ -3,7 +3,7 @@ project: DS_RPC
 type: overview
 status: stable
 tags: [scope, spec, feature]
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
 # Feature Spec — 재구축 구현 기능 명세
@@ -90,7 +90,7 @@ RPC 호출의 실질 런타임 전부.
 
 - 응답 지연·중복 CallId는 대기 Task 없으면 무시(잘못된 완료가 없어야 함).
 - `MaxConcurrentIncoming`은 **연결 직후·유휴 시에만** 설정하도록 문서화(사용 중 변경은 미지원). 기본값은 유한 상한 32(0=무제한 — 이전 기본).
-- 그레이스풀 종료: `HubBase.DrainAsync(TimeSpan, CancellationToken)`(신규 요청 거부 + 진행 중 핸들러 완료 대기, true=전부 완료/false=타임아웃) + `RpcListenHandle.DrainAsync`(수락 중단 → 보유 허브 드레인, Dispose 는 호출자 몫).
+- 그레이스풀 종료: `HubBase.DrainAsync(TimeSpan, CancellationToken)`(신규 요청·스트림 거부 + 진행 중 핸들러·스트림 서빙 완료 대기, true=전부 완료/false=타임아웃) + `RpcListenHandle.DrainAsync`(수락 중단 → 보유 허브 드레인, Dispose 는 호출자 몫).
 - `MaxPendingCalls` 도달 시 즉시 예외로 실패(대기하지 않음); 슬롯 해제(응답·오류·타임아웃·끊김) 후 재시도 가능. 검사·등록 경쟁으로 순간적 초과 허용(근사 강제).
 
 ## F3 — 와이어 메시지·오류 모델 (DRPC.Shared)
