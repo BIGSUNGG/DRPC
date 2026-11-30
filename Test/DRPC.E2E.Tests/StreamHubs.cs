@@ -64,6 +64,9 @@ public partial class StreamServerHub : ServerHub<IStreamProcedures, IStreamClien
     int _consumed;
     int _uploadEnded;
 
+    int _handlerEnded;
+    int _handlerTokenCancelled;
+
     /// <summary>Elements handed to the runtime so far — the observable "did the server stop producing" signal.</summary>
     public int Produced => Volatile.Read(ref _produced);
 
@@ -72,6 +75,15 @@ public partial class StreamServerHub : ServerHub<IStreamProcedures, IStreamClien
 
     /// <summary>F07b: set once an upload enumeration returned, faulted, or was reset.</summary>
     public bool UploadEnded => Volatile.Read(ref _uploadEnded) != 0;
+
+    /// <summary>F07c: set when a download handler's enumerator is disposed, i.e. when the runtime ended the call.</summary>
+    public bool HandlerEnded => Volatile.Read(ref _handlerEnded) != 0;
+
+    /// <summary>
+    /// F07c: whether the handler's own token was already cancelled when its enumerator was disposed. Only the runtime
+    /// can cancel it, so a true here means the handler was told why it is being disposed instead of being abandoned.
+    /// </summary>
+    public bool HandlerTokenCancelled => Volatile.Read(ref _handlerTokenCancelled) != 0;
 
     private partial async IAsyncEnumerable<int> Count_Implementation(int count)
     {
@@ -111,11 +123,23 @@ public partial class StreamServerHub : ServerHub<IStreamProcedures, IStreamClien
 
     private partial async IAsyncEnumerable<int> Endless_Implementation()
     {
-        for (int i = 0; ; i++)
+        // The call's own token: the runtime cancels it when the consumer goes away, and this is what the handler is
+        // supposed to observe. Captured outside the iterator so the finally can still read it during disposal.
+        CancellationToken handlerToken = CurrentCallContext.CancellationToken;
+        try
         {
-            Interlocked.Increment(ref _produced);
-            yield return i;
-            await Task.Delay(5).ConfigureAwait(false);
+            for (int i = 0; ; i++)
+            {
+                Interlocked.Increment(ref _produced);
+                yield return i;
+                await Task.Delay(5).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            // F07c: disposal is the last moment the handler can be told the call is over — record whether it was.
+            Volatile.Write(ref _handlerTokenCancelled, handlerToken.IsCancellationRequested ? 1 : 0);
+            Volatile.Write(ref _handlerEnded, 1);
         }
     }
 
@@ -208,4 +232,22 @@ public partial class StreamServerHub : ServerHub<IStreamProcedures, IStreamClien
 /// <summary>The consuming side. The generated stubs of <see cref="IStreamProcedures"/> live here.</summary>
 public partial class StreamClientHub : ClientHub<IStreamProcedures, IStreamClientProcedures>
 {
+}
+
+/// <summary>Bounded waits for tests: a negotiation-dependent assertion re-checks instead of racing the hello.</summary>
+static class StreamTestWait
+{
+    public static async Task UntilAsync(Func<bool> condition, string what, int timeoutMs = 30_000)
+    {
+        using var timeout = new CancellationTokenSource(timeoutMs);
+        while (!condition())
+        {
+            if (timeout.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Timed out waiting for {what}.");
+            }
+
+            await Task.Delay(10).ConfigureAwait(false);
+        }
+    }
 }

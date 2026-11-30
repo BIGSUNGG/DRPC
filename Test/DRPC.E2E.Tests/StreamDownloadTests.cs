@@ -38,12 +38,13 @@ public class StreamDownloadTests
     static async Task<(StreamClientHub Client, RpcListenHandle Handle, StreamServerHub Server)> PairAsync(
         StreamOptions? streams,
         bool negotiate = true,
-        bool clientStreams = true)
+        bool clientStreams = true,
+        bool serverStreams = true)
     {
         int port = NextPort();
         var accepted = new TaskCompletionSource<StreamServerHub>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        RpcListenHandle handle = await StreamServerHub.ListenAsync(port, TcpOptions(streams, negotiate), hub =>
+        RpcListenHandle handle = await StreamServerHub.ListenAsync(port, TcpOptions(serverStreams ? streams : null, negotiate), hub =>
         {
             accepted.TrySetResult(hub);
             return Task.CompletedTask;
@@ -260,9 +261,77 @@ public class StreamDownloadTests
         using (client)
         using (handle)
         {
-            Assert.NotEqual(RpcPeerFeatures.None, client.PeerFeatures & RpcPeerFeatures.DownloadStreams);
-            Assert.NotEqual(RpcPeerFeatures.None, server.PeerFeatures & RpcPeerFeatures.DownloadStreams);
+            // PeerFeatures is 0 until the hello-ack lands: asserting it straight after connect is a race, not a check.
+            await StreamTestWait.UntilAsync(
+                () => (client.PeerFeatures & RpcPeerFeatures.DownloadStreams) != 0, "the client's negotiated download bit");
+            await StreamTestWait.UntilAsync(
+                () => (server.PeerFeatures & RpcPeerFeatures.DownloadStreams) != 0, "the server's negotiated download bit");
             Assert.Equal(7, (await CollectAsync(client.CountAsync(7))).Count);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task Download_stream_answers_or_refuses_every_stream_capability_combination(bool clientStreams, bool serverStreams)
+    {
+        // F07c: the negotiated bit is the intersection, and a stream call made right after connect races the hello — the
+        // combination that used to be missing (client only) is exactly the one that aborted a healthy connection.
+        var (client, handle, server) = await PairAsync(
+            new StreamOptions(), clientStreams: clientStreams, serverStreams: serverStreams);
+        using (client)
+        using (handle)
+        {
+            if (clientStreams && serverStreams)
+            {
+                await StreamTestWait.UntilAsync(
+                    () => (client.PeerFeatures & RpcPeerFeatures.DownloadStreams) != 0, "the negotiated download bit");
+                Assert.Equal(3, (await CollectAsync(client.CountAsync(3))).Count);
+            }
+            else
+            {
+                await Assert.ThrowsAsync<NotSupportedException>(async () =>
+                {
+                    await foreach (int _ in client.CountAsync(1))
+                    {
+                    }
+                });
+
+                // The refusal is local, so no stream frame reached the peer and no handler produced anything.
+                Assert.Equal(0, server.Produced);
+            }
+
+            // Either way the connection itself is untouched: ordinary calls keep answering.
+            Assert.Equal(43, await client.ScalarAsync(42));
+        }
+    }
+
+    [Fact]
+    public async Task Download_stream_cancellation_tells_the_handler_before_disposing_it()
+    {
+        var (client, handle, server) = await PairAsync(new StreamOptions());
+        using (client)
+        using (handle)
+        {
+            using var cancellation = new CancellationTokenSource();
+            int received = 0;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            {
+                await foreach (int value in client.EndlessAsync(cancellation.Token))
+                {
+                    if (++received == 3)
+                    {
+                        await cancellation.CancelAsync();
+                    }
+                }
+            });
+
+            await StreamTestWait.UntilAsync(() => server.HandlerEnded, "the producer's enumerator to be disposed");
+            // Disposal without a cancelled token is the handler being abandoned mid-call: it cannot distinguish a hung
+            // peer from a consumer that walked away.
+            Assert.True(server.HandlerTokenCancelled, "the runtime disposed the producer without cancelling the call token.");
         }
     }
 

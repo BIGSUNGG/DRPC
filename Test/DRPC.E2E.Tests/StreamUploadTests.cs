@@ -38,12 +38,13 @@ public class StreamUploadTests
     static async Task<(StreamClientHub Client, RpcListenHandle Handle, StreamServerHub Server)> PairAsync(
         StreamOptions? streams,
         bool negotiate = true,
-        bool clientStreams = true)
+        bool clientStreams = true,
+        bool serverStreams = true)
     {
         int port = NextPort();
         var accepted = new TaskCompletionSource<StreamServerHub>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        RpcListenHandle handle = await StreamServerHub.ListenAsync(port, TcpOptions(streams, negotiate), hub =>
+        RpcListenHandle handle = await StreamServerHub.ListenAsync(port, TcpOptions(serverStreams ? streams : null, negotiate), hub =>
         {
             accepted.TrySetResult(hub);
             return Task.CompletedTask;
@@ -257,9 +258,44 @@ public class StreamUploadTests
         using (client)
         using (handle)
         {
-            Assert.NotEqual(RpcPeerFeatures.None, client.PeerFeatures & RpcPeerFeatures.UploadStreams);
-            Assert.NotEqual(RpcPeerFeatures.None, server.PeerFeatures & RpcPeerFeatures.UploadStreams);
+            // PeerFeatures is 0 until the hello-ack lands: asserting it straight after connect is a race, not a check.
+            await StreamTestWait.UntilAsync(
+                () => (client.PeerFeatures & RpcPeerFeatures.UploadStreams) != 0, "the client's negotiated upload bit");
+            await StreamTestWait.UntilAsync(
+                () => (server.PeerFeatures & RpcPeerFeatures.UploadStreams) != 0, "the server's negotiated upload bit");
             Assert.Equal(3, await client.SumAsync(Numbers(3)));
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task Upload_stream_answers_or_refuses_every_stream_capability_combination(bool clientStreams, bool serverStreams)
+    {
+        // F07c: same matrix as the download side — the intersection decides, and the call must not race the hello.
+        var (client, handle, server) = await PairAsync(
+            new StreamOptions(), clientStreams: clientStreams, serverStreams: serverStreams);
+        using (client)
+        using (handle)
+        {
+            if (clientStreams && serverStreams)
+            {
+                await StreamTestWait.UntilAsync(
+                    () => (client.PeerFeatures & RpcPeerFeatures.UploadStreams) != 0, "the negotiated upload bit");
+                Assert.Equal(3, await client.SumAsync(Numbers(3)));
+            }
+            else
+            {
+                await Assert.ThrowsAsync<NotSupportedException>(() => client.SumAsync(Numbers(1)));
+
+                // The refusal is local, so no stream frame reached the peer and nothing was consumed.
+                Assert.Equal(0, server.Consumed);
+            }
+
+            // Either way the connection itself is untouched: ordinary calls keep answering.
+            Assert.Equal(43, await client.ScalarAsync(42));
         }
     }
 

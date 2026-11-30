@@ -400,6 +400,95 @@ public abstract class HubBase : IHubBase, IDisposable
     string? _contractHash;
     RpcEndpointOptions? _endpointOptions;
 
+    /// <summary>
+    /// Completes when this connection's negotiation stops being <i>pending</i> — a hello/ack was processed, or the
+    /// connection ended. Completion says "no longer pending", never "streams agreed": a waiter re-reads
+    /// <see cref="PeerFeatures"/>. Per connection, so a new session completes this one and installs a fresh signal.
+    /// </summary>
+    TaskCompletionSource<bool> _negotiationSettled = NewNegotiationSignal();
+
+    static TaskCompletionSource<bool> NewNegotiationSignal()
+        => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Whether this connection negotiates at all — without a hello, no feature bit can ever arrive.</summary>
+    bool NegotiationExpected => _endpointOptions?.EnableFeatureNegotiation == true;
+
+    /// <summary>Wakes every negotiation waiter without claiming any feature was granted.</summary>
+    void SettleNegotiation() => Volatile.Read(ref _negotiationSettled).TrySetResult(true);
+
+    /// <summary>Bound for the negotiation wait when <see cref="RpcTimeout"/> is unlimited: a gate must give up.</summary>
+    static readonly TimeSpan NegotiationWaitFallback = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// True when <paramref name="feature"/> is shared with the peer, waiting while the negotiation is still in flight.
+    /// </summary>
+    /// <remarks>
+    /// A hello is an ordinary message, so the peer's first stream frame can reach a serving gate before the hello is
+    /// read: evaluating the gate first aborted a stream the peer was entitled to, because a connection whose hello is
+    /// still queued looked exactly like one that never negotiates (F07c). The wait is bounded by
+    /// <see cref="RpcTimeout"/> — <see cref="NegotiationWaitFallback"/> when that is unlimited — and a connection that
+    /// ends wakes it, so a peer that never answers fails the call instead of holding it forever. Both "settled without
+    /// the bit" and "never answered" return false: the caller must not continue into an unagreed stream either way.
+    /// </remarks>
+    async ValueTask<bool> AwaitPeerFeatureAsync(RpcPeerFeatures feature, CancellationToken cancellationToken)
+    {
+        if ((PeerFeatures & feature) == feature)
+        {
+            return true;
+        }
+
+        // No hello was sent and none is expected here, so no bit can arrive: the verdict is final and waiting would only
+        // add latency to a refusal that is already certain.
+        if (!NegotiationExpected)
+        {
+            return false;
+        }
+
+        TaskCompletionSource<bool> signal = Volatile.Read(ref _negotiationSettled);
+        if (!signal.Task.IsCompleted)
+        {
+            TimeSpan budget = RpcTimeout;
+            if (budget == Timeout.InfiniteTimeSpan || budget <= TimeSpan.Zero)
+            {
+                budget = NegotiationWaitFallback;
+            }
+
+            using var waitGate = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Task expiry = Task.Delay(budget, waitGate.Token);
+            await Task.WhenAny(signal.Task, expiry).ConfigureAwait(false);
+            // Stops the timer now instead of leaving it scheduled for a wait that already ended.
+            waitGate.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        return (PeerFeatures & feature) == feature;
+    }
+
+    /// <summary>
+    /// Refuses a stream call this connection has not agreed to, before a single stream frame is written (F07c).
+    /// </summary>
+    /// <remarks>
+    /// Refusing locally is not politeness: an endpoint with no stream channel treats the first stream frame as a protocol
+    /// error and drops the whole session, so a premature frame would cost the connection, not just the stream. The peer's
+    /// hello may still be queued when the caller makes its first stream call right after connect, so the gate waits for it
+    /// (bounded, see <see cref="AwaitPeerFeatureAsync"/>) instead of guessing either way.
+    /// </remarks>
+    async ValueTask RequirePeerStreamFeatureAsync(RpcPeerFeatures feature, string direction, CancellationToken cancellationToken)
+    {
+        if (await AwaitPeerFeatureAsync(feature, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        string reason = Volatile.Read(ref _peerContractVersion) == NoPeerHello
+            ? "the peer never completed its feature negotiation on this connection"
+            : "the peer did not advertise the stream bit in its feature negotiation";
+
+        throw new NotSupportedException(
+            $"The peer cannot take {direction} streams: {reason}. RpcEndpointOptions.Streams must be assigned on both ends " +
+            "with EnableFeatureNegotiation = true.");
+    }
+
     /// <summary>Hub ids are process-local and monotonic; 0 is never handed out so a filter can treat it as "unknown".</summary>
     static long s_nextConnectionId;
 
@@ -601,6 +690,8 @@ public abstract class HubBase : IHubBase, IDisposable
         // Only the intersection is enabled — a feature one end does not advertise is silently off, never an error.
         var shared = (RpcPeerFeatures)(featureFlags & (uint)LocalFeatures);
         Volatile.Write(ref _negotiatedFeatures, (int)shared);
+        // Wakes a gate that is waiting for this verdict — after the write above, so a woken waiter cannot read 0.
+        SettleNegotiation();
         // Hash first, then the version: EvaluateContract serializes on _contractGate and only reads the hash once the
         // version says a hello arrived, so the pair it compares is always the one that hello carried.
         _peerContractHash = contractHash;
@@ -1002,6 +1093,9 @@ public abstract class HubBase : IHubBase, IDisposable
         }
 
         Volatile.Write(ref _negotiatedFeatures, 0);
+        // The next connection negotiates from scratch, so it gets a fresh pending signal; the old one wakes (a stream call
+        // parked on the previous session must not inherit a verdict nobody re-proved).
+        Interlocked.Exchange(ref _negotiationSettled, NewNegotiationSignal()).TrySetResult(true);
         Volatile.Write(ref _helloSent, 0);
         Volatile.Write(ref _helloAckSent, 0);
         _contractMismatchRejected = false;
@@ -2126,6 +2220,9 @@ public abstract class HubBase : IHubBase, IDisposable
 
     void NotifyDisconnectedCore(Exception? reason, DisconnectReason? disconnectReason)
     {
+        // A gate waiting for the hello ends with the connection: its verdict is "not negotiated", never a hang.
+        SettleNegotiation();
+
         if (disconnectReason is { } observed)
         {
             LastDisconnectReason = observed;
@@ -2397,10 +2494,7 @@ public abstract class HubBase : IHubBase, IDisposable
 
     async Task<IStreamHandle> OpenDownloadStreamHandleAsync(int methodId, byte[] parameterData, CancellationToken cancellationToken)
     {
-        // No PeerFeatures pre-check here: the hello-ack may still be in flight right after connect, so this end cannot
-        // reliably answer "did the peer negotiate streams" at open time. The serving end CAN — its hello is read
-        // before the stream's open frame on the same ordered transport — and it answers a mismatch by refusing the
-        // stream. What this end can check is its own channel, which is the half it controls.
+        await RequirePeerStreamFeatureAsync(RpcPeerFeatures.DownloadStreams, "server→client download", cancellationToken).ConfigureAwait(false);
         IStreamHandle stream = await OpenStreamChannelAsync(RpcDownloadStream.Route, "download", cancellationToken).ConfigureAwait(false);
         long callId = Interlocked.Increment(ref _nextCallId);
         try
@@ -2441,6 +2535,10 @@ public abstract class HubBase : IHubBase, IDisposable
 
     static async ValueTask<RpcStreamFrame?> ReadDownloadStreamFrameAsync(IStreamHandle stream, CancellationToken cancellationToken)
     {
+        // Decided before the read: after a cancel the outcome of a read no longer matters, and a stream the cancel itself
+        // reset would otherwise be reported as a reset (the reset and the cancel race inside the channel).
+        cancellationToken.ThrowIfCancellationRequested();
+
         try
         {
             return await RpcStreamFrames.ReadAsync(stream, cancellationToken).ConfigureAwait(false);
@@ -2492,9 +2590,11 @@ public abstract class HubBase : IHubBase, IDisposable
         using CancellationTokenSource callLifetime = new();
         try
         {
-            if ((PeerFeatures & RpcPeerFeatures.DownloadStreams) == 0)
+            if (!await AwaitPeerFeatureAsync(RpcPeerFeatures.DownloadStreams, callLifetime.Token).ConfigureAwait(false))
             {
-                // The peer opened a stream this end never negotiated — not an answerable call, so reset it unanswered.
+                // The peer opened a stream this connection never negotiated — not an answerable call, so reset it
+                // unanswered. Nothing was read or produced, and the session survives: a stream reset is not a transport
+                // failure. The wait above is what keeps a peer whose hello is still queued from being treated the same.
                 stream.Abort();
                 return;
             }
@@ -2589,13 +2689,13 @@ public abstract class HubBase : IHubBase, IDisposable
         }
         catch (StreamAbortedException)
         {
-            // The consumer cancelled or went away: stop the handler. The reset already answered the peer.
-            callLifetime.Cancel();
+            // The consumer cancelled or went away: stop the handler. The reset already answered the peer. The token is
+            // cancelled by the element loop's own finally, which runs before the enumerator is disposed — one cancel
+            // point, so "did the handler see the cancellation" has exactly one thing to verify.
         }
         catch (OperationCanceledException)
         {
             // Same reason as above, observed through the token instead of a failed write.
-            callLifetime.Cancel();
         }
         catch (RpcValidationFailedException ex)
         {
@@ -2676,8 +2776,9 @@ public abstract class HubBase : IHubBase, IDisposable
             throw new ArgumentNullException(nameof(writeElement));
         }
 
-        // No PeerFeatures pre-check here, for the same reason as the download path: the hello-ack may still be in
-        // flight, and the serving end is the one that can answer a negotiation mismatch.
+        // Same gate as the download side: a peer without the bit must be refused locally, before the open frame, or an
+        // endpoint with no stream channel drops the session over it (F07c).
+        await RequirePeerStreamFeatureAsync(RpcPeerFeatures.UploadStreams, "client→server upload", cancellationToken).ConfigureAwait(false);
         IStreamHandle stream = await OpenStreamChannelAsync(RpcUploadStream.Route, "upload", cancellationToken).ConfigureAwait(false);
         try
         {
@@ -2835,9 +2936,9 @@ public abstract class HubBase : IHubBase, IDisposable
         using CancellationTokenSource callLifetime = new();
         try
         {
-            if ((PeerFeatures & RpcPeerFeatures.UploadStreams) == 0)
+            if (!await AwaitPeerFeatureAsync(RpcPeerFeatures.UploadStreams, callLifetime.Token).ConfigureAwait(false))
             {
-                // The peer opened a stream this end never negotiated — not an answerable call, so reset it unanswered.
+                // Same rule as the download gate: unknown is not the same as refused, so the wait above decides first.
                 stream.Abort();
                 return;
             }
