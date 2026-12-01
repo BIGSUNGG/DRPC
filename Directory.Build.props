@@ -34,7 +34,7 @@
 
 
 
-    <CommunicationPackageVersion>3.4.2</CommunicationPackageVersion>
+    <CommunicationPackageVersion>3.4.3</CommunicationPackageVersion>
 
     <!-- NuGet System.Diagnostics.DiagnosticSource — System.Diagnostics.Metrics(관측성). 런타임 리스너 없으면 비용 0 -->
     <DiagnosticSourcePackageVersion>8.0.1</DiagnosticSourcePackageVersion>
