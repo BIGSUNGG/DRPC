@@ -6,7 +6,7 @@ tags: [reference, api, packages, nuget]
 updated: 2026-12-01
 ---
 
-# Public-API — 재구축 3.11.2
+# Public-API — 재구축 3.11.4
 
 사용자가 실제로 만지는 표면만 싣는다. 생성 산출물(`{Hub}.g.cs`)의 멤버는 §생성기가 만드는 것 참고.
 
@@ -20,7 +20,7 @@ updated: 2026-12-01
 | `CommunicationPackageVersion` | `3.2.2` | `Communication.Shared`, `Communication.Network.RUDP.{Shared,Client,Server}`, `Communication.Network.TCP.{Shared,Client,Server}` (라운드 3a 에서 2.9.0 → 3.2.2 — TCP 전송(`TcpConnector`/`TcpListener`/`TcpSession`)·`TlsHandshake`·keep-alive 표면 채택) |
 
 저장소 자체는 어떤 형제 프로젝트 경로도 참조하지 않는다(`Source/Sandbox/Test`의 csproj에서 `ProjectReference` 가
-`../../DS_…` 로 가는 경우 없음 — 계약 확인 항목). DRPC 패키지 자체 버전은 릴리스 태그(`v*`)가 권위 — 현재 **3.11.2**(L 라운드 6 — `DrainAsync` 가 진행 중 스트림 서빙까지 대기, patch; 직전 **3.11.0**(Round L 3b — F07a 서버→클라이언트 다운로드 스트림 + F07b 클라이언트→서버 업로드 스트림, MP 3.6.0·Communication 3.2.2 핀, add-only; 직전 **3.10.0**(F09 TCP 전송 선택, add-only); 3.9.0 은 Round 1 감사 — F06 피어 신원·F08 세션 재개, add-only; 3.8.0 은 협상·취소·관측성·다중 엔드포인트, 3.7.0 은 Round 1 감사 — MP 3.2.2·Communication 2.8.0 핀, 3.6.0 은 MP 3.2.1·Communication 2.7.1 채택).
+`../../DS_…` 로 가는 경우 없음 — 계약 확인 항목). DRPC 패키지 자체 버전은 릴리스 태그(`v*`)가 권위 — 현재 **3.11.4**(핀 추종 — Communication 3.4.4; 직전 **3.11.3**(Communication 3.4.3 핀 추종), **3.11.2**(L 라운드 6 — `DrainAsync` 가 진행 중 스트림 서빙까지 대기, patch; 직전 **3.11.0**(Round L 3b — F07a 서버→클라이언트 다운로드 스트림 + F07b 클라이언트→서버 업로드 스트림, MP 3.6.0·Communication 3.2.2 핀, add-only; 직전 **3.10.0**(F09 TCP 전송 선택, add-only); 3.9.0 은 Round 1 감사 — F06 피어 신원·F08 세션 재개, add-only; 3.8.0 은 협상·취소·관측성·다중 엔드포인트, 3.7.0 은 Round 1 감사 — MP 3.2.2·Communication 2.8.0 핀, 3.6.0 은 MP 3.2.1·Communication 2.7.1 채택).
 
 ### MessageCategory 니블 배분표 (MessageProtocol 3.0.0 마이그레이션, 2026-09-11)
 
